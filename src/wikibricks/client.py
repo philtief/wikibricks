@@ -234,13 +234,61 @@ class WikiClient:
         return self.store.graph_neighbors(path, depth=depth, link_types=link_types)
 
     def materialize_index(self) -> str:
+        from wikibricks.curation.graph_analysis import analyze_wiki_graph
+
         pages = [
             page
             for page in self.list_pages()
             if page["path"] != "_meta/index"
             and page["page_type"] not in {"session", "archive"}
         ]
-        body = "\n".join(f"- [{page['title']}]({page['path']})" for page in pages)
+        page_lines = [f"- [{page['title']}]({page['path']})" for page in pages]
+        edges: list[dict[str, Any]] = []
+        if len(pages) > 1:
+            with self.store.connection() as conn:
+                rows = conn.execute(
+                    "SELECT src.path, tgt.path, l.link_type, l.origin FROM links l "
+                    "JOIN pages src ON src.page_id = l.source_page_id "
+                    "JOIN pages tgt ON tgt.page_id = l.target_page_id "
+                    "WHERE src.status = 'active' AND tgt.status = 'active' "
+                    "AND src.path NOT LIKE '\\_meta/%' ESCAPE '\\' "
+                    "AND tgt.path NOT LIKE '\\_meta/%' ESCAPE '\\'"
+                ).fetchall()
+            edges = [
+                {
+                    "source_path": row[0],
+                    "target_path": row[1],
+                    "link_type": row[2],
+                    "origin": row[3],
+                }
+                for row in rows
+            ]
+        body = "\n".join(page_lines)
+        if edges:
+            analysis = analyze_wiki_graph(pages, edges)
+            highlights: list[str] = ["", "## Graph highlights"]
+            if analysis["hub_pages"]:
+                hub_summary = ", ".join(
+                    f"[{h['title']}]({h['path']}) ({h['degree']})"
+                    for h in analysis["hub_pages"][:5]
+                )
+                highlights.append(f"- Hubs: {hub_summary}")
+            if analysis["bridge_pages"]:
+                bridge_summary = ", ".join(
+                    f"[{b['title']}]({b['path']})"
+                    for b in analysis["bridge_pages"][:5]
+                )
+                highlights.append(f"- Bridges: {bridge_summary}")
+            if analysis["communities"]:
+                cluster_summary = ", ".join(
+                    f"{c['hub_title']} ({c['size']} pages)"
+                    for c in analysis["communities"][:5]
+                )
+                highlights.append(
+                    f"- Clusters ({analysis['community_count']}): {cluster_summary}"
+                )
+            if len(highlights) > 2:
+                body = f"{body}\n" + "\n".join(highlights)
         self.write_page(
             "_meta/index",
             "Wiki Index",

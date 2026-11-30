@@ -1,9 +1,34 @@
 from __future__ import annotations
 
+import json
 import re
+from typing import Any
+
+from wikibricks.storage.content import edge_confidence
 
 _PATH_BOUNDARY_BEFORE = r"(?<![\w/\-])"
 _PATH_BOUNDARY_AFTER = r"(?![\w/\-])"
+_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
+_MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)")
+
+
+def _strip_fenced_code(content_text: str) -> str:
+    return _FENCED_CODE_RE.sub(" ", content_text)
+
+
+def _extract_markdown_targets(content_text: str, active_paths: set[str]) -> set[str]:
+    targets: set[str] = set()
+    for match in _MARKDOWN_LINK_RE.finditer(content_text):
+        raw = match.group(1).strip()
+        raw = raw.split("#", 1)[0].split("?", 1)[0]
+        if raw.startswith("/page/"):
+            raw = raw[len("/page/") :]
+        raw = raw.lstrip("./").lstrip("/")
+        if raw in active_paths:
+            targets.add(raw)
+        elif raw.endswith(".md") and raw[:-3] in active_paths:
+            targets.add(raw[:-3])
+    return targets
 
 
 def _mentions_path(content_text: str, path: str) -> bool:
@@ -23,34 +48,52 @@ def _mentions_title(content_text: str, title: str) -> bool:
     ) is not None
 
 
-def mention_edges(pages: list[dict]) -> list[dict]:
-    """Derive deterministic page-to-page mention links from active pages."""
+def mention_edges(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Derive deterministic page-to-page links from active pages."""
     pages = [page for page in pages if not page["path"].startswith("_meta/")]
-    edges: list[dict] = []
-    for source in sorted(pages, key=lambda page: page["path"]):
-        for target in sorted(pages, key=lambda page: page["path"]):
-            if source["path"] == target["path"]:
+    ordered_pages = sorted(pages, key=lambda page: page["path"])
+    active_paths = {page["path"] for page in ordered_pages}
+    edges: list[dict[str, Any]] = []
+    for source in ordered_pages:
+        cleaned = _strip_fenced_code(str(source.get("content_text") or ""))
+        markdown_targets = _extract_markdown_targets(cleaned, active_paths)
+        for target in ordered_pages:
+            target_path = target["path"]
+            if source["path"] == target_path:
                 continue
-            if _mentions_path(source["content_text"], target["path"]):
+            if target_path in markdown_targets:
+                edges.append(
+                    {
+                        "source_path": source["path"],
+                        "target_path": target_path,
+                        "link_type": "mentions",
+                        "origin": "extracted",
+                        "confidence": 1.0,
+                        "evidence": "markdown_link",
+                    }
+                )
+                continue
+            if _mentions_path(cleaned, target_path):
                 evidence = "path"
-            elif _mentions_title(source["content_text"], target["title"]):
+            elif _mentions_title(cleaned, str(target.get("title") or "")):
                 evidence = "title"
             else:
                 continue
             edges.append(
                 {
                     "source_path": source["path"],
-                    "target_path": target["path"],
+                    "target_path": target_path,
                     "link_type": "mentions",
-                    "origin": "curate",
+                    "origin": "mention",
+                    "confidence": 0.65,
                     "evidence": evidence,
                 }
             )
     return edges
 
 
-def new_mention_edges(conn) -> list[dict]:
-    """Return mention edges for active pages that no stored `mentions` link covers.
+def new_mention_edges(conn: Any) -> list[dict[str, Any]]:
+    """Return mention edges that are new or strictly upgrade existing `mentions` links.
 
     Uses unparameterized SQL and positional rows so it runs on sqlite3 and psycopg.
     """
@@ -59,18 +102,25 @@ def new_mention_edges(conn) -> list[dict]:
         "JOIN page_versions v ON v.version_id = p.current_version_id "
         "WHERE p.status = 'active'"
     ).fetchall()
-    existing = {
-        (row[0], row[1])
-        for row in conn.execute(
-            "SELECT source.path, target.path FROM links l "
-            "JOIN pages source ON source.page_id = l.source_page_id "
-            "JOIN pages target ON target.page_id = l.target_page_id "
-            "WHERE l.link_type = 'mentions'"
-        ).fetchall()
-    }
+    existing: dict[tuple[str, str], float] = {}
+    for row in conn.execute(
+        "SELECT source.path, target.path, l.origin, l.metadata FROM links l "
+        "JOIN pages source ON source.page_id = l.source_page_id "
+        "JOIN pages target ON target.page_id = l.target_page_id "
+        "WHERE l.link_type = 'mentions'"
+    ).fetchall():
+        meta = json.loads(row[3]) if isinstance(row[3], str) else (row[3] or {})
+        existing[(row[0], row[1])] = edge_confidence(str(row[2]), meta)
     edges = mention_edges(
         [{"path": row[0], "title": row[1], "content_text": row[2]} for row in rows]
     )
-    return [
-        edge for edge in edges if (edge["source_path"], edge["target_path"]) not in existing
-    ]
+    result: list[dict[str, Any]] = []
+    for edge in edges:
+        key = (edge["source_path"], edge["target_path"])
+        if key not in existing:
+            result.append(edge)
+        else:
+            incoming_conf = edge_confidence(str(edge.get("origin") or "mention"), edge)
+            if incoming_conf > existing[key]:
+                result.append(edge)
+    return result

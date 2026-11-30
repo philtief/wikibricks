@@ -525,3 +525,42 @@ def test_sqlite_restore_removes_stale_wal_and_shm_and_rejects_existing_target(
             "SELECT count(*) FROM operations WHERE operation_id = 'stale-wal-op'"
         ).fetchone()[0]
     assert leaked == 0
+
+
+def test_sqlite_curate_reports_graph_analytics_and_prioritizes_hubs_in_undigested(
+    tmp_path: Path,
+):
+    database_path = tmp_path / "graph_curate.db"
+    store = SQLiteStore(database_path)
+    store.migrate()
+    long_body = "Detail sentence for digest testing. " * 40
+    store.write_page("topics/isolated", "Isolated Note", {"summary": " ", "body": long_body})
+    store.write_page("topics/hub", "Lakebase Sync Guide", {"summary": " ", "body": long_body})
+    store.write_page("topics/hub-dup", "Lakebase Sync Guides", {"summary": "card", "body": "short"})
+    store.write_page("topics/spoke-a", "Spoke Alpha", {"summary": "card", "body": "short"})
+    store.write_page("topics/spoke-b", "Spoke Beta", {"summary": "card", "body": "short"})
+    store.write_page("topics/bridge", "Bridge Page", {"summary": " ", "body": long_body})
+    store.write_page("topics/other-1", "Other One", {"summary": "card", "body": "short"})
+    store.write_page("topics/other-2", "Other Two", {"summary": "card", "body": "short"})
+    store.commit_edges(
+        [
+            {"source_path": "topics/hub", "target_path": "topics/spoke-a", "link_type": "related"},
+            {"source_path": "topics/hub", "target_path": "topics/spoke-b", "link_type": "related"},
+            {"source_path": "topics/hub", "target_path": "topics/bridge", "link_type": "extends"},
+            {"source_path": "topics/bridge", "target_path": "topics/other-1", "link_type": "extends"},
+            {"source_path": "topics/other-1", "target_path": "topics/other-2", "link_type": "related"},
+        ]
+    )
+
+    result = curate_database(database_path)
+
+    assert result["community_count"] >= 1
+    assert any(hub["path"] == "topics/hub" for hub in result["hub_pages"])
+    assert any(bridge["path"] == "topics/bridge" for bridge in result["bridge_pages"])
+    assert any(
+        tuple(dup["paths"]) == ("topics/hub", "topics/hub-dup")
+        for dup in result["near_duplicate_pages"]
+    )
+    undigested_paths = [item["path"] for item in result["undigested_pages"]]
+    assert undigested_paths[-1] == "topics/isolated"
+    assert set(undigested_paths[:2]) == {"topics/hub", "topics/bridge"}

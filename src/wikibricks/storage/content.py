@@ -91,6 +91,70 @@ def iter_search_chunks(text: str) -> Iterator[tuple[int, int, str]]:
         yield 0, 0, ""
 
 
+DEFAULT_ORIGIN_CONFIDENCE: dict[str, float] = {
+    "manual": 1.0,
+    "extracted": 1.0,
+    "curation": 0.85,
+    "curate": 0.85,
+    "local-curator": 0.85,
+    "remote-curator": 0.85,
+    "mention": 0.65,
+}
+
+
+def edge_confidence(origin: str, metadata: dict[str, Any] | None = None) -> float:
+    """Return numeric confidence for an edge, defaulting by origin when absent."""
+    if metadata and "confidence" in metadata:
+        raw = metadata["confidence"]
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return float(raw)
+    return DEFAULT_ORIGIN_CONFIDENCE.get(origin, 0.85)
+
+
+def merge_edge_confidence(
+    existing_origin: str,
+    existing_metadata: dict[str, Any] | None,
+    incoming_origin: str,
+    incoming_metadata: dict[str, Any] | None,
+) -> tuple[str, dict[str, Any]]:
+    """Merge an incoming edge into an existing edge without downgrading confidence."""
+    existing_meta = dict(existing_metadata or {})
+    incoming_meta = dict(incoming_metadata or {})
+    existing_conf = edge_confidence(existing_origin, existing_meta)
+    incoming_conf = edge_confidence(incoming_origin, incoming_meta)
+
+    also_seen: set[str] = set()
+    for source_meta in (existing_meta, incoming_meta):
+        seen_list = source_meta.get("also_seen")
+        if isinstance(seen_list, list):
+            also_seen.update(str(item) for item in seen_list if item)
+
+    if incoming_conf > existing_conf:
+        winner_origin = incoming_origin
+        winner_conf = incoming_conf
+        merged = {**existing_meta, **incoming_meta}
+        if existing_origin != winner_origin:
+            also_seen.add(existing_origin)
+    else:
+        winner_origin = existing_origin
+        winner_conf = existing_conf
+        merged = dict(existing_meta)
+        if incoming_origin == existing_origin:
+            for key, value in incoming_meta.items():
+                if key not in {"confidence", "also_seen"}:
+                    merged[key] = value
+        else:
+            also_seen.add(incoming_origin)
+
+    also_seen.discard(winner_origin)
+    merged["confidence"] = winner_conf
+    if also_seen:
+        merged["also_seen"] = sorted(also_seen)
+    else:
+        merged.pop("also_seen", None)
+    return winner_origin, merged
+
+
 def insert_search_chunks(
     conn: Connection,
     table: Literal["page_search_chunks", "session_search_chunks"],

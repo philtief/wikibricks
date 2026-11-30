@@ -132,3 +132,29 @@ def test_list_pages_filters_ephemeral_stubs_and_bulk_write_appends_source_tag(
     assert report == {"written": 2, "would_write": 2, "source_tag": "source:batch-1"}
     assert client.read_page("topics/bulk-one")["tags"] == ["existing", "source:batch-1"]
     assert client.read_page("topics/bulk-two")["tags"] == ["source:batch-1"]
+
+
+def test_materialize_index_includes_graph_highlights_when_links_exist(tmp_path: Path):
+    client = WikiClient(tmp_path / "index.db")
+    client.write_page("topics/hub", "Core Hub", {"summary": "hub", "body": "hub"})
+    client.write_page("topics/a", "Topic A", {"summary": "a", "body": "a"})
+    client.write_page("topics/b", "Topic B", {"summary": "b", "body": "b"})
+    client.commit_edges(
+        [
+            {"source_path": "topics/hub", "target_path": "topics/a", "link_type": "extends"},
+            {"source_path": "topics/hub", "target_path": "topics/b", "link_type": "extends"},
+        ]
+    )
+
+    message = client.materialize_index()
+    assert message == "Materialized index with 3 pages"
+    index_page = client.read_page("_meta/index")
+    assert index_page is not None
+    body = index_page["content"]["body"]
+    assert "- [Core Hub](topics/hub)" in body
+    assert "## Graph highlights" in body
+    assert "topics/hub" in body
+
+    # Calling again with identical graph is idempotent (no new version).
+    client.materialize_index()
+    assert len(client.history("_meta/index")) == 1

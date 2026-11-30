@@ -253,3 +253,39 @@ def test_postgres_list_pages_escapes_underscore_wildcard_in_prefix(store: Postgr
 
     listed = store.list_pages("a_b/")
     assert [row["path"] for row in listed] == ["a_b/one"]
+
+
+def test_postgres_read_page_exposes_links_and_commit_edges_upgrades_confidence(
+    store: PostgresStore,
+):
+    store.write_page("topics/a", "Alpha", {"summary": "a", "body": "alpha"})
+    store.write_page("topics/b", "Beta", {"summary": "b", "body": "beta"})
+    store.commit_edges(
+        [{"source_path": "topics/a", "target_path": "topics/b", "link_type": "related", "origin": "manual"}]
+    )
+    store.commit_edges(
+        [{"source_path": "topics/a", "target_path": "topics/b", "link_type": "related", "origin": "mention"}]
+    )
+
+    page_a = store.read_page("topics/a")
+    page_b = store.read_page("topics/b")
+    assert page_a is not None and page_b is not None
+    assert page_a["outgoing_links"] == [
+        {
+            "path": "topics/b",
+            "title": "Beta",
+            "link_type": "related",
+            "origin": "manual",
+            "metadata": {"confidence": 1.0, "also_seen": ["mention"]},
+        }
+    ]
+    assert page_a["incoming_links"] == []
+    assert page_b["incoming_links"] == [
+        {
+            "path": "topics/a",
+            "title": "Alpha",
+            "link_type": "related",
+            "origin": "manual",
+            "metadata": {"confidence": 1.0, "also_seen": ["mention"]},
+        }
+    ]

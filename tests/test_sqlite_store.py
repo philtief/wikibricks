@@ -370,3 +370,209 @@ def test_list_pages_escapes_underscore_wildcard_in_prefix(store: SQLiteStore):
 
     listed = store.list_pages("a_b/")
     assert [row["path"] for row in listed] == ["a_b/one"]
+
+
+def test_read_page_exposes_active_outgoing_and_incoming_links(store: SQLiteStore):
+    store.write_page("topics/a", "Alpha", {"summary": "a", "body": "alpha"})
+    store.write_page("topics/b", "Beta", {"summary": "b", "body": "beta"})
+    store.write_page("topics/c", "Gamma", {"summary": "c", "body": "gamma"})
+    store.write_page("topics/dead", "Dead", {"summary": "d", "body": "dead"})
+    store.commit_edges(
+        [
+            {
+                "source_path": "topics/a",
+                "target_path": "topics/b",
+                "link_type": "extends",
+                "origin": "manual",
+            },
+            {
+                "source_path": "topics/c",
+                "target_path": "topics/a",
+                "link_type": "cites",
+                "origin": "extracted",
+            },
+            {
+                "source_path": "topics/a",
+                "target_path": "topics/dead",
+                "link_type": "related",
+                "origin": "manual",
+            },
+        ]
+    )
+    with store.connection(write=True) as conn:
+        conn.execute("UPDATE pages SET status = 'superseded' WHERE path = 'topics/dead'")
+
+    page_a = store.read_page("topics/a")
+    assert page_a is not None
+    assert page_a["outgoing_links"] == [
+        {
+            "path": "topics/b",
+            "title": "Beta",
+            "link_type": "extends",
+            "origin": "manual",
+            "metadata": {"confidence": 1.0},
+        }
+    ]
+    assert page_a["incoming_links"] == [
+        {
+            "path": "topics/c",
+            "title": "Gamma",
+            "link_type": "cites",
+            "origin": "extracted",
+            "metadata": {"confidence": 1.0},
+        }
+    ]
+
+    store.ingest_session(_session([SessionEvent("0", "user", "hello")]))
+    session_page = store.read_page("omnigent-sessions/philipp/1970/01/01/conversation-1")
+    assert session_page is not None
+    assert "outgoing_links" not in session_page
+    assert "incoming_links" not in session_page
+
+
+def test_graph_neighbors_bounded_bfs_and_hub_degree_capping(store: SQLiteStore):
+    store.write_page("topics/start", "Start", {"summary": "s", "body": "start"})
+    store.write_page("topics/mid", "Mid", {"summary": "m", "body": "mid"})
+    store.write_page("topics/hop2", "Hop 2", {"summary": "h2", "body": "hop2"})
+    store.write_page("topics/hop3", "Hop 3", {"summary": "h3", "body": "hop3"})
+    store.write_page("topics/hub", "Mega Hub", {"summary": "hub", "body": "hub"})
+    edges = [
+        {"source_path": "topics/start", "target_path": "topics/mid", "link_type": "extends"},
+        {"source_path": "topics/mid", "target_path": "topics/hop2", "link_type": "extends"},
+        {"source_path": "topics/hop2", "target_path": "topics/hop3", "link_type": "extends"},
+        {"source_path": "topics/start", "target_path": "topics/hub", "link_type": "related"},
+    ]
+    for idx in range(22):
+        leaf = f"topics/leaf-{idx:02d}"
+        store.write_page(leaf, f"Leaf {idx}", {"summary": "l", "body": "leaf"})
+        edges.append({"source_path": "topics/hub", "target_path": leaf, "link_type": "related"})
+    store.commit_edges(edges)
+
+    with pytest.raises(ValueError):
+        store.graph_neighbors("topics/start", depth=0)
+    with pytest.raises(ValueError):
+        store.graph_neighbors("topics/start", depth=4)
+
+    depth1 = store.graph_neighbors("topics/start", depth=1)
+    assert [n["path"] for n in depth1] == ["topics/hub", "topics/mid"]
+    assert all("hop" not in n and "via_path" not in n for n in depth1)
+
+    depth2 = store.graph_neighbors("topics/start", depth=2)
+    by_path = {n["path"]: n for n in depth2}
+    assert by_path["topics/mid"]["hop"] == 1
+    assert by_path["topics/mid"]["via_path"] == "topics/start"
+    assert by_path["topics/hub"]["hop"] == 1
+    assert by_path["topics/hub"]["via_path"] == "topics/start"
+    assert by_path["topics/hop2"]["hop"] == 2
+    assert by_path["topics/hop2"]["via_path"] == "topics/mid"
+    # Hub has out-degree 22 > max(20, p95_degree), so none of its leaves are expanded.
+    assert not any(p.startswith("topics/leaf-") for p in by_path)
+    assert "topics/hop3" not in by_path
+
+    depth3 = store.graph_neighbors("topics/start", depth=3, link_types=["extends"])
+    assert [(n["path"], n["hop"], n["via_path"]) for n in depth3] == [
+        ("topics/mid", 1, "topics/start"),
+        ("topics/hop2", 2, "topics/mid"),
+        ("topics/hop3", 3, "topics/hop2"),
+    ]
+
+
+def test_commit_edges_upgrades_confidence_and_tracks_also_seen(store: SQLiteStore):
+    store.write_page("topics/a", "Alpha", {"summary": "a", "body": "a"})
+    store.write_page("topics/b", "Beta", {"summary": "b", "body": "b"})
+
+    # 1. Start with manual (default 1.0), then attempt downgrade with mention (0.65) and curation (0.85).
+    store.commit_edges(
+        [{"source_path": "topics/a", "target_path": "topics/b", "link_type": "related", "origin": "manual"}]
+    )
+    store.commit_edges(
+        [{"source_path": "topics/a", "target_path": "topics/b", "link_type": "related", "origin": "mention"}]
+    )
+    store.commit_edges(
+        [{"source_path": "topics/a", "target_path": "topics/b", "link_type": "related", "origin": "curation"}]
+    )
+
+    edge = store.graph_neighbors("topics/a", link_types=["related"])[0]
+    assert edge["origin"] == "manual"
+    assert edge["metadata"]["confidence"] == 1.0
+    assert edge["metadata"]["also_seen"] == ["curation", "mention"]
+
+    # 2. Start with mention (0.65), then upgrade with extracted (1.0).
+    store.commit_edges(
+        [{"source_path": "topics/b", "target_path": "topics/a", "link_type": "mentions", "origin": "mention"}]
+    )
+    store.commit_edges(
+        [{"source_path": "topics/b", "target_path": "topics/a", "link_type": "mentions", "origin": "extracted"}]
+    )
+    upgraded = store.graph_neighbors("topics/b", link_types=["mentions"])[0]
+    assert upgraded["origin"] == "extracted"
+    assert upgraded["metadata"]["confidence"] == 1.0
+    assert upgraded["metadata"]["also_seen"] == ["mention"]
+
+
+def test_search_surfaces_contradictions_and_expands_high_signal_neighbors(store: SQLiteStore):
+    store.write_page(
+        "topics/anchor",
+        "Anchor Topic",
+        {"summary": "uniqueanchorword", "body": "uniqueanchorword core specification"},
+    )
+    store.write_page(
+        "topics/rival",
+        "Rival Claim",
+        {"summary": "contradicts anchor", "body": "conflicting benchmark numbers"},
+    )
+    store.write_page(
+        "topics/ext",
+        "Extension Spec",
+        {"summary": "extends anchor", "body": "detailed extension"},
+    )
+    store.write_page(
+        "topics/weak-neighbor",
+        "Weak Mention",
+        {"summary": "weak", "body": "weak link target"},
+    )
+    store.commit_edges(
+        [
+            {
+                "source_path": "topics/rival",
+                "target_path": "topics/anchor",
+                "link_type": "contradicts",
+                "origin": "manual",
+            },
+            {
+                "source_path": "topics/anchor",
+                "target_path": "topics/ext",
+                "link_type": "extends",
+                "origin": "curation",
+            },
+            {
+                "source_path": "topics/anchor",
+                "target_path": "topics/weak-neighbor",
+                "link_type": "related",
+                "origin": "mention",
+            },
+        ]
+    )
+    store.ingest_session(
+        _session(
+            [SessionEvent("0", "user", "uniqueanchorword session note")],
+            external_id="anchor-session",
+        )
+    )
+
+    hits = store.search("uniqueanchorword", k=4)
+    by_path = {hit["path"]: hit for hit in hits}
+
+    assert hits[0]["path"] == "topics/anchor"
+    assert hits[0]["contradicted_by"] == ["topics/rival"]
+    assert "topics/rival" in by_path
+    assert "topics/ext" in by_path
+    assert "topics/weak-neighbor" not in by_path
+    assert by_path["topics/rival"]["expanded_from"] == "topics/anchor"
+    assert by_path["topics/rival"]["score"] == round(hits[0]["score"] * 0.85, 6)
+    assert by_path["topics/rival"]["contradicted_by"] == ["topics/anchor"]
+    assert by_path["topics/ext"]["expanded_from"] == "topics/anchor"
+    assert by_path["topics/ext"]["score"] == round(hits[0]["score"] * 0.85, 6)
+    assert "contradicted_by" not in by_path["topics/ext"]
+    # Remaining slot (4 - 3 = 1) filled with session hit
+    assert hits[-1]["page_type"] == "session"

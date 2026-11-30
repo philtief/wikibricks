@@ -257,7 +257,46 @@ class PageRepository:
                     (path,),
                 ).fetchone()
             if row:
-                return self._page_row(row)
+                page = self._page_row(row)
+                outgoing_rows = conn.execute(
+                    "SELECT target.path, v.title, l.link_type, l.origin, l.metadata "
+                    "FROM links l "
+                    "JOIN pages target ON target.page_id = l.target_page_id "
+                    "JOIN page_versions v ON v.version_id = target.current_version_id "
+                    "WHERE l.source_page_id = %s AND target.status = 'active' "
+                    "ORDER BY target.path, l.link_type",
+                    (row[0],),
+                ).fetchall()
+                incoming_rows = conn.execute(
+                    "SELECT source.path, v.title, l.link_type, l.origin, l.metadata "
+                    "FROM links l "
+                    "JOIN pages source ON source.page_id = l.source_page_id "
+                    "JOIN page_versions v ON v.version_id = source.current_version_id "
+                    "WHERE l.target_page_id = %s AND source.status = 'active' "
+                    "ORDER BY source.path, l.link_type",
+                    (row[0],),
+                ).fetchall()
+                page["outgoing_links"] = [
+                    {
+                        "path": link[0],
+                        "title": link[1],
+                        "link_type": link[2],
+                        "origin": link[3],
+                        "metadata": dict(link[4] or {}),
+                    }
+                    for link in outgoing_rows
+                ]
+                page["incoming_links"] = [
+                    {
+                        "path": link[0],
+                        "title": link[1],
+                        "link_type": link[2],
+                        "origin": link[3],
+                        "metadata": dict(link[4] or {}),
+                    }
+                    for link in incoming_rows
+                ]
+                return page
             session = conn.execute(
                 "SELECT session_id, page_path, title, user_id, agent, "
                 "started_at, updated_at, metadata FROM sessions WHERE page_path = %s",

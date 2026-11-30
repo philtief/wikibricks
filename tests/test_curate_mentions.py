@@ -18,9 +18,57 @@ def test_mention_edges_detect_exact_path():
             "source_path": "topics/source",
             "target_path": "topics/target",
             "link_type": "mentions",
-            "origin": "curate",
+            "origin": "mention",
+            "confidence": 0.65,
             "evidence": "path",
         }
+    ]
+
+
+def test_mention_edges_ignores_fenced_code_blocks():
+    pages = [
+        {
+            "path": "topics/source",
+            "title": "Source",
+            "content_text": "Intro.\n```python\npath = 'topics/target'\ntitle = 'Slide Hub'\n```\nOutro.",
+        },
+        {"path": "topics/target", "title": "Slide Hub", "content_text": ""},
+    ]
+
+    assert mention_edges(pages) == []
+
+
+def test_mention_edges_extracts_explicit_markdown_links():
+    pages = [
+        {
+            "path": "topics/source",
+            "title": "Source",
+            "content_text": (
+                "See [Alpha](topics/alpha) and [Beta](/page/topics/beta) "
+                "and [Missing](topics/missing)."
+            ),
+        },
+        {"path": "topics/alpha", "title": "Alpha Page", "content_text": ""},
+        {"path": "topics/beta", "title": "Beta Page", "content_text": ""},
+    ]
+
+    assert mention_edges(pages) == [
+        {
+            "source_path": "topics/source",
+            "target_path": "topics/alpha",
+            "link_type": "mentions",
+            "origin": "extracted",
+            "confidence": 1.0,
+            "evidence": "markdown_link",
+        },
+        {
+            "source_path": "topics/source",
+            "target_path": "topics/beta",
+            "link_type": "mentions",
+            "origin": "extracted",
+            "confidence": 1.0,
+            "evidence": "markdown_link",
+        },
     ]
 
 
@@ -96,7 +144,8 @@ def test_curate_database_links_mentioning_pages(tmp_path: Path):
         neighbor = neighbors[0]
         assert neighbor["path"] == "topics/target"
         assert neighbor["link_type"] == "mentions"
-        assert neighbor["origin"] == "curate"
+        assert neighbor["origin"] == "mention"
+        assert neighbor["metadata"]["confidence"] == 0.65
 
 
 def test_curate_database_does_not_rewrite_existing_mentions(tmp_path: Path):

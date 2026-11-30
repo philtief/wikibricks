@@ -22,8 +22,10 @@ from wikibricks.session_ingest import (
 )
 from wikibricks.storage.content import (
     canonical_hash,
+    edge_confidence,
     escape_like,
     iter_search_chunks,
+    merge_edge_confidence,
     page_content_hash,
     validate_page_path,
 )
@@ -31,6 +33,18 @@ from wikibricks.storage.search import _snippet, select_hits
 
 DEFAULT_DATABASE_PATH = Path.home() / ".wikibricks" / "wikibricks.db"
 _UNSET = object()
+_HIGH_SIGNAL_LINK_TYPES = (
+    "contradicts",
+    "supersedes",
+    "extends",
+    "cites",
+    "depends_on",
+    "supports",
+    "related",
+)
+_LINK_TYPE_PRIORITY = {
+    link_type: idx for idx, link_type in enumerate(_HIGH_SIGNAL_LINK_TYPES)
+}
 
 
 def _now() -> str:
@@ -295,6 +309,24 @@ class SQLiteStore:
                 (path, path),
             ).fetchone()
             if row:
+                outgoing_rows = conn.execute(
+                    "SELECT target.path, v.title, l.link_type, l.origin, l.metadata "
+                    "FROM links l "
+                    "JOIN pages target ON target.page_id = l.target_page_id "
+                    "JOIN page_versions v ON v.version_id = target.current_version_id "
+                    "WHERE l.source_page_id = ? AND target.status = 'active' "
+                    "ORDER BY target.path, l.link_type",
+                    (row["page_id"],),
+                ).fetchall()
+                incoming_rows = conn.execute(
+                    "SELECT source.path, v.title, l.link_type, l.origin, l.metadata "
+                    "FROM links l "
+                    "JOIN pages source ON source.page_id = l.source_page_id "
+                    "JOIN page_versions v ON v.version_id = source.current_version_id "
+                    "WHERE l.target_page_id = ? AND source.status = 'active' "
+                    "ORDER BY source.path, l.link_type",
+                    (row["page_id"],),
+                ).fetchall()
                 return {
                     "page_id": row["page_id"],
                     "path": row["path"],
@@ -307,6 +339,26 @@ class SQLiteStore:
                     "created_at": row["created_at"],
                     "updated_at": row["updated_at"],
                     "version": row["version"],
+                    "outgoing_links": [
+                        {
+                            "path": link[0],
+                            "title": link[1],
+                            "link_type": link[2],
+                            "origin": link[3],
+                            "metadata": json.loads(link[4]),
+                        }
+                        for link in outgoing_rows
+                    ],
+                    "incoming_links": [
+                        {
+                            "path": link[0],
+                            "title": link[1],
+                            "link_type": link[2],
+                            "origin": link[3],
+                            "metadata": json.loads(link[4]),
+                        }
+                        for link in incoming_rows
+                    ],
                 }
             session = conn.execute(
                 "SELECT session_id, page_path, title, created_at, updated_at "
@@ -552,28 +604,52 @@ class SQLiteStore:
                     target_id = row[0] if row else None
                 if not source_id or not target_id:
                     continue
+                link_type = str(edge.get("link_type") or "related")
+                incoming_origin = str(edge.get("origin") or "manual")
+                incoming_metadata = {
+                    key: edge[key]
+                    for key in ("confidence", "evidence")
+                    if key in edge
+                }
+                existing = conn.execute(
+                    "SELECT link_id, origin, metadata FROM links "
+                    "WHERE source_page_id = ? AND target_page_id = ? AND link_type = ?",
+                    (str(source_id), str(target_id), link_type),
+                ).fetchone()
                 before = conn.total_changes
-                conn.execute(
-                    "INSERT INTO links(link_id, source_page_id, target_page_id, link_type, "
-                    "origin, metadata, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
-                    "ON CONFLICT(source_page_id, target_page_id, link_type) DO UPDATE SET "
-                    "origin = excluded.origin, metadata = excluded.metadata",
-                    (
-                        str(uuid4()),
-                        str(source_id),
-                        str(target_id),
-                        str(edge.get("link_type") or "related"),
-                        str(edge.get("origin") or "manual"),
-                        _json(
-                            {
-                                key: edge[key]
-                                for key in ("confidence", "evidence")
-                                if key in edge
-                            }
+                if existing:
+                    existing_meta = (
+                        json.loads(existing["metadata"])
+                        if isinstance(existing["metadata"], str)
+                        else dict(existing["metadata"] or {})
+                    )
+                    merged_origin, merged_meta = merge_edge_confidence(
+                        str(existing["origin"]),
+                        existing_meta,
+                        incoming_origin,
+                        incoming_metadata,
+                    )
+                    conn.execute(
+                        "UPDATE links SET origin = ?, metadata = ? WHERE link_id = ?",
+                        (merged_origin, _json(merged_meta), existing["link_id"]),
+                    )
+                else:
+                    incoming_metadata["confidence"] = edge_confidence(
+                        incoming_origin, incoming_metadata
+                    )
+                    conn.execute(
+                        "INSERT INTO links(link_id, source_page_id, target_page_id, link_type, "
+                        "origin, metadata, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            str(uuid4()),
+                            str(source_id),
+                            str(target_id),
+                            link_type,
+                            incoming_origin,
+                            _json(incoming_metadata),
+                            _now(),
                         ),
-                        _now(),
-                    ),
-                )
+                    )
                 written += int(conn.total_changes > before)
         return written
 
@@ -584,32 +660,110 @@ class SQLiteStore:
         depth: int = 1,
         link_types: list[str] | None = None,
     ) -> list[dict[str, Any]]:
-        if depth != 1:
-            raise ValueError("local graph traversal currently supports depth=1")
-        params: list[Any] = [path]
+        if depth < 1 or depth > 3:
+            raise ValueError("graph traversal supports depth between 1 and 3")
         filter_sql = ""
+        link_type_params: list[Any] = []
         if link_types:
             filter_sql = f" AND l.link_type IN ({','.join('?' for _ in link_types)})"
-            params.extend(link_types)
+            link_type_params = list(link_types)
+        if depth == 1:
+            with self.connection() as conn:
+                rows = conn.execute(
+                    "SELECT target.path, v.title, l.link_type, l.origin, l.metadata "
+                    "FROM pages source JOIN links l ON l.source_page_id = source.page_id "
+                    "JOIN pages target ON target.page_id = l.target_page_id "
+                    "JOIN page_versions v ON v.version_id = target.current_version_id "
+                    "WHERE source.path = ? AND target.status = 'active'"
+                    + filter_sql
+                    + " ORDER BY target.path",
+                    [path, *link_type_params],
+                ).fetchall()
+            return [
+                {
+                    "path": row[0],
+                    "title": row[1],
+                    "link_type": row[2],
+                    "origin": row[3],
+                    "metadata": json.loads(row[4]),
+                }
+                for row in rows
+            ]
+
         with self.connection() as conn:
-            rows = conn.execute(
-                "SELECT target.path, v.title, l.link_type, l.origin, l.metadata "
-                "FROM pages source JOIN links l ON l.source_page_id = source.page_id "
-                "JOIN pages target ON target.page_id = l.target_page_id "
-                "JOIN page_versions v ON v.version_id = target.current_version_id "
-                "WHERE source.path = ? AND target.status = 'active'" + filter_sql + " ORDER BY target.path",
-                params,
-            ).fetchall()
-        return [
-            {
-                "path": row[0],
-                "title": row[1],
-                "link_type": row[2],
-                "origin": row[3],
-                "metadata": json.loads(row[4]),
+            start = conn.execute(
+                "SELECT page_id, path FROM pages WHERE path = ?",
+                (path,),
+            ).fetchone()
+            if not start:
+                return []
+            active_page_ids = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT page_id FROM pages WHERE status = 'active'"
+                ).fetchall()
+            ]
+            out_degrees = {
+                row[0]: int(row[1])
+                for row in conn.execute(
+                    "SELECT l.source_page_id, count(*) "
+                    "FROM links l "
+                    "JOIN pages s ON s.page_id = l.source_page_id "
+                    "JOIN pages t ON t.page_id = l.target_page_id "
+                    "WHERE s.status = 'active' AND t.status = 'active' "
+                    "GROUP BY l.source_page_id"
+                ).fetchall()
             }
-            for row in rows
-        ]
+            all_degrees = sorted(out_degrees.get(pid, 0) for pid in active_page_ids)
+            p95_degree = (
+                all_degrees[int(0.95 * (len(all_degrees) - 1))]
+                if all_degrees
+                else 0
+            )
+            hub_cap = max(20, p95_degree)
+
+            visited: set[str] = {str(start["page_id"])}
+            frontier: list[tuple[str, str]] = [(str(start["page_id"]), str(start["path"]))]
+            discovered: list[dict[str, Any]] = []
+
+            for hop in range(1, depth + 1):
+                if not frontier:
+                    break
+                next_frontier: list[tuple[str, str]] = []
+                for current_id, current_path in sorted(frontier, key=lambda item: item[1]):
+                    rows = conn.execute(
+                        "SELECT target.page_id, target.path, v.title, l.link_type, l.origin, l.metadata "
+                        "FROM links l "
+                        "JOIN pages target ON target.page_id = l.target_page_id "
+                        "JOIN page_versions v ON v.version_id = target.current_version_id "
+                        "WHERE l.source_page_id = ? AND target.status = 'active'"
+                        + filter_sql
+                        + " ORDER BY target.path, l.link_type",
+                        [current_id, *link_type_params],
+                    ).fetchall()
+                    for row in rows:
+                        target_id = str(row[0])
+                        if target_id in visited:
+                            continue
+                        visited.add(target_id)
+                        target_path = str(row[1])
+                        discovered.append(
+                            {
+                                "path": target_path,
+                                "title": row[2],
+                                "link_type": row[3],
+                                "origin": row[4],
+                                "metadata": json.loads(row[5]),
+                                "hop": hop,
+                                "via_path": current_path,
+                            }
+                        )
+                        if hop < depth and out_degrees.get(target_id, 0) <= hub_cap:
+                            next_frontier.append((target_id, target_path))
+                frontier = next_frontier
+
+        discovered.sort(key=lambda item: (item["hop"], item["path"]))
+        return discovered
 
     def acquire_lease(
         self,
@@ -891,7 +1045,14 @@ class SQLiteStore:
                 ).fetchone()[0]
             )
 
-    def search(self, query: str, *, num_results: int = 5) -> list[dict[str, Any]]:
+    def search(
+        self,
+        query: str,
+        *,
+        num_results: int = 5,
+        k: int | None = None,
+    ) -> list[dict[str, Any]]:
+        limit = num_results if k is None else k
         tokens = re.findall(r"[\w-]+", query, flags=re.UNICODE)
         if not tokens:
             return []
@@ -960,53 +1121,145 @@ class SQLiteStore:
                     normalized_query,
                     query_pattern,
                     query_pattern,
-                    num_results * 3,
+                    limit * 3,
                     match,
-                    num_results * 3,
-                    num_results * 3,
+                    limit * 3,
+                    limit * 3,
                 ),
             ).fetchall()
-        best_hits: dict[str, dict[str, Any]] = {}
-        token_total = len(unique_tokens)
-        for row in rows:
-            hit_source = row[8]
-            if hit_source == "exact":
-                score = 1.0
-            elif hit_source == "meta":
-                fraction = float(row[7] or 0.0) / token_total
-                path_lower = str(row[1]).casefold()
-                title_lower = str(row[2]).casefold()
-                if normalized_query and title_lower == normalized_query:
-                    score = 0.95
-                elif normalized_query and (
-                    normalized_query in path_lower or normalized_query in title_lower
-                ):
-                    score = min(0.55 + 0.35 * fraction, 0.9)
+            best_hits: dict[str, dict[str, Any]] = {}
+            token_total = len(unique_tokens)
+            for row in rows:
+                hit_source = row[8]
+                if hit_source == "exact":
+                    score = 1.0
+                elif hit_source == "meta":
+                    fraction = float(row[7] or 0.0) / token_total
+                    path_lower = str(row[1]).casefold()
+                    title_lower = str(row[2]).casefold()
+                    if normalized_query and title_lower == normalized_query:
+                        score = 0.95
+                    elif normalized_query and (
+                        normalized_query in path_lower or normalized_query in title_lower
+                    ):
+                        score = min(0.55 + 0.35 * fraction, 0.9)
+                    else:
+                        score = 0.4 * fraction
                 else:
-                    score = 0.4 * fraction
+                    relevance = max(-float(row[7]), 0.0) if row[7] is not None else 0.0
+                    score = relevance / (1 + relevance)
+                    if normalized_query and (
+                        normalized_query in str(row[1]).casefold()
+                        or normalized_query in str(row[2]).casefold()
+                    ):
+                        score = min(score + 0.1, 0.99)
+                if row[3] == "session":
+                    score *= 0.9
+                candidate = {
+                    "page_id": row[0],
+                    "path": row[1],
+                    "title": row[2],
+                    "page_type": row[3],
+                    "snippet": _snippet(row[4], tokens),
+                    "tags": json.loads(row[5]),
+                    "version": row[6],
+                    "score": float(score),
+                }
+                previous = best_hits.get(row[1])
+                if previous is None or candidate["score"] > previous["score"]:
+                    best_hits[row[1]] = candidate
+            hits = list(best_hits.values())
+            hits.sort(key=lambda hit: (-hit["score"], hit["path"]))
+
+            curated_hits = [hit for hit in hits if hit["page_type"] != "session"]
+            session_hits = [hit for hit in hits if hit["page_type"] == "session"]
+            expanded_hits: list[dict[str, Any]] = []
+            if curated_hits and len(curated_hits) < limit:
+                expand_budget = min(2, limit - len(curated_hits))
+                seen_paths = {hit["path"] for hit in curated_hits}
+                type_placeholders = ",".join("?" for _ in _HIGH_SIGNAL_LINK_TYPES)
+                for seed in curated_hits:
+                    if len(expanded_hits) >= expand_budget:
+                        break
+                    seed_id = seed.get("page_id")
+                    if not seed_id:
+                        continue
+                    neighbor_rows = conn.execute(
+                        "SELECT neighbor.page_id, neighbor.path, v.title, v.page_type, "
+                        "v.content_text, v.tags, v.version, l.link_type, l.origin "
+                        "FROM links l "
+                        "JOIN pages neighbor ON neighbor.page_id = CASE "
+                        "WHEN l.source_page_id = ? THEN l.target_page_id "
+                        "ELSE l.source_page_id END "
+                        "JOIN page_versions v ON v.version_id = neighbor.current_version_id "
+                        "WHERE (l.source_page_id = ? OR l.target_page_id = ?) "
+                        "AND neighbor.page_id <> ? "
+                        "AND neighbor.status = 'active' "
+                        "AND neighbor.path NOT LIKE '\\_meta/%' ESCAPE '\\' "
+                        f"AND l.link_type IN ({type_placeholders}) "
+                        "AND NOT (l.origin = 'mention' AND l.link_type = 'related')",
+                        (seed_id, seed_id, seed_id, seed_id, *_HIGH_SIGNAL_LINK_TYPES),
+                    ).fetchall()
+                    neighbor_rows.sort(
+                        key=lambda r: (_LINK_TYPE_PRIORITY.get(str(r[7]), 99), str(r[1]))
+                    )
+                    for nrow in neighbor_rows:
+                        if len(expanded_hits) >= expand_budget:
+                            break
+                        npath = str(nrow[1])
+                        if npath in seen_paths:
+                            continue
+                        seen_paths.add(npath)
+                        expanded_hits.append(
+                            {
+                                "page_id": nrow[0],
+                                "path": npath,
+                                "title": nrow[2],
+                                "page_type": nrow[3],
+                                "snippet": _snippet(nrow[4], tokens),
+                                "tags": json.loads(nrow[5]),
+                                "version": nrow[6],
+                                "score": round(seed["score"] * 0.85, 6),
+                                "expanded_from": seed["path"],
+                            }
+                        )
+
+            if expanded_hits:
+                combined_curated = curated_hits + expanded_hits
+                combined_curated.sort(key=lambda hit: (-hit["score"], hit["path"]))
+                selected_curated = combined_curated[:limit]
+                remaining = max(0, limit - len(selected_curated))
+                selected = selected_curated + session_hits[:remaining]
             else:
-                relevance = max(-float(row[7]), 0.0) if row[7] is not None else 0.0
-                score = relevance / (1 + relevance)
-                if normalized_query and (
-                    normalized_query in str(row[1]).casefold()
-                    or normalized_query in str(row[2]).casefold()
-                ):
-                    score = min(score + 0.1, 0.99)
-            if row[3] == "session":
-                score *= 0.9
-            candidate = {
-                "page_id": row[0],
-                "path": row[1],
-                "title": row[2],
-                "page_type": row[3],
-                "snippet": _snippet(row[4], tokens),
-                "tags": json.loads(row[5]),
-                "version": row[6],
-                "score": float(score),
-            }
-            previous = best_hits.get(row[1])
-            if previous is None or candidate["score"] > previous["score"]:
-                best_hits[row[1]] = candidate
-        hits = list(best_hits.values())
-        hits.sort(key=lambda hit: (-hit["score"], hit["path"]))
-        return select_hits(hits, num_results)
+                selected = select_hits(hits, limit)
+
+            curated_ids = [
+                hit["page_id"]
+                for hit in selected
+                if hit["page_type"] != "session" and hit.get("page_id")
+            ]
+            if curated_ids:
+                id_placeholders = ",".join("?" for _ in curated_ids)
+                contradiction_rows = conn.execute(
+                    "SELECT l.source_page_id, src.path, l.target_page_id, tgt.path "
+                    "FROM links l "
+                    "JOIN pages src ON src.page_id = l.source_page_id "
+                    "JOIN pages tgt ON tgt.page_id = l.target_page_id "
+                    "WHERE l.link_type = 'contradicts' "
+                    "AND src.status = 'active' AND tgt.status = 'active' "
+                    f"AND (l.source_page_id IN ({id_placeholders}) "
+                    f"OR l.target_page_id IN ({id_placeholders}))",
+                    (*curated_ids, *curated_ids),
+                ).fetchall()
+                contradictions: dict[str, set[str]] = {}
+                curated_id_set = set(curated_ids)
+                for src_id, src_path, tgt_id, tgt_path in contradiction_rows:
+                    if src_id in curated_id_set and tgt_path != src_path:
+                        contradictions.setdefault(src_id, set()).add(tgt_path)
+                    if tgt_id in curated_id_set and src_path != tgt_path:
+                        contradictions.setdefault(tgt_id, set()).add(src_path)
+                for hit in selected:
+                    if hit["page_type"] != "session" and hit.get("page_id") in contradictions:
+                        hit["contradicted_by"] = sorted(contradictions[hit["page_id"]])
+
+        return selected

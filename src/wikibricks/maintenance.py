@@ -16,6 +16,7 @@ from typing import Any
 from wikibricks.client import WikiClient
 from wikibricks.curation.backlog import load_curation_backlog
 from wikibricks.curation.digest import undigested_pages
+from wikibricks.curation.graph_analysis import analyze_wiki_graph
 from wikibricks.curation.mentions import new_mention_edges
 from wikibricks.storage.content import insert_search_chunks
 from wikibricks.storage.sqlite_store import SQLiteStore
@@ -174,6 +175,55 @@ def check_database(database_url: str | Path) -> dict[str, Any]:
     }
 
 
+def _analyze_connection_graph(conn: Any) -> dict[str, Any]:
+    page_rows = conn.execute(
+        "SELECT p.path, v.title, v.page_type FROM pages p "
+        "JOIN page_versions v ON v.version_id = p.current_version_id "
+        "WHERE p.status = 'active' AND p.path NOT LIKE '\\_meta/%' ESCAPE '\\' "
+        "AND v.page_type NOT IN ('session', 'archive') ORDER BY p.path"
+    ).fetchall()
+    edge_rows = conn.execute(
+        "SELECT src.path, tgt.path, l.link_type, l.origin FROM links l "
+        "JOIN pages src ON src.page_id = l.source_page_id "
+        "JOIN pages tgt ON tgt.page_id = l.target_page_id "
+        "WHERE src.status = 'active' AND tgt.status = 'active' "
+        "AND src.path NOT LIKE '\\_meta/%' ESCAPE '\\' "
+        "AND tgt.path NOT LIKE '\\_meta/%' ESCAPE '\\'"
+    ).fetchall()
+    pages = [
+        {"path": row[0], "title": row[1], "page_type": row[2]}
+        for row in page_rows
+    ]
+    edges = [
+        {
+            "source_path": row[0],
+            "target_path": row[1],
+            "link_type": row[2],
+            "origin": row[3],
+        }
+        for row in edge_rows
+    ]
+    return analyze_wiki_graph(pages, edges)
+
+
+def _prioritize_undigested(
+    undigested: list[dict[str, Any]],
+    node_metrics: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    if not undigested or not node_metrics:
+        return undigested
+    max_degree = max((int(m.get("degree", 0)) for m in node_metrics.values()), default=0) or 1
+
+    def _priority(item: dict[str, Any]) -> tuple[float, float, int]:
+        metrics = node_metrics.get(item["path"], {})
+        degree = int(metrics.get("degree", 0))
+        betweenness = float(metrics.get("betweenness", 0.0))
+        combined = degree + betweenness * max_degree
+        return (-combined, -betweenness, -degree)
+
+    return sorted(undigested, key=_priority)
+
+
 def curate_database(
     database_url: str | Path,
     *,
@@ -208,7 +258,10 @@ def curate_database(
                 "OR l.target_page_id = p.page_id) ORDER BY p.path"
             ).fetchall()
             curation_backlog = load_curation_backlog(conn)
-            undigested = undigested_pages(conn)
+            graph = _analyze_connection_graph(conn)
+            undigested = _prioritize_undigested(
+                undigested_pages(conn), graph["node_metrics"]
+            )
 
         pruned_sessions = 0
         if prune_archived_sessions_after_days is not None:
@@ -269,6 +322,10 @@ def curate_database(
                 for paths, count in duplicate_rows
             ],
             "orphan_pages": [row[0] for row in orphan_rows],
+            "near_duplicate_pages": graph["near_duplicate_pages"],
+            "hub_pages": graph["hub_pages"],
+            "bridge_pages": graph["bridge_pages"],
+            "community_count": graph["community_count"],
             "curation_backlog": curation_backlog,
             "undigested_pages": undigested,
             "pruned_sessions": pruned_sessions,
@@ -326,7 +383,10 @@ def curate_database(
             "OR l.target_page_id = p.page_id) ORDER BY p.path"
         ).fetchall()
         curation_backlog = load_curation_backlog(conn)
-        undigested = undigested_pages(conn)
+        graph = _analyze_connection_graph(conn)
+        undigested = _prioritize_undigested(
+            undigested_pages(conn), graph["node_metrics"]
+        )
 
     pruned_sessions = 0
     if prune_archived_sessions_after_days is not None:
@@ -372,6 +432,10 @@ def curate_database(
             for paths, count in duplicate_rows
         ],
         "orphan_pages": [row[0] for row in orphan_rows],
+        "near_duplicate_pages": graph["near_duplicate_pages"],
+        "hub_pages": graph["hub_pages"],
+        "bridge_pages": graph["bridge_pages"],
+        "community_count": graph["community_count"],
         "curation_backlog": curation_backlog,
         "undigested_pages": undigested,
         "pruned_sessions": pruned_sessions,

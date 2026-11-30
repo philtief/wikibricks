@@ -7,6 +7,8 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from psycopg.types.json import Jsonb
 
+from wikibricks.storage.content import edge_confidence, merge_edge_confidence
+
 if TYPE_CHECKING:
     from wikibricks.storage.store import PostgresStore
 
@@ -83,28 +85,46 @@ class GraphRepository:
                 if not source_id or not target_id:
                     continue
                 link_type = str(edge.get("link_type") or "related")
-                origin = str(edge.get("origin") or "manual")
-                metadata = {
+                incoming_origin = str(edge.get("origin") or "manual")
+                incoming_metadata = {
                     key: edge[key]
                     for key in ("confidence", "evidence")
                     if key in edge
                 }
-                result = conn.execute(
-                    "INSERT INTO links "
-                    "(link_id, source_page_id, target_page_id, link_type, "
-                    "origin, metadata) VALUES (%s, %s, %s, %s, %s, %s) "
-                    "ON CONFLICT (source_page_id, target_page_id, link_type) "
-                    "DO UPDATE SET origin = excluded.origin, "
-                    "metadata = excluded.metadata",
-                    (
-                        uuid4(),
-                        UUID(str(source_id)),
-                        UUID(str(target_id)),
-                        link_type,
-                        origin,
-                        Jsonb(metadata),
-                    ),
-                )
+                existing = conn.execute(
+                    "SELECT link_id, origin, metadata FROM links "
+                    "WHERE source_page_id = %s AND target_page_id = %s AND link_type = %s "
+                    "FOR UPDATE",
+                    (UUID(str(source_id)), UUID(str(target_id)), link_type),
+                ).fetchone()
+                if existing:
+                    merged_origin, merged_meta = merge_edge_confidence(
+                        str(existing[1]),
+                        dict(existing[2] or {}),
+                        incoming_origin,
+                        incoming_metadata,
+                    )
+                    result = conn.execute(
+                        "UPDATE links SET origin = %s, metadata = %s WHERE link_id = %s",
+                        (merged_origin, Jsonb(merged_meta), existing[0]),
+                    )
+                else:
+                    incoming_metadata["confidence"] = edge_confidence(
+                        incoming_origin, incoming_metadata
+                    )
+                    result = conn.execute(
+                        "INSERT INTO links "
+                        "(link_id, source_page_id, target_page_id, link_type, "
+                        "origin, metadata) VALUES (%s, %s, %s, %s, %s, %s)",
+                        (
+                            uuid4(),
+                            UUID(str(source_id)),
+                            UUID(str(target_id)),
+                            link_type,
+                            incoming_origin,
+                            Jsonb(incoming_metadata),
+                        ),
+                    )
                 written += result.rowcount
         return written
 

@@ -1351,3 +1351,34 @@ def test_run_curator_keys_cursors_by_living_page_with_legacy_fallback(tmp_path: 
     assert legacy_items[0]["status"] == "no_evidence"
 
 
+def test_build_request_includes_capped_one_hop_linked_neighbors_of_living_page(
+    tmp_path: Path,
+):
+    from wikibricks_curator.evidence import build_request
+
+    store, item = _populate(tmp_path)
+    edges = []
+    for idx in range(7):
+        neighbor = f"topics/sibling-{idx:02d}"
+        store.write_page(neighbor, f"Sibling {idx}", {"summary": "s", "body": "neighbor"})
+        edges.append(
+            {
+                "source_path": "topics/alpha" if idx % 2 == 0 else neighbor,
+                "target_path": neighbor if idx % 2 == 0 else "topics/alpha",
+                "link_type": "related",
+                "origin": "manual",
+            }
+        )
+    store.commit_edges(edges)
+
+    with store.connection() as conn:
+        result = build_request(conn, item, related=0)
+
+    assert result is not None
+    paths = [page["path"] for page in result["request"]["current_pages"]]
+    assert "topics/alpha" in paths
+    sibling_paths = [p for p in paths if p.startswith("topics/sibling-")]
+    assert len(sibling_paths) == 5
+    assert all(page["evidence_id"] in result["evidence_ids"] for page in result["pages"])
+
+

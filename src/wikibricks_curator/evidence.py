@@ -22,8 +22,10 @@ def _active_pages(
     conn: sqlite3.Connection,
     *,
     paths: set[str],
+    living_page: str | None = None,
     project: str,
     related: int,
+    max_linked_neighbors: int = 5,
 ) -> list[dict[str, Any]]:
     candidates: list[str] = []
     if paths:
@@ -34,6 +36,32 @@ def _active_pages(
             tuple(paths),
         ).fetchall()
         candidates.extend(row[0] for row in rows)
+
+    if living_page and living_page in candidates and max_linked_neighbors > 0:
+        neighbor_rows = conn.execute(
+            "SELECT neighbor.path, "
+            "min(CASE WHEN l.origin = 'mention' THEN 1 ELSE 0 END) AS is_mention "
+            "FROM pages src "
+            "JOIN links l ON l.source_page_id = src.page_id OR l.target_page_id = src.page_id "
+            "JOIN pages neighbor ON neighbor.page_id = CASE "
+            "WHEN l.source_page_id = src.page_id THEN l.target_page_id "
+            "ELSE l.source_page_id END "
+            "WHERE src.path = ? AND src.status = 'active' "
+            "AND neighbor.status = 'active' "
+            "AND neighbor.path <> src.path "
+            "AND neighbor.path NOT LIKE '\\_meta/%' ESCAPE '\\' "
+            "GROUP BY neighbor.path "
+            "ORDER BY is_mention ASC, neighbor.path ASC",
+            (living_page,),
+        ).fetchall()
+        added_neighbors = 0
+        for row in neighbor_rows:
+            if added_neighbors >= max_linked_neighbors:
+                break
+            neighbor_path = str(row[0])
+            if neighbor_path not in candidates:
+                candidates.append(neighbor_path)
+                added_neighbors += 1
 
     if related > 0 and len(candidates) < related + len(paths):
         database_path = _database_path(conn)
@@ -176,6 +204,7 @@ def build_request(
     pages = _active_pages(
         conn,
         paths=paths,
+        living_page=living_page,
         project=project,
         related=related,
     )
