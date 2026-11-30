@@ -336,7 +336,7 @@ class LakebaseHybridSearch:
     def _current_page_where() -> str:
         return (
             "d.replica_id = %s AND d.document_kind = 'page' "
-            "AND d.local_sequence <= %s AND d.embedding_model = %s "
+            "AND d.local_sequence <= %s "
             "AND d.local_sequence = (SELECT max(newer.local_sequence) "
             "FROM remote_search_documents newer WHERE newer.replica_id = d.replica_id "
             "AND newer.document_kind = 'page' AND newer.page_path = d.page_path "
@@ -363,16 +363,16 @@ class LakebaseHybridSearch:
             rows = conn.execute(
                 "SELECT d.page_path FROM remote_search_documents d WHERE "
                 + where
-                + "AND d.embedding IS NOT NULL "
+                + "AND d.embedding_model = %s AND d.embedding IS NOT NULL "
                 "AND d.page_path IS DISTINCT FROM %s "
                 "ORDER BY d.embedding <=> %s::vector, "
                 "d.page_path, d.chunk_index LIMIT %s",
                 (
                     replica_id,
                     watermark,
+                    watermark,
+                    watermark,
                     self.embedding_model,
-                    watermark,
-                    watermark,
                     query["page_path"],
                     json.dumps(
                         [float(value) for value in query["embedding"]],
@@ -397,24 +397,25 @@ class LakebaseHybridSearch:
         )
         with self.store.connection() as conn:
             rows = conn.execute(
+                "SELECT page_path, score FROM ("
                 "SELECT d.page_path, "
                 + score
-                + " AS score FROM remote_search_documents d WHERE "
+                + " AS score, d.chunk_index FROM remote_search_documents d WHERE "
                 + where
                 + "AND d.page_path IS DISTINCT FROM %s "
-                "ORDER BY score, d.page_path, d.chunk_index LIMIT %s",
+                "ORDER BY score, d.page_path, d.chunk_index LIMIT %s"
+                ") ranked WHERE score < 0 ORDER BY score, page_path, chunk_index",
                 (
                     query["content_text"],
                     replica_id,
                     watermark,
-                    self.embedding_model,
                     watermark,
                     watermark,
                     query["page_path"],
                     maximum,
                 ),
             ).fetchall()
-        return [str(row[0]) for row in rows]
+        return [str(row[0]) for row in rows if row[1] is not None and float(row[1]) < 0]
 
     def _current_pages(
         self,

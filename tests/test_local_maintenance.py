@@ -413,3 +413,115 @@ def test_local_curation_prunes_only_old_fully_archived_sessions(postgres_url: st
     assert result["pruned_sessions"] == 1
     assert store.read_page("test-harness-sessions/u/1970/01/01/archived") is None
     assert store.read_page("test-harness-sessions/u/1970/01/01/pending") is not None
+
+
+def test_sqlite_curation_prunes_only_old_fully_archived_sessions_and_cleans_fts(
+    tmp_path: Path,
+):
+    from datetime import datetime, timedelta, timezone
+
+    database_path = tmp_path / "prune.db"
+    store = SQLiteStore(database_path)
+    store.migrate()
+    for external_id in ("archived-old", "pending-old", "archived-recent"):
+        store.ingest_session(
+            SessionRecord(
+                harness="test-harness",
+                external_id=external_id,
+                user_id="u",
+                events=[SessionEvent("0", "user", f"unique marker {external_id}")],
+            )
+        )
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat()
+    now_ts = datetime.now(timezone.utc).isoformat()
+    with store.connection(write=True) as conn:
+        conn.execute(
+            "UPDATE sessions SET updated_at = ? WHERE external_id IN ('archived-old', 'pending-old')",
+            (old_ts,),
+        )
+        conn.execute(
+            "UPDATE sync_outbox SET acknowledged_at = ? "
+            "WHERE entity_kind = 'session_event_version' AND version_id IN ("
+            "SELECT v.version_id FROM session_event_versions v "
+            "JOIN session_events e ON e.event_id = v.event_id "
+            "JOIN sessions s ON s.session_id = e.session_id "
+            "WHERE s.external_id IN ('archived-old', 'archived-recent'))",
+            (now_ts,),
+        )
+
+    result = curate_database(database_path, prune_archived_sessions_after_days=30)
+
+    assert result["pruned_sessions"] == 1
+    assert store.read_page("test-harness-sessions/u/1970/01/01/archived-old") is None
+    assert store.read_page("test-harness-sessions/u/1970/01/01/pending-old") is not None
+    assert store.read_page("test-harness-sessions/u/1970/01/01/archived-recent") is not None
+    assert store.search("archived-old") == []
+    with store.connection() as conn:
+        chunks = conn.execute("SELECT count(*) FROM session_search_chunks").fetchone()[0]
+        fts = conn.execute("SELECT count(*) FROM session_search_fts").fetchone()[0]
+    assert chunks == fts
+
+
+def test_meta_prefix_like_escapes_underscore_in_curate_digest_and_browse(
+    tmp_path: Path,
+):
+    from wikibricks.browse import route
+
+    database_path = tmp_path / "underscore.db"
+    store = SQLiteStore(database_path)
+    store.migrate()
+    store.write_page("xmeta/real", "XMeta Real", {"summary": " ", "body": "real page"})
+
+    result = curate_database(database_path)
+
+    assert "xmeta/real" in result["orphan_pages"]
+    assert "_meta/index" not in result["orphan_pages"]
+    assert any(item["path"] == "xmeta/real" for item in result["undigested_pages"])
+    status, html = route(database_path, "/", {})
+    assert status == 200
+    assert "xmeta/real" in html
+    assert "1 pages" in html
+
+
+def test_sqlite_restore_removes_stale_wal_and_shm_and_rejects_existing_target(
+    tmp_path: Path,
+):
+    source = tmp_path / "source.db"
+    backup = tmp_path / "backup.db"
+    restored = tmp_path / "restored.db"
+    _populate_store(source)
+    backup_database(source, backup)
+
+    # Reject non-empty existing target without deleting its WAL/SHM.
+    existing = tmp_path / "existing.db"
+    _populate_store(existing)
+    existing_wal = Path(f"{existing}-wal")
+    existing_wal.write_bytes(b"keep-me")
+    with pytest.raises(RuntimeError, match="already exists"):
+        restore_database(backup, existing)
+    assert existing_wal.read_bytes() == b"keep-me"
+
+    # Stale WAL/SHM from a later WAL transaction on the same DB lineage must be
+    # removed so SQLite cannot replay stale WAL frames onto the restored database.
+    with closing(sqlite3.connect(source)) as conn:
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute(
+            "INSERT INTO operations(operation_id, op_type, path, created_at) "
+            "VALUES ('stale-wal-op', 'test', 'topics/stale', '2026-01-01T00:00:00+00:00')"
+        )
+        conn.commit()
+        stale_wal = Path(f"{restored}-wal")
+        stale_shm = Path(f"{restored}-shm")
+        stale_wal.write_bytes(Path(f"{source}-wal").read_bytes())
+        if Path(f"{source}-shm").exists():
+            stale_shm.write_bytes(Path(f"{source}-shm").read_bytes())
+
+    restore_database(backup, restored)
+
+    assert check_database(restored)["ok"] is True
+    assert WikiClient(restored).read_page("topics/backup")["content"]["body"] == "compact backup marker"
+    with SQLiteStore(restored).connection() as conn:
+        leaked = conn.execute(
+            "SELECT count(*) FROM operations WHERE operation_id = 'stale-wal-op'"
+        ).fetchone()[0]
+    assert leaked == 0

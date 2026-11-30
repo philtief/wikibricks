@@ -99,3 +99,31 @@ def test_config_environment_values_and_cli_defaults(tmp_path: Path):
     assert config.sync_profile == "fevm"
     assert config.sync_project == "wikibricks"
     assert isinstance(config, WikiBricksConfig)
+
+
+def test_cli_build_parser_uses_config_database_url_and_sync_defaults(tmp_path: Path):
+    from wikibricks.cli import build_parser
+
+    config = load_config(
+        home=tmp_path,
+        environ={
+            "WIKIBRICKS_DATABASE_URL": "postgresql://example/wikibricks",
+            "WIKIBRICKS_SYNC_PROFILE": "fevm",
+            "WIKIBRICKS_SYNC_PROJECT": "memory-proj",
+            "WIKIBRICKS_SYNC_BRANCH": "staging",
+            "WIKIBRICKS_SYNC_ENDPOINT": "secondary",
+            "WIKIBRICKS_SYNC_DATABASE": "custom_db",
+        },
+    )
+    parser = build_parser(config)
+
+    parsed_check = parser.parse_args(["check"])
+    assert parsed_check.database_url == "postgresql://example/wikibricks"
+
+    # Profile and project are not required when populated from config.
+    parsed_sync = parser.parse_args(["sync", "lakebase"])
+    assert parsed_sync.profile == "fevm"
+    assert parsed_sync.project == "memory-proj"
+    assert parsed_sync.branch == "staging"
+    assert parsed_sync.endpoint == "secondary"
+    assert parsed_sync.database == "custom_db"

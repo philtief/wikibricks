@@ -324,3 +324,30 @@ def test_install_omnigent_alias_rejects_old_version_before_writing(tmp_path: Pat
 
     assert not (tmp_path / ".agents").exists()
     assert not (tmp_path / ".wikibricks").exists()
+
+
+def test_load_yaml_mapping_handles_none_and_rejects_non_mappings(tmp_path: Path):
+    from wikibricks.install_io import load_yaml_mapping
+
+    empty = tmp_path / "empty.yml"
+    empty.write_text("# comment only\n")
+    assert load_yaml_mapping(empty) == {}
+
+    empty_section = tmp_path / "section.yml"
+    empty_section.write_text("extensions:\n")
+    assert load_yaml_mapping(empty_section, parent="extensions") == {"extensions": {}}
+
+    for name, body in (
+        ("list.yml", "[]\n"),
+        ("false.yml", "false\n"),
+        ("zero.yml", "0\n"),
+    ):
+        bad = tmp_path / name
+        bad.write_text(body)
+        with pytest.raises(RuntimeError, match="top level must be a mapping"):
+            load_yaml_mapping(bad)
+
+    bad_section = tmp_path / "bad_section.yml"
+    bad_section.write_text("extensions: []\n")
+    with pytest.raises(RuntimeError, match="extensions must be a mapping"):
+        load_yaml_mapping(bad_section, parent="extensions")

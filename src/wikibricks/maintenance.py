@@ -9,7 +9,7 @@ import sqlite3
 import subprocess
 import tempfile
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +44,7 @@ _FINGERPRINT_TABLES = (
     "archive_events",
     "archive_batch_events",
     "curated_pages",
+    "session_topics",
 )
 
 
@@ -202,12 +203,62 @@ def curate_database(
         with store.connection() as conn:
             orphan_rows = conn.execute(
                 "SELECT p.path FROM pages p WHERE p.status = 'active' "
-                "AND p.path NOT LIKE '_meta/%' AND NOT EXISTS ("
+                "AND p.path NOT LIKE '\\_meta/%' ESCAPE '\\' AND NOT EXISTS ("
                 "SELECT 1 FROM links l WHERE l.source_page_id = p.page_id "
                 "OR l.target_page_id = p.page_id) ORDER BY p.path"
             ).fetchall()
             curation_backlog = load_curation_backlog(conn)
             undigested = undigested_pages(conn)
+
+        pruned_sessions = 0
+        if prune_archived_sessions_after_days is not None:
+            cutoff = (
+                datetime.now(timezone.utc)
+                - timedelta(days=prune_archived_sessions_after_days)
+            ).isoformat()
+            with store.connection(write=True) as conn:
+                candidates = conn.execute(
+                    "SELECT s.session_id FROM sessions s "
+                    "WHERE s.updated_at < ? "
+                    "AND EXISTS (SELECT 1 FROM session_events e "
+                    "WHERE e.session_id = s.session_id) "
+                    "AND NOT EXISTS ("
+                    "SELECT 1 FROM session_event_versions v "
+                    "JOIN session_events e ON e.event_id = v.event_id "
+                    "WHERE e.session_id = s.session_id AND NOT EXISTS ("
+                    "SELECT 1 FROM sync_outbox o "
+                    "WHERE o.entity_kind = 'session_event_version' "
+                    "AND o.version_id = v.version_id "
+                    "AND o.acknowledged_at IS NOT NULL)) "
+                    "ORDER BY s.session_id",
+                    (cutoff,),
+                ).fetchall()
+                session_ids = [row[0] for row in candidates]
+                for offset in range(0, len(session_ids), 500):
+                    chunk = session_ids[offset : offset + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    conn.execute(
+                        "DELETE FROM session_search_fts WHERE version_id IN ("
+                        "SELECT v.version_id FROM session_event_versions v "
+                        "JOIN session_events e ON e.event_id = v.event_id "
+                        f"WHERE e.session_id IN ({placeholders}))",
+                        chunk,
+                    )
+                    conn.execute(
+                        "DELETE FROM sync_outbox "
+                        "WHERE entity_kind = 'session_event_version' "
+                        "AND acknowledged_at IS NOT NULL AND version_id IN ("
+                        "SELECT v.version_id FROM session_event_versions v "
+                        "JOIN session_events e ON e.event_id = v.event_id "
+                        f"WHERE e.session_id IN ({placeholders}))",
+                        chunk,
+                    )
+                    deleted = conn.execute(
+                        f"DELETE FROM sessions WHERE session_id IN ({placeholders})",
+                        chunk,
+                    )
+                    pruned_sessions += deleted.rowcount
+
         result = {
             "ok": True,
             "index": index_result,
@@ -220,7 +271,7 @@ def curate_database(
             "orphan_pages": [row[0] for row in orphan_rows],
             "curation_backlog": curation_backlog,
             "undigested_pages": undigested,
-            "pruned_sessions": 0,
+            "pruned_sessions": pruned_sessions,
             "linked_pages": linked_pages,
             "pending_outbox": store.outbox_count(),
         }
@@ -270,7 +321,7 @@ def curate_database(
     with store.connection() as conn:
         orphan_rows = conn.execute(
             "SELECT p.path FROM pages p WHERE p.status = 'active' "
-            "AND p.path NOT LIKE '_meta/%' "
+            "AND p.path NOT LIKE '\\_meta/%' ESCAPE '\\' "
             "AND NOT EXISTS (SELECT 1 FROM links l WHERE l.source_page_id = p.page_id "
             "OR l.target_page_id = p.page_id) ORDER BY p.path"
         ).fetchall()
@@ -401,7 +452,7 @@ def backup_database(database_url: str | Path, output: Path) -> Path:
 def restore_database(backup: Path, database_url: str | Path) -> None:
     if not is_postgres_target(database_url):
         target = Path(database_url)
-        if target.exists() and target.stat().st_size:
+        if target.exists() and (target.is_dir() or target.stat().st_size > 0):
             raise RuntimeError("restore target database already exists")
         with backup.open("rb") as handle:
             magic = handle.read(2)
@@ -435,7 +486,11 @@ def restore_database(backup: Path, database_url: str | Path) -> None:
                 try:
                     with closing(sqlite3.connect(temporary)) as destination:
                         source.backup(destination)
+                    for sidecar in (Path(f"{target}-wal"), Path(f"{target}-shm")):
+                        sidecar.unlink(missing_ok=True)
                     temporary.replace(target)
+                    for sidecar in (Path(f"{target}-wal"), Path(f"{target}-shm")):
+                        sidecar.unlink(missing_ok=True)
                 finally:
                     temporary.unlink(missing_ok=True)
         finally:
@@ -475,7 +530,8 @@ def database_fingerprint(database_url: str | Path) -> dict[str, dict[str, Any]]:
                 row[0]
                 for row in conn.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
-                    "AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%_fts%' ORDER BY name"
+                    "AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' "
+                    "AND name NOT LIKE '%\\_fts%' ESCAPE '\\' ORDER BY name"
                 )
             ]
             for table in tables:

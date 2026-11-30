@@ -31,13 +31,17 @@ def load_yaml_mapping(path: Path, *, parent: str | None = None) -> dict[str, Any
     if not path.exists():
         return {}
     try:
-        value = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
         raise RuntimeError(f"Cannot update YAML config {path}: {exc}") from exc
+    value: Any = {} if raw is None else raw
     if not isinstance(value, dict):
         raise RuntimeError(f"Cannot update YAML config {path}: top level must be a mapping")
-    if parent is not None and parent in value and not isinstance(value[parent], dict):
-        raise RuntimeError(f"Cannot update YAML config {path}: {parent} must be a mapping")
+    if parent is not None and parent in value:
+        if value[parent] is None:
+            value[parent] = {}
+        elif not isinstance(value[parent], dict):
+            raise RuntimeError(f"Cannot update YAML config {path}: {parent} must be a mapping")
     return value
 
 

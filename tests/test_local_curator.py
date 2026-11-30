@@ -551,7 +551,7 @@ def test_run_curator_creates_page_then_stops_at_cursor(tmp_path: Path):
     assert project["counts"] == {"applied": 1}
     assert project["proposals"][0]["operation"] == "create_page"
     assert store.read_page("topics/create-project")["version"] == 1
-    assert store.get_sync_cursor("curator:create-project")["newest_evidence_at"]
+    assert store.get_sync_cursor("curator:topics/create-project")["newest_evidence_at"]
 
     with store.connection(write=True) as conn:
         conn.execute(
@@ -733,8 +733,8 @@ def test_run_curator_reports_errors_and_processes_other_projects(tmp_path: Path)
     statuses = {item["project"]: item["status"] for item in result["projects"]}
     assert statuses == {"failed-project": "error", "passed-project": "applied"}
     assert result["errors"] == 1
-    assert store.get_sync_cursor("curator:failed-project") == {}
-    assert store.get_sync_cursor("curator:passed-project")
+    assert store.get_sync_cursor("curator:topics/failed-project") == {}
+    assert store.get_sync_cursor("curator:topics/passed-project")
 
 
 def test_run_curator_drops_a_miscited_group_and_keeps_the_rest(tmp_path: Path):
@@ -792,7 +792,7 @@ def test_dry_run_reports_proposals_without_writes(tmp_path: Path):
     assert store.read_page("topics/dry-run") is None
     with store.connection() as conn:
         assert conn.execute("SELECT count(*) FROM curation_runs").fetchone()[0] == 0
-    assert store.get_sync_cursor("curator:dry-run") == {}
+    assert store.get_sync_cursor("curator:topics/dry-run") == {}
 
 
 def test_prompt_schema_and_policy_reject_forbidden_operations(tmp_path: Path):
@@ -967,7 +967,7 @@ def test_dry_run_without_changes_does_not_advance_the_cursor(tmp_path: Path):
     )
 
     assert result["projects"][0]["status"] == "no_changes"
-    assert store.get_sync_cursor("curator:quiet") == {}
+    assert store.get_sync_cursor("curator:topics/quiet") == {}
 
 
 def test_shrink_guard_handles_pages_without_a_summary():
@@ -1142,4 +1142,212 @@ def test_run_digest_adds_a_card_and_key_points_and_keeps_the_body(tmp_path: Path
     requested.clear()
     assert run_digest(store.database_path, chat=chat, limit=10)["pages"] == []
     assert requested == []
+
+
+def test_chat_json_supports_list_content_blocks_safe_fences_salvage_and_closes_response():
+    from wikibricks_curator.gateway import chat_json
+
+    closed = []
+
+    class ClosingResponse:
+        def __init__(self, body: str) -> None:
+            self.body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            closed.append(True)
+
+        def read(self) -> bytes:
+            return self.body.encode("utf-8")
+
+    def make_opener(content):
+        def fake_opener(request: Request, timeout: float):
+            return ClosingResponse(
+                json.dumps({"choices": [{"message": {"content": content}}]})
+            )
+
+        return fake_opener
+
+    # 1. List-shaped content blocks (reasoning + text)
+    list_blocks = [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "thinking"}]},
+        {"type": "text", "text": '```json {"proposals": []}```'},
+    ]
+    assert chat_json(
+        "s", {}, {}, base_url="https://x.example", token="t", model="m",
+        opener=make_opener(list_blocks),
+    ) == {"proposals": []}
+
+    # 2. Unclosed fence
+    assert chat_json(
+        "s", {}, {}, base_url="https://x.example", token="t", model="m",
+        opener=make_opener('```json\n{"proposals": [{"ok": 1}]}'),
+    ) == {"proposals": [{"ok": 1}]}
+
+    # 3. Truncated JSON inside proposals array salvages complete objects
+    truncated = (
+        '```json\n{"proposals": ['
+        '{"group": "g1", "path": "topics/one"}, '
+        '{"group": "g2", "body": "cut off'
+    )
+    assert chat_json(
+        "s", {}, {}, base_url="https://x.example", token="t", model="m",
+        opener=make_opener(truncated),
+    ) == {"proposals": [{"group": "g1", "path": "topics/one"}]}
+
+    assert len(closed) == 3
+
+
+def test_evidence_returns_empty_when_no_messages_selected(tmp_path: Path):
+    from wikibricks_curator.evidence import build_request
+
+    store = _store(tmp_path)
+    # Session has only tool_call events (no user/assistant messages), so selected == [].
+    _ingest(
+        store,
+        "tools-only",
+        "/Users/u/work/tools-proj",
+        NEW_SESSION,
+        [SessionEvent("tool-1", "tool_call", "ls -la")],
+    )
+    item = {
+        "project": "tools-proj",
+        "living_page": "topics/tools-proj",
+        "pages": [],
+        "last_page_update": None,
+    }
+    with store.connection() as conn:
+        assert build_request(conn, item) is None
+
+
+def test_run_curator_isolates_evidence_and_manifest_errors_per_project(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from wikibricks_curator import curator as curator_mod
+
+    store = _store(tmp_path)
+    _backlog_project(store, project="aaa-broken-evidence")
+    _backlog_project(store, project="bbb-broken-manifest")
+    _backlog_project(store, project="ccc-healthy")
+
+    real_build_request = curator_mod.build_request
+    real_store_manifest = curator_mod.store_manifest
+
+    def flaky_build_request(conn, item, **kwargs):
+        if item["project"] == "aaa-broken-evidence":
+            raise ValueError("corrupt evidence")
+        return real_build_request(conn, item, **kwargs)
+
+    def flaky_store_manifest(target_store, manifest):
+        if any(p["path"] == "topics/bbb-broken-manifest" for p in manifest["patches"]):
+            raise RuntimeError("manifest storage failed")
+        return real_store_manifest(target_store, manifest)
+
+    monkeypatch.setattr(curator_mod, "build_request", flaky_build_request)
+    monkeypatch.setattr(curator_mod, "store_manifest", flaky_store_manifest)
+
+    def chat(_prompt: str, request: dict, _schema: dict) -> dict:
+        return {
+            "proposals": [
+                _proposal(
+                    operation="create_page",
+                    path=request["living_page"],
+                    evidence_id=request["evidence"][0]["evidence_id"],
+                )
+            ]
+        }
+
+    result = curator_mod.run_curator(store.database_path, chat=chat, projects=3)
+    statuses = {item["project"]: item["status"] for item in result["projects"]}
+    assert statuses == {
+        "aaa-broken-evidence": "error",
+        "bbb-broken-manifest": "error",
+        "ccc-healthy": "applied",
+    }
+    assert result["errors"] == 2
+    assert store.read_page("topics/ccc-healthy") is not None
+
+
+def test_run_curator_handles_rerun_with_different_proposals_when_cursor_did_not_advance(
+    tmp_path: Path,
+):
+    from wikibricks_curator.curator import run_curator
+
+    store = _store(tmp_path)
+    _backlog_project(store, project="rerun-proj")
+    bodies = iter(["First wording from model.", "Second wording from model."])
+
+    def chat(_prompt: str, request: dict, _schema: dict) -> dict:
+        return {
+            "proposals": [
+                _proposal(
+                    operation="create_page",
+                    path=request["living_page"],
+                    evidence_id=request["evidence"][0]["evidence_id"],
+                    body=next(bodies),
+                )
+            ]
+        }
+
+    # First run stores manifest without advancing cursor (simulate crash by clearing cursor).
+    first = run_curator(store.database_path, chat=chat, projects=1, apply=False)
+    assert first["projects"][0]["status"] == "review_required"
+    store.set_sync_cursor("curator:topics/rerun-proj", {})
+    store.set_sync_cursor("curator:rerun-proj", {})
+
+    second = run_curator(store.database_path, chat=chat, projects=1, apply=True)
+    assert second["errors"] == 0
+    assert second["projects"][0]["status"] == "applied"
+    assert second["projects"][0]["run_id"] != first["projects"][0]["run_id"]
+
+
+def test_run_curator_keys_cursors_by_living_page_with_legacy_fallback(tmp_path: Path):
+    from wikibricks_curator.curator import run_curator
+
+    store = _store(tmp_path)
+    # Two routed pages sharing the same project stem ("foo"): topics/foo and projects/foo.
+    _ingest(store, "topic-s", "/Users/u/work/code", _recent_timestamp(1),
+            [SessionEvent("u1", "user", "topic foo fact")])
+    _ingest(store, "proj-s", "/Users/u/work/code", _recent_timestamp(1),
+            [SessionEvent("u2", "user", "project foo fact")])
+    with store.connection(write=True) as conn:
+        ids = {
+            row["external_id"]: row["session_id"]
+            for row in conn.execute("SELECT external_id, session_id FROM sessions").fetchall()
+        }
+        conn.executemany(
+            "INSERT INTO session_topics(session_id, page_path, origin, created_at) VALUES (?, ?, 'manual', ?)",
+            [
+                (ids["topic-s"], "topics/foo", _recent_timestamp(1)),
+                (ids["proj-s"], "projects/foo", _recent_timestamp(1)),
+            ],
+        )
+
+    def chat(_prompt: str, request: dict, _schema: dict) -> dict:
+        return {
+            "proposals": [
+                _proposal(
+                    operation="create_page",
+                    path=request["living_page"],
+                    evidence_id=request["evidence"][0]["evidence_id"],
+                )
+            ]
+        }
+
+    result = run_curator(store.database_path, chat=chat, projects=2)
+    by_page = {item["living_page"]: item["status"] for item in result["projects"]}
+    assert by_page == {"topics/foo": "applied", "projects/foo": "applied"}
+    assert store.get_sync_cursor("curator:topics/foo")["newest_evidence_at"]
+    assert store.get_sync_cursor("curator:projects/foo")["newest_evidence_at"]
+
+    # Verify legacy cursor fallback: a brand-new project with only `curator:<project>` set.
+    _backlog_project(store, project="legacy-proj")
+    store.set_sync_cursor("curator:legacy-proj", {"newest_evidence_at": _recent_timestamp(0)})
+    legacy_result = run_curator(store.database_path, chat=chat, projects=5)
+    legacy_items = [item for item in legacy_result["projects"] if item["project"] == "legacy-proj"]
+    assert legacy_items[0]["status"] == "no_evidence"
+
 

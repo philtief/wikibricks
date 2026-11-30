@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterator
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +40,7 @@ def note_to_session(path: Path, *, user_id: str, root: Path | None = None) -> Se
     if not any(event.content.strip() for event in events):
         raise ValueError(f"note holds no text: {path}")
     started_at = _started_at(sidecar, path)
+    updated_at = _updated_at(started_at, path)
     metadata: dict[str, Any] = {"title": _title(sidecar, text, path)}
     metadata.update({key: sidecar[key] for key in _SIDECAR_KEYS if key in sidecar})
     return SessionRecord(
@@ -48,7 +49,7 @@ def note_to_session(path: Path, *, user_id: str, root: Path | None = None) -> Se
         user_id=user_id,
         events=events,
         started_at=started_at,
-        updated_at=started_at,
+        updated_at=updated_at,
         metadata=metadata,
     )
 
@@ -106,17 +107,35 @@ def _external_id(sidecar: dict[str, Any], path: Path, root: Path | None) -> str:
         # The id also becomes a page path segment, so keep it path safe.
         return _UNSAFE.sub("-", str(configured)).strip("-")
     relative = path.relative_to(root) if root else Path(path.name)
+    siblings = sum(1 for ext in NOTE_SUFFIXES if path.with_suffix(ext).is_file())
+    if siblings > 1:
+        return relative.with_suffix(path.suffix.lower()).as_posix()
     return relative.with_suffix("").as_posix()
 
 
 def _started_at(sidecar: dict[str, Any], path: Path) -> str:
     configured = sidecar.get("started_at")
     if configured:
+        if isinstance(configured, datetime):
+            moment = configured if configured.tzinfo else configured.replace(tzinfo=timezone.utc)
+            return moment.isoformat()
+        if isinstance(configured, date):
+            return f"{configured.isoformat()}T00:00:00+00:00"
         return str(configured)
     dated = _DATE_PREFIX.match(path.name)
     if dated:
         return f"{dated.group(1)}T00:00:00+00:00"
     return datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+
+
+def _updated_at(started_at: str, path: Path) -> str:
+    mtime = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+    try:
+        parsed = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+    except ValueError:
+        return mtime.isoformat()
+    started = parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    return max(started, mtime).isoformat()
 
 
 def _title(sidecar: dict[str, Any], text: str, path: Path) -> str:

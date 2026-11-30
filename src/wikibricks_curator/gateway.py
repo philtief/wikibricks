@@ -4,10 +4,53 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from typing import Any
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+
+_OPEN_FENCE = re.compile(r"^```[a-zA-Z0-9_-]*\s*")
+_CLOSE_FENCE = re.compile(r"\s*```$")
+_PROPOSALS_PREFIX = re.compile(r'^\s*\{\s*"proposals"\s*:\s*\[')
+
+
+def _strip_fence(text: str) -> str:
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        stripped = _OPEN_FENCE.sub("", stripped, count=1)
+        stripped = _CLOSE_FENCE.sub("", stripped, count=1)
+    return stripped.strip()
+
+
+def _salvage_proposals(text: str) -> dict[str, Any] | None:
+    match = _PROPOSALS_PREFIX.match(text)
+    if match is None:
+        return None
+    decoder = json.JSONDecoder()
+    salvaged: list[dict[str, Any]] = []
+    idx = match.end()
+    length = len(text)
+    while idx < length:
+        while idx < length and text[idx] in " \t\r\n":
+            idx += 1
+        if idx >= length or text[idx] == "]":
+            break
+        try:
+            item, end = decoder.raw_decode(text, idx)
+        except ValueError:
+            break
+        if not isinstance(item, dict):
+            return None
+        salvaged.append(item)
+        idx = end
+        while idx < length and text[idx] in " \t\r\n":
+            idx += 1
+        if idx < length and text[idx] == ",":
+            idx += 1
+        else:
+            break
+    return {"proposals": salvaged} if salvaged else None
 
 
 def resolve_token(profile: str | None) -> str:
@@ -47,15 +90,21 @@ def _json_content(response: Any) -> dict[str, Any]:
         raise RuntimeError("curation model returned no content")
     message = payload["choices"][0].get("message")
     content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, list):
+        content = "".join(
+            block.get("text", "")
+            for block in content
+            if isinstance(block, dict) and block.get("type") in {"text", "output_text"}
+        )
     if not isinstance(content, str) or not content.strip():
         raise RuntimeError("curation model returned empty content")
-    text = content.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        text = "\n".join(lines[1:-1])
+    text = _strip_fence(content)
     try:
         value, _ = json.JSONDecoder().raw_decode(text)
     except json.JSONDecodeError as error:
+        salvaged = _salvage_proposals(text)
+        if salvaged is not None:
+            return salvaged
         raise RuntimeError("curation model output could not be decoded") from error
     if not isinstance(value, dict):
         raise RuntimeError("curation model output must be a JSON object")
@@ -109,4 +158,12 @@ def chat_json(
         response = opener(http_request, timeout=timeout)
     except HTTPError as error:
         raise RuntimeError(f"curation model request failed: HTTP {error.code}") from error
-    return _json_content(response)
+    if hasattr(response, "__enter__"):
+        with response:
+            return _json_content(response)
+    try:
+        return _json_content(response)
+    finally:
+        close = getattr(response, "close", None)
+        if callable(close):
+            close()

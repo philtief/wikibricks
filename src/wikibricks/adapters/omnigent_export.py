@@ -20,15 +20,23 @@ def _timestamp(value: int | float | str | None) -> str | None:
 
 def _message_text(data: dict[str, Any]) -> str:
     content = data.get("content")
+    if isinstance(content, str):
+        return content.strip()
     if not isinstance(content, list):
         return ""
-    return "\n".join(
-        str(part.get("text") or "") if isinstance(part, dict) else str(part)
-        for part in content
-    ).strip()
+    parts: list[str] = []
+    for part in content:
+        if isinstance(part, dict):
+            text = part.get("text")
+            if text is None:
+                text = part.get("output_text")
+            parts.append(str(text or ""))
+        else:
+            parts.append(str(part))
+    return "\n".join(parts).strip()
 
 
-def _event(data: dict[str, Any]) -> SessionEvent | None:
+def _event(data: dict[str, Any], position: int = 0) -> SessionEvent | None:
     item_type = data.get("type")
     metadata: dict[str, Any] = {}
     if item_type == "message":
@@ -55,8 +63,9 @@ def _event(data: dict[str, Any]) -> SessionEvent | None:
         content = json.dumps(data, ensure_ascii=False, sort_keys=True)
     else:
         return None
+    external_id = str(data.get("id") or "").strip() or f"item-{position}"
     return SessionEvent(
-        external_id=str(data.get("id") or ""),
+        external_id=external_id,
         kind=kind,
         content=content,
         created_at=_timestamp(data.get("created_at")),
@@ -89,7 +98,11 @@ def export_to_session(
     if metadata.get("parent_session_id") is not None or metadata.get("sub_agent_name") is not None:
         return None
 
-    events = [event for item in items if isinstance(item, dict) and (event := _event(item)) is not None]
+    events = [
+        event
+        for position, item in enumerate(items)
+        if isinstance(item, dict) and (event := _event(item, position)) is not None
+    ]
     if not any(event.kind == "user" and event.content.strip() for event in events):
         return None
 

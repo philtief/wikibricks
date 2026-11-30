@@ -27,6 +27,7 @@ CandidateProvider = Callable[
     CandidateSelection,
 ]
 _UNKNOWN_REPLICA = UUID(int=0)
+_MAINTENANCE_LOCK_KEY = "wikibricks:remote-maintenance"
 
 
 def _last_watermark(conn: Connection, replica_id: UUID) -> int:
@@ -128,8 +129,18 @@ def _current_pages(
         "row_number() OVER (PARTITION BY payload->>'path' ORDER BY local_sequence DESC) AS rank "
         "FROM archive_events WHERE replica_id = %s AND entity_kind = 'page_version' "
         "AND local_sequence <= %s) SELECT event_id, version_id, payload_hash, payload "
-        "FROM ranked WHERE rank = 1 ORDER BY payload->>'path' LIMIT %s",
-        (replica_id, watermark, maximum),
+        "FROM ranked WHERE rank = 1 "
+        "AND NOT EXISTS (SELECT 1 FROM archive_events receipt "
+        "JOIN curation_patches patch ON patch.patch_id = "
+        "(receipt.payload->>'patch_id')::uuid "
+        "WHERE receipt.replica_id = %s "
+        "AND receipt.entity_kind = 'curation_receipt' "
+        "AND receipt.local_sequence <= %s "
+        "AND receipt.payload->>'status' IN ('applied', 'merged') "
+        "AND patch.operation = 'supersede_page' "
+        "AND patch.path = ranked.payload->>'path') "
+        "ORDER BY payload->>'path' LIMIT %s",
+        (replica_id, watermark, replica_id, watermark, maximum),
     ).fetchall()
     pages = []
     for event_id, version_id, content_hash, raw_payload in rows:
@@ -221,12 +232,11 @@ def run_maintenance(
     policy: RemotePolicy,
     proposer: Proposer,
     candidate_provider: CandidateProvider | None = None,
+    refresh_database_url: Callable[[], str] | None = None,
 ) -> dict[str, Any]:
     store.migrate()
-    with store.connection() as conn:
-        candidates = _candidate_replicas(conn, maximum=policy.max_replicas_per_run)
     result: dict[str, Any] = {
-        "status": "idle" if not candidates else "completed",
+        "status": "idle",
         "replicas": 0,
         "published_manifests": 0,
         "proposals": 0,
@@ -245,11 +255,50 @@ def run_maintenance(
             vector_matches=0,
             keyword_matches=0,
         )
+    with store.connection() as lock_conn:
+        lock_conn.autocommit = True
+        lock_row = lock_conn.execute(
+            "SELECT pg_try_advisory_lock(hashtext(%s))",
+            (_MAINTENANCE_LOCK_KEY,),
+        ).fetchone()
+        if not lock_row or not lock_row[0]:
+            result["status"] = "locked"
+            return result
+        try:
+            return _run_maintenance_locked(
+                store,
+                policy=policy,
+                proposer=proposer,
+                candidate_provider=candidate_provider,
+                refresh_database_url=refresh_database_url,
+                result=result,
+            )
+        finally:
+            lock_conn.execute(
+                "SELECT pg_advisory_unlock(hashtext(%s))",
+                (_MAINTENANCE_LOCK_KEY,),
+            )
+
+
+def _run_maintenance_locked(
+    store: PostgresStore,
+    *,
+    policy: RemotePolicy,
+    proposer: Proposer,
+    candidate_provider: CandidateProvider | None,
+    refresh_database_url: Callable[[], str] | None,
+    result: dict[str, Any],
+) -> dict[str, Any]:
+    with store.connection() as conn:
+        candidates = _candidate_replicas(conn, maximum=policy.max_replicas_per_run)
+    result["status"] = "idle" if not candidates else "completed"
     deadline = time.monotonic() + policy.max_run_seconds
     for replica_id, previous_watermark, available_watermark in candidates:
         for _ in range(policy.max_batches_per_replica):
             if time.monotonic() >= deadline:
                 break
+            if refresh_database_url is not None:
+                store.database_url = refresh_database_url()
             with store.connection() as conn:
                 evidence, watermark = _bounded_evidence(
                     conn,

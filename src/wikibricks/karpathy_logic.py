@@ -14,11 +14,23 @@ directory and calls these helpers to convert markdown into WikiBricks
 `bulk_write_pages` + `commit_edges` payloads.
 """
 
+import json
 import re
 
 VALID_RELATIONSHIP = re.compile(r"^[a-z][a-z0-9_]*$")
 WIKILINK = re.compile(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]")
 TYPED_EDGE = re.compile(r"([a-z][a-z0-9_]*)::\[\[([^\]|]+)(?:\|[^\]]+)?\]\]")
+
+
+def _unquote_yaml_scalar(value: str) -> str:
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return value[1:-1].replace('\\"', '"')
+        if isinstance(parsed, str):
+            return parsed
+    return value
 
 
 def parse_frontmatter(text: str) -> tuple[dict, str]:
@@ -62,12 +74,12 @@ def parse_frontmatter(text: str) -> tuple[dict, str]:
             items: list[str] = []
             j = i + 1
             while j < len(lines) and lines[j].startswith(("  -", "\t-")):
-                items.append(lines[j].lstrip(" \t-").strip())
+                items.append(_unquote_yaml_scalar(lines[j].lstrip(" \t-").strip()))
                 j += 1
             meta[key] = items
             i = j
         else:
-            meta[key] = rest
+            meta[key] = _unquote_yaml_scalar(rest)
             i += 1
     return meta, body
 

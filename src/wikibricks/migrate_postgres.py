@@ -29,6 +29,7 @@ _TABLES = (
     "curation_receipts",
     "curation_conflicts",
     "archive_pages",
+    "session_topics",
 )
 
 

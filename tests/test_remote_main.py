@@ -305,3 +305,103 @@ def test_candidate_provider_returns_unavailable_search():
 
     assert selection.search_status == "unavailable"
     assert selection.pages == ()
+
+
+def test_json_content_strips_fences_on_same_line_or_unclosed():
+    same_line = SimpleNamespace(
+        choices=[
+            SimpleNamespace(message=SimpleNamespace(content='```json {"proposals": []}```'))
+        ]
+    )
+    unclosed = SimpleNamespace(
+        choices=[
+            SimpleNamespace(message=SimpleNamespace(content='```json\n{"proposals": []}'))
+        ]
+    )
+    inline_close = SimpleNamespace(
+        choices=[
+            SimpleNamespace(message=SimpleNamespace(content='```json\n{"proposals": []}```'))
+        ]
+    )
+
+    assert _json_content(same_line) == {"proposals": []}
+    assert _json_content(unclosed) == {"proposals": []}
+    assert _json_content(inline_close) == {"proposals": []}
+
+
+def test_json_content_salvages_complete_proposals_from_truncated_output():
+    truncated = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(
+                    content=(
+                        '```json\n{"proposals": ['
+                        '{"group": "g1", "path": "topics/one"}, '
+                        '{"group": "g2", "path": "topics/two"}, '
+                        '{"group": "g3", "body": "cut off mid-stream'
+                    )
+                ),
+                finish_reason="length",
+            )
+        ]
+    )
+
+    assert _json_content(truncated) == {
+        "proposals": [
+            {"group": "g1", "path": "topics/one"},
+            {"group": "g2", "path": "topics/two"},
+        ]
+    }
+
+
+def test_open_store_refreshes_lakebase_token_after_ttl(monkeypatch: pytest.MonkeyPatch):
+    tokens = iter(["token-1", "token-2"])
+    connected_urls: list[str] = []
+    clock = [0.0]
+
+    endpoint = SimpleNamespace(
+        status=SimpleNamespace(hosts=SimpleNamespace(host="lakebase.example"))
+    )
+    workspace = SimpleNamespace(
+        postgres=SimpleNamespace(
+            get_endpoint=lambda _: endpoint,
+            generate_database_credential=lambda _: SimpleNamespace(token=next(tokens)),
+        ),
+        current_user=SimpleNamespace(
+            me=lambda: SimpleNamespace(user_name="user@example.com")
+        ),
+    )
+    args = build_parser().parse_args(
+        ["--project", "memory", "--model-endpoint", "curator"]
+    )
+
+    class FakeStore:
+        def __init__(self, database_url: str):
+            self.database_url = database_url
+
+        def connection(self):
+            from contextlib import contextmanager
+
+            @contextmanager
+            def _connect():
+                connected_urls.append(self.database_url)
+                yield None
+
+            return _connect()
+
+    monkeypatch.setattr(remote_main, "PostgresStore", FakeStore)
+    monkeypatch.setattr(remote_main.time, "monotonic", lambda: clock[0])
+
+    store = remote_main._open_store(workspace, args, ttl_seconds=60.0)
+    with store.connection():
+        pass
+    clock[0] = 30.0
+    with store.connection():
+        pass
+    clock[0] = 61.0
+    with store.connection():
+        pass
+
+    passwords = [conninfo_to_dict(url)["password"] for url in connected_urls]
+    assert passwords == ["token-1", "token-1", "token-2"]
+

@@ -51,7 +51,7 @@ def undigested_pages(conn: Any) -> list[dict[str, Any]]:
     rows = conn.execute(
         "SELECT p.path, v.content FROM pages p "
         "JOIN page_versions v ON v.version_id = p.current_version_id "
-        "WHERE p.status = 'active' AND p.path NOT LIKE '_meta/%' "
+        "WHERE p.status = 'active' AND p.path NOT LIKE '\\_meta/%' ESCAPE '\\' "
         "AND v.page_type NOT IN ('session', 'archive') ORDER BY p.updated_at DESC, p.path"
     ).fetchall()
     result = []

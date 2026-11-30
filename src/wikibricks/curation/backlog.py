@@ -195,14 +195,18 @@ def unrouted_sessions(
         "SELECT s.session_id, s.workspace, "
         "COALESCE(s.source_updated_at, s.updated_at) FROM sessions s "
         "LEFT JOIN session_topics t ON t.session_id = s.session_id "
-        "WHERE t.session_id IS NULL ORDER BY s.session_id"
+        "WHERE t.session_id IS NULL "
+        "ORDER BY COALESCE(s.source_updated_at, s.updated_at) DESC, "
+        "s.updated_at DESC, s.session_id"
     ).fetchall()
-    return [
-        session_id
+    matched = [
+        (_timestamp(updated_at), session_id)
         for session_id, workspace, updated_at in rows
         if _timestamp(updated_at) >= cutoff
         and _unrouted_workspace(workspace, generic=normalized_generic, home=home)
     ]
+    matched.sort(key=lambda item: (-item[0].timestamp(), item[1]))
+    return [session_id for _, session_id in matched]
 
 
 def load_curation_backlog(conn: Any, **kwargs: Any) -> list[dict[str, Any]]:

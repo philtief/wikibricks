@@ -14,14 +14,37 @@ from wikibricks.storage.sqlite_store import SQLiteStore
 from wikibricks.storage.targets import is_postgres_target
 
 
+def resolve_database_target(
+    database_path: str | Path | None = None,
+    *,
+    database_url: str | None = None,
+) -> str | Path:
+    configured: str | Path | None = database_url or database_path
+    if configured is None:
+        configured = (
+            os.environ.get("WIKIBRICKS_DATABASE_URL")
+            or os.environ.get("WIKIBRICKS_DATABASE_PATH")
+        )
+    if configured is None:
+        from wikibricks.config import load_config
+
+        config = load_config()
+        configured = config.database_url or config.database_path
+    return configured
+
+
 class WikiClient:
     def __init__(
         self,
         database_path: str | Path | None = None,
         *,
+        database_url: str | None = None,
         migrate: bool = True,
     ) -> None:
-        configured = database_path or os.environ.get("WIKIBRICKS_DATABASE_URL")
+        configured = resolve_database_target(
+            database_path,
+            database_url=database_url,
+        )
         if is_postgres_target(configured):
             from wikibricks.postgres_store import PostgresStore
 
@@ -169,7 +192,9 @@ class WikiClient:
                     "origin": "promote",
                 }
                 for source in source_pages
-                if source and source.get("page_id")
+                if source
+                and source.get("page_id")
+                and source.get("page_type") not in {"session", "archive"}
             ]
         )
         self._log("promote", path=path, query=query)
@@ -186,6 +211,12 @@ class WikiClient:
             for line in Path(jsonl_path).read_text().splitlines()
             if line.strip()
         ]
+        if source_tag:
+            for page in pages:
+                existing_tags = list(page.get("tags") or [])
+                if source_tag not in existing_tags:
+                    existing_tags.append(source_tag)
+                page["tags"] = existing_tags
         if dry_run:
             return {"written": 0, "would_write": len(pages), "source_tag": source_tag}
         written = self.write_pages(pages)

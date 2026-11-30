@@ -33,8 +33,17 @@ def test_local_background_maintenance_uses_sqlite_lease(tmp_path: Path):
     second = run_background_cycle(config, now=700_060)
 
     assert first["maintenance"]["ok"] is True
+    assert second["status"] == "complete"
     assert "maintenance" not in second
-    assert SQLiteStore(config.database_path).read_page("_meta/index") is not None
+    store = SQLiteStore(config.database_path)
+    assert store.read_page("_meta/index") is not None
+    # Lease must be released after completion so another worker can immediately acquire it.
+    assert store.acquire_lease("wikibricks:background-automation", "other-worker", 600, now=700_061)
+    busy = run_background_cycle(config, now=700_062)
+    assert busy == {"status": "busy"}
+    # Busy cycle must not release another worker's lease.
+    assert not store.acquire_lease("wikibricks:background-automation", "third-worker", 600, now=700_063)
+    assert store.release_lease("wikibricks:background-automation", "other-worker")
 
 
 def _database_url(base_url: str, database: str) -> str:

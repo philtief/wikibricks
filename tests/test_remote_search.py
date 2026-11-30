@@ -383,3 +383,42 @@ def test_candidate_provider_projects_and_embeds_before_search():
     assert [call[0] for call in calls] == ["project", "embed", "search"]
     assert result.projected_documents == 4
     assert result.embedded_documents == 5
+
+
+def test_keyword_paths_does_not_require_embedding_and_filters_zero_scores():
+    from wikibricks_remote.search import LakebaseHybridSearch
+
+    captured = {}
+
+    class Connection:
+        def execute(self, sql, parameters):
+            captured.update(sql=sql, parameters=parameters)
+            return SimpleNamespace(
+                fetchall=lambda: [
+                    ("topics/match", -2.5),
+                    ("topics/unrelated", 0.0),
+                ]
+            )
+
+    class Store:
+        @contextmanager
+        def connection(self):
+            yield Connection()
+
+    search = LakebaseHybridSearch(
+        Store(),
+        embedding_model="databricks-gte-large-en",
+        embedding_dimension=3,
+    )
+
+    paths = search._keyword_paths(
+        uuid4(),
+        10,
+        {"page_path": "topics/query", "content_text": "lakebase"},
+        10,
+    )
+
+    assert "embedding_model" not in captured["sql"]
+    assert "score < 0" in captured["sql"]
+    assert paths == ["topics/match"]
+

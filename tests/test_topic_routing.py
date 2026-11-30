@@ -690,3 +690,37 @@ def test_routed_topics_without_a_page_are_candidates(tmp_path: Path):
     assert "contoso-sync content" in seen["candidates"]["topics/contoso"]["summary"]
     assert result["routed"] == 1
     assert result["new_topics"] == []
+
+
+def test_unrouted_sessions_orders_newest_first(tmp_path: Path):
+    store = _store(tmp_path)
+    oldest = _ingest(store, "oldest", str(HOME / "code"), _timestamp(4))
+    newest = _ingest(store, "newest", str(HOME / "code"), _timestamp(1))
+    middle = _ingest(store, "middle", str(HOME / "code"), _timestamp(2))
+
+    with store.connection() as conn:
+        ordered = unrouted_sessions(conn, since=_timestamp(6), home=HOME)
+
+    assert ordered == [newest, middle, oldest]
+
+
+def test_route_sessions_rejects_superseded_page_as_new_topic(tmp_path: Path):
+    store = _store(tmp_path)
+    store.write_page("topics/retired", "Retired", {"summary": "s", "body": "Old."})
+    with store.connection(write=True) as conn:
+        conn.execute("UPDATE pages SET status = 'superseded' WHERE path = 'topics/retired'")
+    session_id = _ingest(store, "recent-session", str(HOME / "code"), _timestamp(1))
+
+    def chat(_prompt: str, _request: dict[str, Any], _schema: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "routes": [
+                {"session_id": session_id, "page_path": "topics/retired", "reason": "old name"}
+            ]
+        }
+
+    result = route_sessions(store, chat, since=NOW - timedelta(days=7))
+
+    assert result["routed"] == 0
+    assert result["invalid"] == 1
+    assert result["new_topics"] == []
+

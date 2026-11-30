@@ -66,6 +66,28 @@ def _page_proposal(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _group_key(proposal: Any) -> tuple[str, Any]:
+    if not isinstance(proposal, dict):
+        return ("<non-dict>", None)
+    if "group" not in proposal:
+        return ("<missing>", None)
+    raw_group = proposal["group"]
+    if isinstance(raw_group, str):
+        return ("str", raw_group)
+    return (type(raw_group).__name__, repr(raw_group))
+
+
+def _group_label(key: tuple[str, Any], existing: dict[str, str]) -> str:
+    kind, value = key
+    base = value if kind == "str" else (kind if value is None else f"{kind}:{value}")
+    label = base
+    suffix = 2
+    while label in existing:
+        label = f"{base}#{suffix}"
+        suffix += 1
+    return label
+
+
 def drop_miscited_groups(
     raw_result: dict[str, Any],
     *,
@@ -93,14 +115,14 @@ def drop_miscited_groups(
         )
 
     miscited = {
-        proposal.get("group")
+        _group_key(proposal)
         for proposal in proposals
         if isinstance(proposal, dict) and not cites_supplied(proposal)
     }
     raw_result["proposals"] = [
         proposal
         for proposal in proposals
-        if not (isinstance(proposal, dict) and proposal.get("group") in miscited)
+        if not (isinstance(proposal, dict) and _group_key(proposal) in miscited)
     ]
     return len(miscited)
 
@@ -121,11 +143,12 @@ def drop_invalid_groups(
     proposals = raw_result.get("proposals")
     if set(raw_result) != {"proposals"} or not isinstance(proposals, list):
         return {}
-    groups: dict[Any, list[Any]] = {}
+    groups: dict[tuple[str, Any], list[Any]] = {}
     for proposal in proposals:
-        groups.setdefault(proposal.get("group") if isinstance(proposal, dict) else None, []).append(proposal)
+        groups.setdefault(_group_key(proposal), []).append(proposal)
     rejected: dict[str, str] = {}
-    for group, members in groups.items():
+    rejected_keys: set[tuple[str, Any]] = set()
+    for key, members in groups.items():
         try:
             build_patches(
                 {"proposals": members},
@@ -135,11 +158,23 @@ def drop_invalid_groups(
                 policy=policy,
             )
         except ValueError as exc:
-            rejected[str(group)] = str(exc)[:300]
+            rejected_keys.add(key)
+            rejected[_group_label(key, rejected)] = str(exc)[:300]
+    kept_count = 0
+    overflowed = False
+    for key, members in groups.items():
+        if key in rejected_keys:
+            continue
+        if overflowed or kept_count + len(members) > policy.max_proposals_per_replica:
+            overflowed = True
+            rejected_keys.add(key)
+            rejected[_group_label(key, rejected)] = "curator output exceeds the proposal limit"
+            continue
+        kept_count += len(members)
     raw_result["proposals"] = [
         proposal
         for proposal in proposals
-        if str(proposal.get("group") if isinstance(proposal, dict) else None) not in rejected
+        if _group_key(proposal) not in rejected_keys
     ]
     return rejected
 

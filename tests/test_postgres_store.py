@@ -228,3 +228,28 @@ def test_search_indexes_are_queryable_by_postgresql_planner(store: PostgresStore
 
     assert "page_search_chunks_vector_idx" in fts_plan
     assert "pages_path_trgm_idx" in trigram_plan
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "/topics/leading-slash",
+        "topics/../escape",
+        "../escape",
+        "topics/..",
+        "topics/.",
+        "topics//double",
+        "no-slash",
+    ],
+)
+def test_postgres_write_page_rejects_invalid_paths(store: PostgresStore, bad_path: str):
+    with pytest.raises(ValueError):
+        store.write_page(bad_path, "Bad", {"summary": "s", "body": "b"})
+
+
+def test_postgres_list_pages_escapes_underscore_wildcard_in_prefix(store: PostgresStore):
+    store.write_page("a_b/one", "One", {"summary": "s", "body": "b"})
+    store.write_page("axb/two", "Two", {"summary": "s", "body": "b"})
+
+    listed = store.list_pages("a_b/")
+    assert [row["path"] for row in listed] == ["a_b/one"]

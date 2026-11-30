@@ -11,7 +11,12 @@ from psycopg.types.json import Jsonb
 
 from wikibricks.models import SessionRecord
 from wikibricks.session_ingest import session_tags
-from wikibricks.storage.content import insert_search_chunks, page_content_hash
+from wikibricks.storage.content import (
+    escape_like,
+    insert_search_chunks,
+    page_content_hash,
+    validate_page_path,
+)
 
 if TYPE_CHECKING:
     from wikibricks.storage.store import PostgresStore
@@ -71,8 +76,7 @@ class PageRepository:
         curation_patch_id: UUID | None = None,
         preserve_llm_tags: bool = True,
     ) -> tuple[str, UUID | None]:
-        if not path or "/" not in path:
-            raise ValueError("wiki page path must contain a slash")
+        validate_page_path(path)
         content = (
             json.loads(content_json)
             if isinstance(content_json, str)
@@ -317,25 +321,28 @@ class PageRepository:
         }
 
     def list(self, path_prefix: str | None = None) -> list[dict[str, Any]]:
-        like = f"{path_prefix}%" if path_prefix else "%"
+        like = f"{escape_like(path_prefix)}%" if path_prefix else "%"
         with self.store.connection() as conn:
             rows = conn.execute(
-                "SELECT p.path, v.title, v.page_type, v.version "
+                "SELECT p.page_id, p.path, v.title, v.page_type, v.version, v.tags "
                 "FROM pages p JOIN page_versions v "
                 "ON v.version_id = p.current_version_id "
-                "WHERE p.path LIKE %s AND p.status = 'active' "
-                "UNION ALL SELECT page_path, title, 'session', 1 "
-                "FROM sessions WHERE page_path LIKE %s "
-                "UNION ALL SELECT path, title, 'archive', snapshot_version "
-                "FROM archive_pages WHERE path LIKE %s ORDER BY 1",
+                "WHERE p.path LIKE %s ESCAPE '\\' AND p.status = 'active' "
+                "UNION ALL SELECT session_id, page_path, title, 'session', 1, "
+                "ARRAY['session']::text[] "
+                "FROM sessions WHERE page_path LIKE %s ESCAPE '\\' "
+                "UNION ALL SELECT NULL::uuid, path, title, 'archive', snapshot_version, tags "
+                "FROM archive_pages WHERE path LIKE %s ESCAPE '\\' ORDER BY 2",
                 (like, like, like),
             ).fetchall()
         return [
             {
-                "path": row[0],
-                "title": row[1],
-                "page_type": row[2],
-                "version": row[3],
+                "page_id": str(row[0]) if row[0] is not None else None,
+                "path": row[1],
+                "title": row[2],
+                "page_type": row[3],
+                "version": row[4],
+                "tags": list(row[5] or []),
             }
             for row in rows
         ]

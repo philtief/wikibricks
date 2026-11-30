@@ -246,3 +246,130 @@ def test_lakebase_target_requires_an_explicit_profile_before_sdk_use():
 
     with pytest.raises(ValueError, match="Databricks profile is required"):
         target.fresh_database_url()
+
+
+def test_sqlite_outbox_pending_isolates_assigned_batch_across_new_writes_and_limits(
+    tmp_path,
+):
+    from uuid import UUID
+
+    store = SQLiteStore(tmp_path / "batch-isolation.db")
+    store.migrate()
+    for index in range(3):
+        store.write_page(
+            f"topics/item-{index}",
+            f"Item {index}",
+            {"summary": "s", "body": f"body-{index}"},
+        )
+
+    first = build_batch(store, limit=2)
+    assert first is not None
+    assert first.manifest["event_count"] == 2
+
+    # Write a new page after batch assignment; retrying with smaller or larger limits
+    # must return the exact assigned batch without mixing in new rows or corrupting digest.
+    store.write_page("topics/item-3", "Item 3", {"summary": "s", "body": "body-3"})
+
+    for retry_limit in (1, 2, 10):
+        pending = store.pending_outbox(limit=retry_limit)
+        assert len(pending) == 2
+        assert {row["batch_id"] for row in pending} == {first.manifest["batch_id"]}
+        retried = build_batch(store, limit=retry_limit)
+        assert retried is not None
+        assert retried.manifest == first.manifest
+
+    assert store.acknowledge_outbox_batch(UUID(first.manifest["batch_id"])) == 2
+    remaining = store.pending_outbox(limit=10)
+    assert len(remaining) == 2
+    assert all(row["batch_id"] is None for row in remaining)
+    assert len(store.pending_outbox(limit=1)) == 1
+
+
+def test_curated_snapshot_works_on_sqlite_and_never_overwrites_local_pages(
+    tmp_path,
+    archive_url: str,
+):
+    import json
+
+    local = SQLiteStore(tmp_path / "snapshot.db")
+    remote = PostgresStore(archive_url)
+    local.migrate()
+    remote.migrate()
+    remote.clear_all()
+    local.write_page("topics/conflict", "Local", {"summary": "local", "body": "keep"})
+    with remote.connection() as conn, conn.transaction():
+        rows = [
+            (
+                "topics/conflict",
+                "Remote conflict",
+                Jsonb({"summary": "remote", "body": "replace"}),
+                "replace",
+                ["curated"],
+                7,
+                "a" * 64,
+            ),
+            (
+                "topics/archive-only",
+                "Archive only",
+                Jsonb({"summary": "archive", "body": "read only"}),
+                "read only",
+                ["curated", "remote"],
+                7,
+                "b" * 64,
+            ),
+        ]
+        with conn.cursor() as cursor:
+            cursor.executemany(
+                "INSERT INTO curated_pages "
+                "(path, title, content, content_text, tags, snapshot_version, content_hash) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                rows,
+            )
+
+    pulled = pull_curated_snapshot(local, archive_url)
+    stale = pull_curated_snapshot(local, archive_url)
+
+    assert pulled == 1
+    assert stale == 0
+    assert local.read_page("topics/conflict")["title"] == "Local"
+    with local.connection() as conn:
+        row = conn.execute(
+            "SELECT path, title, content, content_text, tags, snapshot_version, "
+            "content_hash, imported_at FROM archive_pages"
+        ).fetchall()
+    assert len(row) == 1
+    assert row[0]["path"] == "topics/archive-only"
+    assert row[0]["title"] == "Archive only"
+    assert json.loads(row[0]["content"]) == {"summary": "archive", "body": "read only"}
+    assert json.loads(row[0]["tags"]) == ["curated", "remote"]
+    assert row[0]["snapshot_version"] == 7
+    assert row[0]["content_hash"] == "b" * 64
+    assert "T" in row[0]["imported_at"]
+
+    # Newer snapshot version updates existing archive_pages row via ON CONFLICT DO UPDATE.
+    with remote.connection() as conn, conn.transaction():
+        conn.execute(
+            "INSERT INTO curated_pages "
+            "(path, title, content, content_text, tags, snapshot_version, content_hash) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            (
+                "topics/archive-only",
+                "Archive v8",
+                Jsonb({"summary": "archive", "body": "updated"}),
+                "updated",
+                ["curated"],
+                8,
+                "c" * 64,
+            ),
+        )
+    assert pull_curated_snapshot(local, archive_url) == 1
+    with local.connection() as conn:
+        updated = conn.execute(
+            "SELECT title, snapshot_version, content_hash FROM archive_pages WHERE path = ?",
+            ("topics/archive-only",),
+        ).fetchone()
+    assert (updated["title"], updated["snapshot_version"], updated["content_hash"]) == (
+        "Archive v8",
+        8,
+        "c" * 64,
+    )

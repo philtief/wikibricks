@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -41,10 +42,15 @@ def _mark_complete(store: Any, target: str, now: float) -> None:
 
 
 @contextmanager
-def _single_runner(store: Any) -> Iterator[bool]:
+def _single_runner(store: Any, *, now: float | None = None) -> Iterator[bool]:
     if isinstance(store, SQLiteStore):
-        owner = f"{os.getpid()}:{id(store)}"
-        yield store.acquire_lease(_LOCK_NAME, owner, 600)
+        owner = f"{os.getpid()}:{threading.get_ident()}"
+        acquired = store.acquire_lease(_LOCK_NAME, owner, 600, now=now)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                store.release_lease(_LOCK_NAME, owner)
         return
     with store.connection() as conn:
         acquired = bool(
@@ -169,7 +175,7 @@ def run_background_cycle(
         store = PostgresStore(active.database_url)
     store.migrate()
     result: dict[str, Any] = {"status": "complete"}
-    with _single_runner(store) as acquired:
+    with _single_runner(store, now=current_time) as acquired:
         if not acquired:
             return {"status": "busy"}
 

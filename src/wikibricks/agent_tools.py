@@ -15,10 +15,17 @@ Usage::
     )
 """
 
+from pathlib import Path
+
 from wikibricks.client import WikiClient
 
 
-def make_agent_tools(database_path: str | None = None) -> dict:
+def make_agent_tools(
+    database_path: str | Path | None = None,
+    *,
+    database_url: str | None = None,
+    client: WikiClient | None = None,
+) -> dict:
     """Return a dict of write-capable agent tools bound to a WikiClient.
 
     Each value is a plain Python callable whose docstring describes the
@@ -27,7 +34,8 @@ def make_agent_tools(database_path: str | None = None) -> dict:
     Returns:
         ``{"wiki_write_page": callable, "wiki_promote_answer": callable}``.
     """
-    client = WikiClient(database_path)
+    if client is None:
+        client = WikiClient(database_path, database_url=database_url)
 
     def wiki_write_page(
         path: str,
@@ -84,12 +92,21 @@ def make_agent_tools(database_path: str | None = None) -> dict:
             ``{"path": <promoted_path>, "cited": <n>}``.
         """
         source_pages = []
+        session_sources = []
         for p in source_paths or []:
             page = client.read_page(p)
-            if page and page.get("page_id"):
+            if not page:
+                continue
+            if page.get("page_type") == "session":
+                session_sources.append(page["path"])
+            elif page.get("page_id") and page.get("page_type") != "archive":
                 source_pages.append(page)
+        body = answer
+        if session_sources:
+            sources_md = "\n".join(f"- `{source_path}`" for source_path in session_sources)
+            body = f"{answer.rstrip()}\n\n## Sources\n\n{sources_md}"
         path = client.promote_answer(
-            question, answer, source_pages, created_by=created_by,
+            question, body, source_pages, created_by=created_by,
         )
         return {"path": path, "cited": len(source_pages)}
 

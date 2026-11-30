@@ -205,12 +205,20 @@ def _apply_patch(
             **kwargs,
         )
         return version_id
+    if proposal.get("target_path") == patch["path"]:
+        raise ValueError(
+            f"{operation} target_path must differ from path: {patch['path']}"
+        )
     source = page_state(conn, patch["path"], lock=True)
     target = target_page(conn, proposal["target_path"], lock=True)
     if not source or not target:
         raise RuntimeError(
             "curation cleanup precondition disappeared: "
             f"{patch['path']}"
+        )
+    if source["page_id"] == target["page_id"]:
+        raise ValueError(
+            f"{operation} target_path must differ from path: {patch['path']}"
         )
     if operation == "add_link":
         metadata = {"curation_patch_id": patch["patch_id"]}
@@ -257,12 +265,22 @@ def _apply_patch(
                 "VALUES (?, ?, ?) ON CONFLICT (alias_path) DO NOTHING",
                 (patch["path"], target["page_id"], str(patch_id)),
             )
+            conn.execute(
+                "UPDATE page_aliases SET target_page_id = ? "
+                "WHERE target_page_id = ?",
+                (target["page_id"], source["page_id"]),
+            )
         else:
             conn.execute(
                 "INSERT INTO page_aliases "
                 "(alias_path, target_page_id, curation_patch_id) "
                 "VALUES (%s, %s, %s) ON CONFLICT (alias_path) DO NOTHING",
                 (patch["path"], UUID(target["page_id"]), patch_id),
+            )
+            conn.execute(
+                "UPDATE page_aliases SET target_page_id = %s "
+                "WHERE target_page_id = %s",
+                (UUID(target["page_id"]), UUID(source["page_id"])),
             )
     elif operation == "supersede_page":
         if isinstance(conn, sqlite3.Connection):
@@ -275,11 +293,21 @@ def _apply_patch(
                     source["page_id"],
                 ),
             )
+            conn.execute(
+                "UPDATE page_aliases SET target_page_id = ? "
+                "WHERE target_page_id = ?",
+                (target["page_id"], source["page_id"]),
+            )
         else:
             conn.execute(
                 "UPDATE pages SET status = 'superseded', "
                 "superseded_by_page_id = %s, updated_at = now() "
                 "WHERE page_id = %s",
+                (UUID(target["page_id"]), UUID(source["page_id"])),
+            )
+            conn.execute(
+                "UPDATE page_aliases SET target_page_id = %s "
+                "WHERE target_page_id = %s",
                 (UUID(target["page_id"]), UUID(source["page_id"])),
             )
     if isinstance(conn, sqlite3.Connection):

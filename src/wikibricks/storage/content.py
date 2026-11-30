@@ -24,6 +24,20 @@ def canonical_hash(value: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def validate_page_path(path: str) -> None:
+    if not path or "/" not in path:
+        raise ValueError("wiki page path must contain a slash")
+    if path.startswith("/"):
+        raise ValueError(f"invalid wiki page path: {path!r}")
+    parts = path.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise ValueError(f"invalid wiki page path: {path!r}")
+
+
+def escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def page_content_hash(
     *,
     title: str,

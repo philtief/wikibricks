@@ -24,3 +24,111 @@ def test_wiki_client_uses_a_local_sqlite_file(tmp_path: Path):
 def test_wiki_client_rejects_removed_sql_warehouse_arguments():
     with pytest.raises(TypeError):
         WikiClient(warehouse_id="warehouse", workspace_client=object())
+
+
+def test_wiki_client_consults_config_file_when_no_args_or_env_vars(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    db_file = tmp_path / "from-config.db"
+    config_file = tmp_path / "config.yml"
+    config_file.write_text(f"database:\n  path: {db_file}\n")
+    monkeypatch.delenv("WIKIBRICKS_DATABASE_URL", raising=False)
+    monkeypatch.delenv("WIKIBRICKS_DATABASE_PATH", raising=False)
+    monkeypatch.setenv("WIKIBRICKS_CONFIG", str(config_file))
+
+    client = WikiClient()
+
+    assert client.database_path == db_file
+    assert client.database_url is None
+
+
+def test_wiki_client_consults_config_database_url_when_set(
+    tmp_path: Path,
+    postgres_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    config_file = tmp_path / "config.yml"
+    config_file.write_text(f"database:\n  url: \"{postgres_url}\"\n")
+    monkeypatch.delenv("WIKIBRICKS_DATABASE_URL", raising=False)
+    monkeypatch.delenv("WIKIBRICKS_DATABASE_PATH", raising=False)
+    monkeypatch.setenv("WIKIBRICKS_CONFIG", str(config_file))
+
+    client = WikiClient()
+
+    assert client.database_url == postgres_url
+    assert client.database_path is None
+
+
+def test_promote_answer_skips_session_links_without_fk_error(tmp_path: Path):
+    from wikibricks.models import SessionEvent, SessionRecord
+
+    client = WikiClient(tmp_path / "promote.db")
+    client.write_page("topics/alpha", "Alpha", {"summary": "a", "body": "alpha"})
+    client.ingest_session(
+        SessionRecord(
+            harness="omnigent",
+            external_id="sess-1",
+            user_id="u",
+            events=[SessionEvent("0", "user", "session evidence")],
+        )
+    )
+    page = client.read_page("topics/alpha")
+    session_path = next(p["path"] for p in client.list_pages() if p["page_type"] == "session")
+    session = client.read_page(session_path)
+    assert page is not None and session is not None
+
+    promoted_path = client.promote_answer(
+        "What did we learn?",
+        "Combining page and session evidence.",
+        [page, session],
+    )
+
+    neighbors = client.graph_neighbors(promoted_path, link_types=["cites"])
+    assert [n["path"] for n in neighbors] == ["topics/alpha"]
+
+
+def test_list_pages_filters_ephemeral_stubs_and_bulk_write_appends_source_tag(
+    tmp_path: Path,
+):
+    import json
+
+    client = WikiClient(tmp_path / "ephemeral.db")
+    client.write_page("topics/keep", "Keep", {"summary": "s", "body": "b"}, tags=["durable"])
+    client.write_page(
+        "topics/stub",
+        "Stub",
+        {"summary": "s", "body": "b"},
+        tags=["ephemeral:stub"],
+    )
+
+    assert [p["path"] for p in client.list_pages()] == ["topics/keep"]
+    assert [p["path"] for p in client.list_pages(include_ephemeral=True)] == [
+        "topics/keep",
+        "topics/stub",
+    ]
+
+    jsonl = tmp_path / "pages.jsonl"
+    jsonl.write_text(
+        json.dumps(
+            {
+                "path": "topics/bulk-one",
+                "title": "Bulk One",
+                "content": {"summary": "s", "body": "b"},
+                "tags": ["existing"],
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "path": "topics/bulk-two",
+                "title": "Bulk Two",
+                "content": {"summary": "s", "body": "b"},
+            }
+        )
+        + "\n"
+    )
+    report = client.bulk_write_pages(str(jsonl), source_tag="source:batch-1")
+    assert report == {"written": 2, "would_write": 2, "source_tag": "source:batch-1"}
+    assert client.read_page("topics/bulk-one")["tags"] == ["existing", "source:batch-1"]
+    assert client.read_page("topics/bulk-two")["tags"] == ["source:batch-1"]

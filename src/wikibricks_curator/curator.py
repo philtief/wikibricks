@@ -165,15 +165,27 @@ def run_curator(
             "counts": {},
             "error": None,
         }
-        with store.connection() as conn:
-            cursor = store.get_sync_cursor(f"curator:{project}").get("newest_evidence_at")
-            built = build_request(conn, item, cursor=cursor)
+        cursor_key = f"curator:{living_page}"
+        try:
+            with store.connection() as conn:
+                cursor = (
+                    store.get_sync_cursor(cursor_key).get("newest_evidence_at")
+                    or store.get_sync_cursor(f"curator:{project}").get("newest_evidence_at")
+                )
+                built = build_request(conn, item, cursor=cursor)
+        except Exception as exc:
+            result["status"] = "error"
+            result["error"] = str(exc)[:300]
+            results.append(result)
+            errors += 1
+            continue
         if built is None:
             results.append(result)
             continue
         result["events"] = len(built["request"]["evidence"])
         digest = content_hash(built["request"])
-        run_id = uuid5(replica_id, f"wikibricks:local-curator:{project}:{digest}")
+        run_id = None
+        patches = []
         # Model output varies between calls; one retry absorbs an invalid reply.
         for attempt in (1, 2):
             result["attempts"] = attempt
@@ -188,6 +200,10 @@ def run_curator(
                 )
                 result["guarded"] = _guard_shrinking_updates(raw, built["pages"])
                 result["proposals"] = _proposal_result(raw)
+                run_id = uuid5(
+                    replica_id,
+                    f"wikibricks:local-curator:{living_page}:{digest}:{content_hash(raw)}",
+                )
                 patches = build_patches(
                     raw,
                     run_id=run_id,
@@ -206,45 +222,55 @@ def run_curator(
             continue
         if not patches:
             result["status"] = "no_changes"
-            results.append(result)
             if not dry_run:
-                store.set_sync_cursor(
-                    f"curator:{project}",
-                    {"newest_evidence_at": built["newest_evidence_at"]},
-                )
+                try:
+                    store.set_sync_cursor(
+                        cursor_key,
+                        {"newest_evidence_at": built["newest_evidence_at"]},
+                    )
+                except Exception as exc:
+                    result["status"] = "error"
+                    result["error"] = str(exc)[:300]
+                    errors += 1
+            results.append(result)
             continue
         if dry_run:
             result["status"] = "dry_run"
             result["run_id"] = str(run_id)
             results.append(result)
             continue
-        manifest = build_manifest(
-            replica_id=replica_id,
-            input_watermark=0,
-            patches=patches,
-            run_id=run_id,
-        )
-        store_manifest(store, manifest)
-        result["run_id"] = str(run_id)
-        if apply:
-            outcome = apply_run(
-                store,
-                run_id,
-                policy="safe",
-                created_by="local-curator",
+        try:
+            manifest = build_manifest(
+                replica_id=replica_id,
+                input_watermark=0,
+                patches=patches,
+                run_id=run_id,
             )
-            result["counts"] = outcome["counts"]
-            result["status"] = (
-                "applied"
-                if outcome["counts"].get("applied") == len(outcome["groups"])
-                else "review_required"
+            store_manifest(store, manifest)
+            result["run_id"] = str(run_id)
+            if apply:
+                outcome = apply_run(
+                    store,
+                    run_id,
+                    policy="safe",
+                    created_by="local-curator",
+                )
+                result["counts"] = outcome["counts"]
+                result["status"] = (
+                    "applied"
+                    if outcome["counts"].get("applied") == len(outcome["groups"])
+                    else "review_required"
+                )
+            else:
+                result["status"] = "review_required"
+            store.set_sync_cursor(
+                cursor_key,
+                {"newest_evidence_at": built["newest_evidence_at"]},
             )
-        else:
-            result["status"] = "review_required"
-        store.set_sync_cursor(
-            f"curator:{project}",
-            {"newest_evidence_at": built["newest_evidence_at"]},
-        )
+        except Exception as exc:
+            result["status"] = "error"
+            result["error"] = str(exc)[:300]
+            errors += 1
         results.append(result)
 
     return {"projects": results, "errors": errors, "routing": routing}

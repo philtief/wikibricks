@@ -58,11 +58,13 @@ def _read_page_record(file: Path, base_dir: Path) -> dict:
         "",
     )
 
+    page_type = str(meta.get("page_type") or "concept").strip() or "concept"
+
     return {
         "path": path,
         "title": str(title),
         "content": {"summary": summary, "body": body},
-        "page_type": "concept",
+        "page_type": page_type,
         "created_by": "import-karpathy",
         "tags": tags,
         "_body": body,  # internal — for edge extraction in build_edges
@@ -180,7 +182,13 @@ def main() -> int:
 
     # Resolve paths back to page_ids for commit_edges.
     listed = wiki.list_pages()
-    path_to_id = {p["path"]: p["page_id"] for p in listed if p.get("path")}
+    path_to_id = {
+        p["path"]: p["page_id"]
+        for p in listed
+        if p.get("path")
+        and p.get("page_id")
+        and p.get("page_type") not in {"session", "archive"}
+    }
     resolved = _resolve_edges_to_ids(edges, path_to_id)
     committed = wiki.commit_edges(resolved)
     print(f"committed {committed} edges (of {len(resolved)} resolved)")

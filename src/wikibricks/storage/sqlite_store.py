@@ -22,8 +22,10 @@ from wikibricks.session_ingest import (
 )
 from wikibricks.storage.content import (
     canonical_hash,
+    escape_like,
     iter_search_chunks,
     page_content_hash,
+    validate_page_path,
 )
 from wikibricks.storage.search import _snippet, select_hits
 
@@ -142,8 +144,7 @@ class SQLiteStore:
         chunk_index: int | None = None,
         content_text_override: str | None = None,
     ) -> str:
-        if not path or "/" not in path:
-            raise ValueError("wiki page path must contain a slash")
+        validate_page_path(path)
         content = json.loads(content_json) if isinstance(content_json, str) else content_json
         if not isinstance(content, dict):
             raise TypeError("page content must be a JSON object")
@@ -192,6 +193,7 @@ class SQLiteStore:
         expected_base_content_hash: str | None | object = _UNSET,
     ) -> tuple[str, str]:
         """Write one curated page version inside an existing transaction."""
+        validate_page_path(path)
         existing = conn.execute(
             "SELECT p.page_id, p.status, v.version, v.content_hash "
             "FROM pages p LEFT JOIN page_versions v "
@@ -330,22 +332,24 @@ class SQLiteStore:
         }
 
     def list_pages(self, path_prefix: str | None = None) -> list[dict[str, Any]]:
-        like = f"{path_prefix}%" if path_prefix else "%"
+        like = f"{escape_like(path_prefix)}%" if path_prefix else "%"
         with self.connection() as conn:
             rows = conn.execute(
-                "SELECT p.path, v.title, v.page_type, v.version "
+                "SELECT p.page_id, p.path, v.title, v.page_type, v.version, v.tags "
                 "FROM pages p JOIN page_versions v ON v.version_id = p.current_version_id "
-                "WHERE p.path LIKE ? AND p.status = 'active' "
-                "UNION ALL SELECT page_path, title, 'session', 1 "
-                "FROM sessions WHERE page_path LIKE ? ORDER BY 1",
+                "WHERE p.path LIKE ? ESCAPE '\\' AND p.status = 'active' "
+                "UNION ALL SELECT session_id, page_path, title, 'session', 1, '[\"session\"]' "
+                "FROM sessions WHERE page_path LIKE ? ESCAPE '\\' ORDER BY 2",
                 (like, like),
             ).fetchall()
         return [
             {
-                "path": row[0],
-                "title": row[1],
-                "page_type": row[2],
-                "version": row[3],
+                "page_id": str(row[0]) if row[0] is not None else None,
+                "path": row[1],
+                "title": row[2],
+                "page_type": row[3],
+                "version": row[4],
+                "tags": json.loads(row[5]) if isinstance(row[5], str) else list(row[5] or []),
             }
             for row in rows
         ]
@@ -421,12 +425,28 @@ class SQLiteStore:
         if limit < 1:
             raise ValueError("outbox limit must be positive")
         with self.connection() as conn:
-            rows = conn.execute(
-                "SELECT sequence, event_id, entity_kind, entity_id, version_id, "
-                "payload_hash, batch_id, created_at FROM sync_outbox "
-                "WHERE acknowledged_at IS NULL ORDER BY sequence LIMIT ?",
-                (limit,),
-            ).fetchall()
+            first = conn.execute(
+                "SELECT batch_id FROM sync_outbox "
+                "WHERE acknowledged_at IS NULL ORDER BY sequence LIMIT 1"
+            ).fetchone()
+            if not first:
+                return []
+            if first["batch_id"]:
+                rows = conn.execute(
+                    "SELECT sequence, event_id, entity_kind, entity_id, version_id, "
+                    "payload_hash, batch_id, created_at FROM sync_outbox "
+                    "WHERE acknowledged_at IS NULL AND batch_id = ? "
+                    "ORDER BY sequence",
+                    (first["batch_id"],),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT sequence, event_id, entity_kind, entity_id, version_id, "
+                    "payload_hash, batch_id, created_at FROM sync_outbox "
+                    "WHERE acknowledged_at IS NULL AND batch_id IS NULL "
+                    "ORDER BY sequence LIMIT ?",
+                    (limit,),
+                ).fetchall()
         return [dict(row) for row in rows]
 
     def assign_outbox_batch(self, sequences: list[int], batch_id: UUID) -> None:
@@ -577,7 +597,7 @@ class SQLiteStore:
                 "FROM pages source JOIN links l ON l.source_page_id = source.page_id "
                 "JOIN pages target ON target.page_id = l.target_page_id "
                 "JOIN page_versions v ON v.version_id = target.current_version_id "
-                "WHERE source.path = ?" + filter_sql + " ORDER BY target.path",
+                "WHERE source.path = ? AND target.status = 'active'" + filter_sql + " ORDER BY target.path",
                 params,
             ).fetchall()
         return [
@@ -617,6 +637,14 @@ class SQLiteStore:
                 (name,),
             ).fetchone()
         return bool(lease and lease["owner"] == owner and lease["expires_at"] == expires)
+
+    def release_lease(self, name: str, owner: str) -> bool:
+        with self.connection(write=True) as conn:
+            deleted = conn.execute(
+                "DELETE FROM background_leases WHERE name = ? AND owner = ?",
+                (name, owner),
+            ).rowcount
+        return deleted > 0
 
     @staticmethod
     def _search_repairs(conn: sqlite3.Connection) -> tuple[list, list, list[tuple[str, str]]]:
@@ -869,6 +897,14 @@ class SQLiteStore:
             return []
         match = " OR ".join(f'"{token.replace(chr(34), chr(34) * 2)}"' for token in tokens)
         normalized_query = query.strip().casefold()
+        unique_tokens = list(dict.fromkeys(token.casefold() for token in tokens))[:10]
+        token_patterns = [f"%{escape_like(token)}%" for token in unique_tokens]
+        query_pattern = f"%{escape_like(normalized_query)}%"
+        meta_score_expr = " + ".join(
+            "(CASE WHEN LOWER(p.path || ' ' || v.title || ' ' || v.tags) LIKE ? ESCAPE '\\' "
+            "THEN 1 ELSE 0 END)"
+            for _ in unique_tokens
+        )
         with self.connection() as conn:
             rows = conn.execute(
                 # bm25() cannot run inside an aggregate, so rank each chunk first.
@@ -877,52 +913,85 @@ class SQLiteStore:
                 "WHERE page_search_fts MATCH ?), page_hits AS ("
                 "SELECT p.page_id, p.path, v.title, "
                 "v.page_type, v.content_text, v.tags, v.version, "
-                "min(f.rank) AS relevance "
+                "min(f.rank) AS relevance, 'fts' AS hit_source "
                 "FROM page_fts f JOIN page_versions v ON v.version_id = f.version_id "
                 "JOIN pages p ON p.current_version_id = v.version_id "
                 "WHERE p.status = 'active' "
-                "AND p.path != ? GROUP BY p.page_id), exact_page_hits AS ("
+                "AND LOWER(p.path) != ? GROUP BY p.page_id), exact_page_hits AS ("
                 "SELECT p.page_id, p.path, v.title, v.page_type, v.content_text, "
-                "v.tags, v.version, NULL AS relevance FROM pages p "
+                "v.tags, v.version, NULL AS relevance, 'exact' AS hit_source FROM pages p "
                 "JOIN page_versions v ON v.version_id = p.current_version_id "
-                "WHERE p.status = 'active' AND p.path = ?), session_fts AS MATERIALIZED ("
+                "WHERE p.status = 'active' AND LOWER(p.path) = ?), meta_candidates AS ("
+                "SELECT p.page_id, p.path, v.title, v.page_type, v.content_text, "
+                f"v.tags, v.version, ({meta_score_expr}) AS matched_tokens FROM pages p "
+                "JOIN page_versions v ON v.version_id = p.current_version_id "
+                "WHERE p.status = 'active' AND LOWER(p.path) != ?), meta_page_hits AS ("
+                "SELECT page_id, path, title, page_type, content_text, tags, version, "
+                "CAST(matched_tokens AS REAL) AS relevance, 'meta' AS hit_source "
+                "FROM meta_candidates WHERE matched_tokens > 0 "
+                "ORDER BY (LOWER(title) = ?) DESC, "
+                "(LOWER(path) LIKE ? ESCAPE '\\' OR LOWER(title) LIKE ? ESCAPE '\\') DESC, "
+                "matched_tokens DESC, path LIMIT ?), session_fts AS MATERIALIZED ("
                 "SELECT version_id, bm25(session_search_fts) AS rank FROM session_search_fts "
                 "WHERE session_search_fts MATCH ?), session_hits AS ("
                 "SELECT NULL AS page_id, s.page_path, s.title, 'session', v.content, "
                 "json_array('session', 'harness:' || s.harness), 1, "
-                "min(f.rank) AS relevance "
+                "min(f.rank) AS relevance, 'fts' AS hit_source "
                 "FROM session_fts f JOIN session_event_versions v "
                 "ON v.version_id = f.version_id JOIN session_events e "
                 "ON e.current_version_id = v.version_id JOIN sessions s "
                 "ON s.session_id = e.session_id "
                 "WHERE e.active = 1 GROUP BY s.session_id) "
-                "SELECT page_id, path, title, page_type, content_text, tags, version, relevance "
+                "SELECT page_id, path, title, page_type, content_text, tags, version, "
+                "relevance, hit_source "
                 # Boosts and the session weight are applied in Python, so fetch
                 # enough candidates of each kind for them to reorder.
                 "FROM (SELECT * FROM (SELECT * FROM page_hits ORDER BY relevance LIMIT ?) "
                 "UNION ALL SELECT * FROM exact_page_hits "
+                "UNION ALL SELECT * FROM meta_page_hits "
                 "UNION ALL SELECT * FROM (SELECT * FROM session_hits "
                 "ORDER BY relevance LIMIT ?)) ORDER BY relevance",
                 (
                     match,
                     normalized_query,
                     normalized_query,
+                    *token_patterns,
+                    normalized_query,
+                    normalized_query,
+                    query_pattern,
+                    query_pattern,
+                    num_results * 3,
                     match,
                     num_results * 3,
                     num_results * 3,
                 ),
             ).fetchall()
         best_hits: dict[str, dict[str, Any]] = {}
+        token_total = len(unique_tokens)
         for row in rows:
-            relevance = max(-float(row[7]), 0.0) if row[7] is not None else 0.0
-            score = relevance / (1 + relevance)
-            if row[7] is None:
+            hit_source = row[8]
+            if hit_source == "exact":
                 score = 1.0
-            elif normalized_query and (
-                normalized_query in str(row[1]).casefold()
-                or normalized_query in str(row[2]).casefold()
-            ):
-                score = min(score + 0.1, 0.99)
+            elif hit_source == "meta":
+                fraction = float(row[7] or 0.0) / token_total
+                path_lower = str(row[1]).casefold()
+                title_lower = str(row[2]).casefold()
+                if normalized_query and title_lower == normalized_query:
+                    score = 0.95
+                elif normalized_query and (
+                    normalized_query in path_lower or normalized_query in title_lower
+                ):
+                    score = min(0.55 + 0.35 * fraction, 0.9)
+                else:
+                    score = 0.4 * fraction
+            else:
+                relevance = max(-float(row[7]), 0.0) if row[7] is not None else 0.0
+                score = relevance / (1 + relevance)
+                if normalized_query and (
+                    normalized_query in str(row[1]).casefold()
+                    or normalized_query in str(row[2]).casefold()
+                ):
+                    score = min(score + 0.1, 0.99)
             if row[3] == "session":
                 score *= 0.9
             candidate = {

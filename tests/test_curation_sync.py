@@ -733,3 +733,236 @@ def test_concurrent_apply_creates_only_one_page_version_and_one_receipt(
     assert len(local.history("topics/concurrent")) == 2
     with local.connection() as conn:
         assert conn.execute("SELECT count(*) FROM curation_receipts").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize(
+    ("operation", "proposal", "risk_class"),
+    [
+        ("add_link", {"target_path": "topics/same", "link_type": "related"}, "low"),
+        ("retarget_links", {"target_path": "topics/same"}, "high"),
+        ("add_alias", {"target_path": "topics/same"}, "high"),
+        ("supersede_page", {"target_path": "topics/same"}, "high"),
+    ],
+)
+def test_self_targeting_patches_are_rejected_in_protocol_and_application(
+    tmp_path,
+    operation: str,
+    proposal: dict,
+    risk_class: str,
+):
+    from wikibricks.curation.application import _apply_patch
+    from wikibricks.curation.protocol import _validate_patch, content_hash
+
+    with pytest.raises(ValueError, match="target_path"):
+        create_patch(
+            operation=operation,
+            path="topics/same",
+            proposal=proposal,
+            base_version_id=uuid4(),
+            base_content_hash="a" * 64,
+            evidence_ids=["topics/same"],
+            reason="Self-target must fail.",
+            risk_class=risk_class,
+        )
+
+    raw_patch = {
+        "patch_id": str(uuid4()),
+        "group_id": str(uuid4()),
+        "position": 0,
+        "operation": operation,
+        "path": "topics/same",
+        "base_version_id": str(uuid4()),
+        "base_content_hash": "a" * 64,
+        "proposal": proposal,
+        "proposed_hash": content_hash(proposal),
+        "evidence_ids": ["topics/same"],
+        "reason": "Self-target must fail.",
+        "risk_class": risk_class,
+    }
+    with pytest.raises(ValueError, match="target_path"):
+        _validate_patch(raw_patch)
+
+    store = SQLiteStore(tmp_path / "self-target.db")
+    store.migrate()
+    store.write_page("topics/same", "Same", {"summary": "s", "body": "b"})
+    with store.connection(write=True) as conn:
+        with pytest.raises(ValueError, match="target_path"):
+            _apply_patch(store, conn, raw_patch, force=True, created_by="test")
+
+
+def test_chained_supersede_retargets_existing_aliases(
+    tmp_path,
+    curation_remote_url: str,
+):
+    local = SQLiteStore(tmp_path / "chained.db")
+    remote = PostgresStore(curation_remote_url)
+    local.migrate()
+    _reset(remote)
+    local.write_page("topics/a", "A", {"summary": "A", "body": "a"})
+    local.write_page("topics/b", "B", {"summary": "B", "body": "b"})
+    local.write_page("topics/c", "C", {"summary": "C", "body": "c"})
+
+    # First merge: A -> B
+    state_a = local.current_page_state("topics/a")
+    group_ab = uuid4()
+    manifest_ab = _publish_and_pull(
+        local,
+        remote,
+        [
+            create_patch(
+                operation="add_alias",
+                path="topics/a",
+                proposal={"target_path": "topics/b"},
+                base_version_id=state_a["version_id"],
+                base_content_hash=state_a["content_hash"],
+                group_id=group_ab,
+                position=0,
+                evidence_ids=["topics/a"],
+                reason="Alias A -> B.",
+                risk_class="high",
+            ),
+            create_patch(
+                operation="supersede_page",
+                path="topics/a",
+                proposal={"target_path": "topics/b"},
+                base_version_id=state_a["version_id"],
+                base_content_hash=state_a["content_hash"],
+                group_id=group_ab,
+                position=1,
+                evidence_ids=["topics/a"],
+                reason="Supersede A -> B.",
+                risk_class="high",
+            ),
+        ],
+        input_watermark=1,
+    )
+    assert apply_run(local, UUID(manifest_ab["run_id"]), policy="all")["counts"] == {"applied": 1}
+    assert local.read_page("topics/a")["path"] == "topics/b"
+
+    # Second merge: B -> C; existing alias for A must retarget to C.
+    state_b = local.current_page_state("topics/b")
+    group_bc = uuid4()
+    manifest_bc = _publish_and_pull(
+        local,
+        remote,
+        [
+            create_patch(
+                operation="add_alias",
+                path="topics/b",
+                proposal={"target_path": "topics/c"},
+                base_version_id=state_b["version_id"],
+                base_content_hash=state_b["content_hash"],
+                group_id=group_bc,
+                position=0,
+                evidence_ids=["topics/b"],
+                reason="Alias B -> C.",
+                risk_class="high",
+            ),
+            create_patch(
+                operation="supersede_page",
+                path="topics/b",
+                proposal={"target_path": "topics/c"},
+                base_version_id=state_b["version_id"],
+                base_content_hash=state_b["content_hash"],
+                group_id=group_bc,
+                position=1,
+                evidence_ids=["topics/b"],
+                reason="Supersede B -> C.",
+                risk_class="high",
+            ),
+        ],
+        input_watermark=2,
+    )
+    assert apply_run(local, UUID(manifest_bc["run_id"]), policy="all")["counts"] == {"applied": 1}
+    assert local.read_page("topics/b")["path"] == "topics/c"
+    assert local.read_page("topics/a")["path"] == "topics/c"
+
+
+def test_preflight_rejects_forced_update_on_superseded_page_and_allows_intragroup_create(
+    tmp_path,
+    curation_remote_url: str,
+):
+    from wikibricks.curation.planning import preflight_group
+
+    local = SQLiteStore(tmp_path / "preflight.db")
+    remote = PostgresStore(curation_remote_url)
+    local.migrate()
+    _reset(remote)
+    local.write_page("topics/old", "Old", {"summary": "Old", "body": "old"})
+    state_old = local.current_page_state("topics/old")
+
+    # 1. Multi-patch group where patch 0 creates topics/new and patches 1-3 target topics/new.
+    group_id = uuid4()
+    patches = [
+        create_patch(
+            operation="create_page",
+            path="topics/new",
+            proposal=_proposal("New", "consolidated"),
+            group_id=group_id,
+            position=0,
+            evidence_ids=["topics/old"],
+            reason="Create new canonical page.",
+            risk_class="high",
+        ),
+        create_patch(
+            operation="retarget_links",
+            path="topics/old",
+            proposal={"target_path": "topics/new"},
+            base_version_id=state_old["version_id"],
+            base_content_hash=state_old["content_hash"],
+            group_id=group_id,
+            position=1,
+            evidence_ids=["topics/old"],
+            reason="Retarget links to newly created page.",
+            risk_class="high",
+        ),
+        create_patch(
+            operation="add_alias",
+            path="topics/old",
+            proposal={"target_path": "topics/new"},
+            base_version_id=state_old["version_id"],
+            base_content_hash=state_old["content_hash"],
+            group_id=group_id,
+            position=2,
+            evidence_ids=["topics/old"],
+            reason="Alias old page to newly created page.",
+            risk_class="high",
+        ),
+        create_patch(
+            operation="supersede_page",
+            path="topics/old",
+            proposal={"target_path": "topics/new"},
+            base_version_id=state_old["version_id"],
+            base_content_hash=state_old["content_hash"],
+            group_id=group_id,
+            position=3,
+            evidence_ids=["topics/old"],
+            reason="Supersede old page by newly created page.",
+            risk_class="high",
+        ),
+    ]
+    manifest = _publish_and_pull(local, remote, patches, input_watermark=1)
+    assert plan_run(local, UUID(manifest["run_id"]), policy="all")["counts"] == {"applicable": 1}
+    assert apply_run(local, UUID(manifest["run_id"]), policy="all")["counts"] == {"applied": 1}
+    assert local.read_page("topics/old")["path"] == "topics/new"
+
+    # 2. Forced update_page against a superseded page must be a conflict, not applicable/crash.
+    update_superseded = create_patch(
+        operation="update_page",
+        path="topics/old",
+        proposal=_proposal("Old", "forced edit"),
+        base_version_id=state_old["version_id"],
+        base_content_hash=state_old["content_hash"],
+        evidence_ids=["topics/old"],
+        reason="Stale update on superseded page.",
+    )
+    with local.connection() as conn:
+        statuses, conflicts = preflight_group(
+            conn,
+            [update_superseded],
+            lock=False,
+            force=True,
+        )
+    assert statuses == ["conflict"]
+    assert len(conflicts) == 1
+    assert conflicts[0]["reason"] == "target page is not active"

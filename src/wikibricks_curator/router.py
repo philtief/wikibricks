@@ -107,8 +107,14 @@ def _candidates(conn: Any, generic: set[str]) -> list[dict[str, str]]:
     ]
 
 
-def _new_path(path: str, *, candidates: set[str], generic: set[str]) -> bool:
-    if path in candidates:
+def _new_path(
+    path: str,
+    *,
+    candidates: set[str],
+    generic: set[str],
+    superseded: set[str] | frozenset[str] = frozenset(),
+) -> bool:
+    if path in candidates or path in superseded:
         return False
     last_segment = path.rsplit("/", 1)[-1]
     return _NEW_TOPIC.fullmatch(path) is not None and not _container_name(
@@ -116,10 +122,18 @@ def _new_path(path: str, *, candidates: set[str], generic: set[str]) -> bool:
     )
 
 
-def _valid_path(path: Any, *, candidates: set[str], generic: set[str]) -> bool:
+def _valid_path(
+    path: Any,
+    *,
+    candidates: set[str],
+    generic: set[str],
+    superseded: set[str] | frozenset[str] = frozenset(),
+) -> bool:
     if not isinstance(path, str):
         return False
-    return path in candidates or _new_path(path, candidates=candidates, generic=generic)
+    return path in candidates or _new_path(
+        path, candidates=candidates, generic=generic, superseded=superseded
+    )
 
 
 def _schema() -> dict[str, Any]:
@@ -150,6 +164,12 @@ def route_sessions(
             }
         sessions = _sessions(conn, ids, max_chars)
         candidates = _candidates(conn, generic)
+        superseded_paths = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT path FROM pages WHERE status = 'superseded'"
+            ).fetchall()
+        }
     candidate_paths = {candidate["path"] for candidate in candidates}
     prompt = _ROUTER_PROMPT.read_text(encoding="utf-8")
     schema = _schema()
@@ -192,7 +212,12 @@ def route_sessions(
             or session_id in accepted
             or not (
                 page_path is None
-                or _valid_path(page_path, candidates=candidate_paths, generic=generic)
+                or _valid_path(
+                    page_path,
+                    candidates=candidate_paths,
+                    generic=generic,
+                    superseded=superseded_paths,
+                )
             )
         ):
             invalid += 1

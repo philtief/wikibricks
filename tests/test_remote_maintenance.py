@@ -689,3 +689,198 @@ def test_bundle_defines_one_bounded_weekly_serverless_wheel_job():
             / "src/wikibricks_remote/resources/curation-proposals.schema.json"
         ).read_text()
     )["type"] == "object"
+
+
+def test_drop_invalid_groups_caps_proposals_by_whole_groups_without_key_collision():
+    from wikibricks_remote.proposals import build_patches, drop_invalid_groups
+    from wikibricks_remote.resources import load_policy
+
+    run_id = uuid4()
+    ev = "archive-event:1"
+    policy = replace(load_policy(), max_proposals_per_replica=3)
+    raw = {
+        "proposals": [
+            # Invalid non-string group keys must not collide with valid "1" or "None" groups.
+            {**_create_page("1", "synthesis/bad-int", ev), "group": 1},
+            {**_create_page("None", "synthesis/bad-none", ev), "group": None},
+            _create_page("1", "synthesis/one-a", ev),
+            _create_page("1", "synthesis/one-b", ev),
+            _create_page("None", "synthesis/none-a", ev),
+            # Next group would push total to 5 (> 3), so it and any following group overflow.
+            _create_page("overflow-a", "synthesis/over-a1", ev),
+            _create_page("overflow-a", "synthesis/over-a2", ev),
+            _create_page("overflow-b", "synthesis/over-b1", ev),
+        ]
+    }
+
+    rejected = drop_invalid_groups(
+        raw,
+        run_id=run_id,
+        pages=[],
+        evidence_ids={ev},
+        policy=policy,
+    )
+
+    assert [p["path"] for p in raw["proposals"]] == [
+        "synthesis/one-a",
+        "synthesis/one-b",
+        "synthesis/none-a",
+    ]
+    assert "1" not in rejected
+    assert "None" not in rejected
+    assert "overflow-a" in rejected
+    assert "overflow-b" in rejected
+    # Two invalid non-string groups + two overflow groups = 4 rejected entries.
+    assert len(rejected) == 4
+    patches = build_patches(
+        raw,
+        run_id=run_id,
+        pages=[],
+        evidence_ids={ev},
+        policy=policy,
+    )
+    assert len(patches) == 3
+
+
+def test_run_maintenance_skips_when_advisory_lock_is_held(
+    postgres_url: str,
+    maintenance_url: str,
+):
+    from wikibricks_remote.maintenance import _MAINTENANCE_LOCK_KEY, run_maintenance
+    from wikibricks_remote.resources import load_policy
+
+    remote = PostgresStore(maintenance_url)
+    _archive_page(PostgresStore(postgres_url), maintenance_url, "locked-page")
+
+    with remote.connection() as lock_conn:
+        assert lock_conn.execute(
+            "SELECT pg_try_advisory_lock(hashtext(%s))",
+            (_MAINTENANCE_LOCK_KEY,),
+        ).fetchone()[0] is True
+        try:
+            result = run_maintenance(
+                remote,
+                policy=replace(load_policy(), max_replicas_per_run=1),
+                proposer=lambda *_: (_ for _ in ()).throw(AssertionError("should not run")),
+            )
+        finally:
+            lock_conn.execute(
+                "SELECT pg_advisory_unlock(hashtext(%s))",
+                (_MAINTENANCE_LOCK_KEY,),
+            )
+
+    assert result["status"] == "locked"
+    assert result["batches"] == 0
+
+
+def test_current_pages_excludes_pages_with_applied_supersede_receipt(
+    postgres_url: str,
+    maintenance_url: str,
+):
+    from wikibricks.curation import apply_run, build_manifest, pull_manifests
+    from wikibricks_remote.maintenance import _current_pages
+    from wikibricks_remote.proposals import build_patches
+    from wikibricks_remote.resources import load_policy
+
+    local = PostgresStore(postgres_url)
+    remote = PostgresStore(maintenance_url)
+    local.migrate()
+    remote.migrate()
+    local.clear_all()
+    remote.clear_all()
+    local.write_page("topics/keep", "Keep", {"summary": "keep", "body": "Canonical page."})
+    local.write_page("topics/old", "Old", {"summary": "old", "body": "Duplicate page."})
+    assert sync_to_archive(local, maintenance_url, drain=True)["acknowledged"] == 2
+
+    with remote.connection() as conn:
+        replica_id, watermark = conn.execute(
+            "SELECT replica_id, max(local_sequence) FROM archive_events GROUP BY replica_id"
+        ).fetchone()
+        pages_before = _current_pages(conn, replica_id=replica_id, watermark=watermark, maximum=20)
+    assert [p["path"] for p in pages_before] == ["topics/keep", "topics/old"]
+
+    old_page = next(p for p in pages_before if p["path"] == "topics/old")
+    keep_page = next(p for p in pages_before if p["path"] == "topics/keep")
+    run_id = uuid4()
+    patches = build_patches(
+        {
+            "proposals": [
+                {
+                    "group": "dedup",
+                    "operation": "supersede_page",
+                    "path": "topics/old",
+                    "title": None,
+                    "page_type": None,
+                    "summary": None,
+                    "body": None,
+                    "tags": [],
+                    "source_ids": [],
+                    "target_path": "topics/keep",
+                    "evidence_ids": [old_page["evidence_id"], keep_page["evidence_id"]],
+                    "reason": "Duplicate of topics/keep.",
+                    "risk_class": "high",
+                }
+            ]
+        },
+        run_id=run_id,
+        pages=pages_before,
+        evidence_ids=set(),
+        policy=load_policy(),
+    )
+    manifest = build_manifest(
+        replica_id=replica_id,
+        input_watermark=watermark,
+        patches=patches,
+        run_id=run_id,
+    )
+    from wikibricks.curation import publish_manifest
+
+    publish_manifest(remote, manifest)
+    pull_manifests(local, remote, replica_id=replica_id)
+    assert apply_run(local, run_id, policy="all")["counts"] == {"applied": 1}
+    assert sync_to_archive(local, maintenance_url, drain=True)["acknowledged"] >= 1
+
+    with remote.connection() as conn:
+        new_watermark = conn.execute(
+            "SELECT max(local_sequence) FROM archive_events WHERE replica_id = %s",
+            (replica_id,),
+        ).fetchone()[0]
+        pages_after = _current_pages(conn, replica_id=replica_id, watermark=new_watermark, maximum=20)
+
+    assert [p["path"] for p in pages_after] == ["topics/keep"]
+
+
+def test_run_maintenance_refreshes_database_url_per_batch(
+    postgres_url: str,
+    maintenance_url: str,
+):
+    from wikibricks_remote.maintenance import run_maintenance
+    from wikibricks_remote.resources import load_policy
+
+    events = [SessionEvent(f"u{i}", "user", f"question {i} " + "x" * 3000) for i in range(4)]
+    _archive_session(PostgresStore(postgres_url), maintenance_url, events)
+    remote = PostgresStore(maintenance_url)
+    refreshes = 0
+
+    def refresh() -> str:
+        nonlocal refreshes
+        refreshes += 1
+        return maintenance_url
+
+    policy = replace(
+        load_policy(),
+        max_replicas_per_run=1,
+        max_input_chars=3000,
+        max_event_chars=1000,
+        max_batches_per_replica=2,
+    )
+    result = run_maintenance(
+        remote,
+        policy=policy,
+        proposer=lambda *_: {"proposals": []},
+        refresh_database_url=refresh,
+    )
+
+    assert result["batches"] == 2
+    assert refreshes == 2
+

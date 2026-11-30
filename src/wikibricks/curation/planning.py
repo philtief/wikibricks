@@ -84,19 +84,23 @@ def preflight_group(
         for patch in patches
         if patch["operation"] == "supersede_page"
     }
+    created_in_group: set[str] = set()
     for patch in patches:
         operation = patch["operation"]
         local = page_state(conn, patch["path"], lock=lock)
         if operation == "create_page":
             if local is None:
                 statuses.append("applicable")
+                created_in_group.add(patch["path"])
             elif (
                 local["status"] == "active"
                 and local["content_hash"] == patch["proposed_hash"]
             ):
                 statuses.append("already_applied")
+                created_in_group.add(patch["path"])
             elif force and local["status"] == "active":
                 statuses.append("applicable")
+                created_in_group.add(patch["path"])
             else:
                 statuses.append("conflict")
                 conflicts.append(
@@ -108,6 +112,9 @@ def preflight_group(
             target_page(conn, target_path, lock=lock)
             if target_path
             else None
+        )
+        target_available = bool(target) or (
+            target_path is not None and target_path in created_in_group
         )
         if (
             operation == "supersede_page"
@@ -165,7 +172,12 @@ def preflight_group(
             local["version_id"] == patch["base_version_id"]
             and local["content_hash"] == patch["base_content_hash"]
         )
-        if (
+        if operation == "update_page" and local["status"] != "active":
+            statuses.append("conflict")
+            conflicts.append(
+                _conflict_detail(patch, local, "target page is not active")
+            )
+        elif (
             operation == "update_page"
             and local["content_hash"] == patch["proposed_hash"]
         ):
@@ -184,7 +196,7 @@ def preflight_group(
         elif (
             operation
             in {"add_link", "retarget_links", "add_alias", "supersede_page"}
-            and not target
+            and not target_available
         ):
             statuses.append("conflict")
             conflicts.append(

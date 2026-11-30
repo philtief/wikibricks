@@ -201,3 +201,91 @@ def test_stdio_handlers_cover_tool_dispatch_and_validation(tmp_path: Path, monke
         assert "Input validation error" in malformed.root.content[0].text
 
     asyncio.run(exercise())
+
+
+def test_build_tools_works_with_postgres_url_and_caches_migrations(
+    tmp_path: Path,
+    postgres_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from wikibricks.storage.sqlite_store import SQLiteStore
+
+    # 1. Postgres backend: make_agent_tools must not receive str(None) == "None".
+    monkeypatch.setenv("WIKIBRICKS_DATABASE_URL", postgres_url)
+    monkeypatch.delenv("WIKIBRICKS_DATABASE_PATH", raising=False)
+    pg_tools = _build_tools()
+    result = pg_tools["wiki_write_page"](
+        path="topics/pg-mcp",
+        title="PG MCP",
+        summary="Stored in postgres",
+        body="postgres body",
+    )
+    assert result == {"path": "topics/pg-mcp", "status": "ok"}
+    assert pg_tools["wiki_read_full"]("topics/pg-mcp")["title"] == "PG MCP"
+
+    # 2. SQLite caching: calling dispatch_tool multiple times migrates only once.
+    monkeypatch.delenv("WIKIBRICKS_DATABASE_URL", raising=False)
+    monkeypatch.setenv("WIKIBRICKS_DATABASE_PATH", str(tmp_path / "cached.db"))
+    migrate_calls = 0
+    real_migrate = SQLiteStore.migrate
+
+    def counting_migrate(self):
+        nonlocal migrate_calls
+        migrate_calls += 1
+        return real_migrate(self)
+
+    monkeypatch.setattr(SQLiteStore, "migrate", counting_migrate)
+
+    dispatch_tool("wiki_search", {"query": "first"})
+    dispatch_tool("wiki_search", {"query": "second"})
+    dispatch_tool("wiki_index", {})
+
+    assert migrate_calls == 1
+
+
+def test_call_tool_runs_in_worker_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import threading
+
+    monkeypatch.setenv("WIKIBRICKS_DATABASE_PATH", str(tmp_path / "thread.db"))
+    monkeypatch.setenv("WIKIBRICKS_AUTOMATION_ENABLED", "false")
+    servers: list[Server] = []
+    call_threads: list[int] = []
+
+    class RecordingServer(Server):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            servers.append(self)
+
+        async def run(self, read_stream, write_stream, initialization_options, **_):
+            pass
+
+    @asynccontextmanager
+    async def fake_stdio():
+        yield ("read-stream", "write-stream")
+
+    real_format = format_tool_response
+
+    def recording_format(name, arguments, tools=None):
+        call_threads.append(threading.get_ident())
+        return real_format(name, arguments, tools)
+
+    monkeypatch.setattr("mcp.server.Server", RecordingServer)
+    monkeypatch.setattr("mcp.server.stdio.stdio_server", fake_stdio)
+    monkeypatch.setattr("wikibricks.mcp_server.format_tool_response", recording_format)
+
+    async def exercise():
+        loop_thread = threading.get_ident()
+        await _serve()
+        call_handler = servers[0].request_handlers[types.CallToolRequest]
+        await call_handler(
+            types.CallToolRequest(
+                params=types.CallToolRequestParams(
+                    name="wiki_search",
+                    arguments={"query": "anything"},
+                )
+            )
+        )
+        assert len(call_threads) == 1
+        assert call_threads[0] != loop_thread
+
+    asyncio.run(exercise())

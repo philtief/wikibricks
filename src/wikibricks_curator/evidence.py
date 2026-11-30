@@ -143,6 +143,8 @@ def _evidence(
             continue
         total_chars += length
         selected.append(row)
+    if not selected:
+        return [], ""
     evidence = [
         {
             "evidence_id": f"session-event:{row['version_id']}",

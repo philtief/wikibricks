@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import time
+from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any
 
@@ -13,6 +16,49 @@ from wikibricks.postgres_store import PostgresStore
 from wikibricks_remote.maintenance import run_maintenance
 from wikibricks_remote.resources import RemotePolicy, load_policy
 from wikibricks_remote.search import CandidateSelection, LakebaseHybridSearch
+
+_OPEN_FENCE = re.compile(r"^```[a-zA-Z0-9_-]*\s*")
+_CLOSE_FENCE = re.compile(r"\s*```$")
+_PROPOSALS_PREFIX = re.compile(r'^\s*\{\s*"proposals"\s*:\s*\[')
+_DEFAULT_TOKEN_TTL_SECONDS = 1800.0
+
+
+def _strip_fence(text: str) -> str:
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        stripped = _OPEN_FENCE.sub("", stripped, count=1)
+        stripped = _CLOSE_FENCE.sub("", stripped, count=1)
+    return stripped.strip()
+
+
+def _salvage_proposals(text: str) -> dict[str, Any] | None:
+    match = _PROPOSALS_PREFIX.match(text)
+    if match is None:
+        return None
+    decoder = json.JSONDecoder()
+    salvaged: list[dict[str, Any]] = []
+    idx = match.end()
+    length = len(text)
+    while idx < length:
+        while idx < length and text[idx] in " \t\r\n":
+            idx += 1
+        if idx >= length or text[idx] == "]":
+            break
+        try:
+            item, end = decoder.raw_decode(text, idx)
+        except ValueError:
+            break
+        if not isinstance(item, dict):
+            return None
+        salvaged.append(item)
+        idx = end
+        while idx < length and text[idx] in " \t\r\n":
+            idx += 1
+        if idx < length and text[idx] == ",":
+            idx += 1
+        else:
+            break
+    return {"proposals": salvaged} if salvaged else None
 
 
 def _database_url(workspace: Any, args: argparse.Namespace) -> str:
@@ -32,6 +78,29 @@ def _database_url(workspace: Any, args: argparse.Namespace) -> str:
     )
 
 
+def _open_store(
+    workspace: Any,
+    args: argparse.Namespace,
+    *,
+    ttl_seconds: float = _DEFAULT_TOKEN_TTL_SECONDS,
+) -> Any:
+    issued_at = time.monotonic()
+    store = PostgresStore(_database_url(workspace, args))
+    original_connection = getattr(store, "connection", None)
+    if callable(original_connection):
+        @contextmanager
+        def refreshing_connection():
+            nonlocal issued_at
+            if time.monotonic() - issued_at >= ttl_seconds:
+                store.database_url = _database_url(workspace, args)
+                issued_at = time.monotonic()
+            with original_connection() as conn:
+                yield conn
+
+        store.connection = refreshing_connection
+    return store
+
+
 def _json_content(response: Any) -> dict[str, Any]:
     if not response.choices or not response.choices[0].message:
         raise RuntimeError("curation model returned no message")
@@ -39,17 +108,19 @@ def _json_content(response: Any) -> dict[str, Any]:
     if isinstance(content, list):
         # Reasoning models return content blocks; the answer is in the text blocks.
         content = "".join(
-            block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") == "text"
+            block.get("text", "")
+            for block in content
+            if isinstance(block, dict) and block.get("type") in {"text", "output_text"}
         )
     if not isinstance(content, str) or not content.strip():
         raise RuntimeError("curation model returned empty content")
-    text = content.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        text = "\n".join(lines[1:-1])
+    text = _strip_fence(content)
     try:
         value, _ = json.JSONDecoder().raw_decode(text)
     except ValueError as exc:
+        salvaged = _salvage_proposals(text)
+        if salvaged is not None:
+            return salvaged
         finish = getattr(response.choices[0], "finish_reason", None)
         raise RuntimeError(
             f"curation model output is not valid JSON ({exc}); "
@@ -159,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     policy = load_policy(args.policy)
     workspace = WorkspaceClient(config=Config(http_timeout_seconds=policy.model_timeout_seconds))
-    store = PostgresStore(_database_url(workspace, args))
+    store = _open_store(workspace, args)
     search = LakebaseHybridSearch(
         store,
         embedding_model=args.embedding_endpoint,

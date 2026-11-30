@@ -409,3 +409,45 @@ def test_cli_import_includes_sessions_updated_in_the_cursor_second(
     listed.append({"id": "b", "updated_at": 500})
     assert run()["imported"] == 1
     assert run()["scanned"] == 0
+
+
+def test_export_handles_string_content_output_text_and_missing_item_ids() -> None:
+    lines = [
+        json.dumps(
+            {
+                "record_type": "session_meta",
+                "id": "sess-1",
+                "harness": "claude-native",
+                "workspace": "/tmp/project",
+                "created_at": 1790447500,
+                "updated_at": 1790447510,
+                "archived": False,
+            }
+        ),
+        json.dumps(
+            {
+                "record_type": "item",
+                "type": "message",
+                "role": "user",
+                "content": "plain string question",
+            }
+        ),
+        json.dumps(
+            {
+                "record_type": "item",
+                "id": "",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "output_text": "direct output_text answer"}],
+            }
+        ),
+    ]
+
+    record = export_to_session(lines, user_id="user", server="https://s")
+
+    assert record is not None
+    assert [(e.external_id, e.kind, e.content) for e in record.events] == [
+        ("item-0", "user", "plain string question"),
+        ("item-1", "assistant", "direct output_text answer"),
+    ]
+

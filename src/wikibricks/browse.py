@@ -273,7 +273,7 @@ def _home(store: _ReadOnlyStore) -> str:
         changed = conn.execute(
             "SELECT p.path, v.title, v.page_type, v.content, v.version, v.created_at, v.created_by "
             "FROM pages p JOIN page_versions v ON v.version_id = p.current_version_id "
-            "WHERE p.status = 'active' AND p.path NOT LIKE '_meta/%' "
+            "WHERE p.status = 'active' AND p.path NOT LIKE '\\_meta/%' ESCAPE '\\' "
             "AND v.page_type NOT IN ('session', 'archive') AND v.created_at >= ? "
             "ORDER BY v.created_at DESC",
             (since,),
@@ -292,7 +292,8 @@ def _home(store: _ReadOnlyStore) -> str:
         totals = conn.execute(
             "SELECT (SELECT count(*) FROM pages p JOIN page_versions v "
             "ON v.version_id = p.current_version_id WHERE p.status = 'active' "
-            "AND p.path NOT LIKE '_meta/%' AND v.page_type NOT IN ('session', 'archive')), "
+            "AND p.path NOT LIKE '\\_meta/%' ESCAPE '\\' "
+            "AND v.page_type NOT IN ('session', 'archive')), "
             "(SELECT count(*) FROM sessions)"
         ).fetchone()
         undigested = len(undigested_pages(conn))

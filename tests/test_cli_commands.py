@@ -168,7 +168,7 @@ def test_import_notes_reads_frontmatter_and_skips_dot_folders(
     assert metadata["platform"] == "teams"
     assert metadata["attendees"] == ["philipp@databricks.com", "anna@rwe.com"]
     # YAML types a timestamp as a datetime, which still has to reach the store as ISO text.
-    assert row[1].startswith("2026-10-21 15:00:00")
+    assert row[1] == "2026-10-21T15:00:00+00:00"
 
 
 def test_sync_replica_and_conflicts(tmp_path: Path, capsys: pytest.CaptureFixture[str]):

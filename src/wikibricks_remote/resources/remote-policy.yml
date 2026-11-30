@@ -13,7 +13,7 @@ selection:
   max_current_pages: 200
 
 publishing:
-  max_proposals_per_replica: 20
+  max_proposals_per_replica: 10
   allowed_operations:
     - create_page
     - update_page
@@ -39,6 +39,6 @@ search:
 model:
   # Unset: Claude 5.5 models reject temperature.
   temperature: null
-  max_output_tokens: 16000
+  max_output_tokens: 32000
   # A full batch takes about two minutes to answer; the SDK default read timeout is 60 s.
   timeout_seconds: 600

@@ -147,7 +147,11 @@ def test_two_store_instances_write_without_duplicate_versions(tmp_path: Path):
 def test_only_one_process_holds_the_background_lease(store: SQLiteStore):
     assert store.acquire_lease("maintenance", "worker-a", 60, now=100)
     assert not store.acquire_lease("maintenance", "worker-b", 60, now=101)
-    assert store.acquire_lease("maintenance", "worker-b", 60, now=161)
+    assert not store.release_lease("maintenance", "worker-b")
+    assert not store.acquire_lease("maintenance", "worker-b", 60, now=102)
+    assert store.release_lease("maintenance", "worker-a")
+    assert store.acquire_lease("maintenance", "worker-b", 60, now=103)
+    assert store.acquire_lease("maintenance", "worker-c", 60, now=164)
 
 
 @pytest.mark.parametrize(
@@ -306,3 +310,63 @@ def test_search_keeps_a_title_match_when_many_sessions_rank_higher_in_fts(
     hits = store.search("lakebase remote maintenance staging", num_results=2)
 
     assert hits[0]["path"] == "topics/lakebase-maintenance"
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "/topics/leading-slash",
+        "topics/../escape",
+        "../escape",
+        "topics/..",
+        "topics/.",
+        "topics//double",
+        "no-slash",
+    ],
+)
+def test_sqlite_write_page_in_connection_rejects_invalid_paths(
+    store: SQLiteStore,
+    bad_path: str,
+):
+    with pytest.raises(ValueError):
+        store.write_page(bad_path, "Bad", {"summary": "s", "body": "b"})
+
+    with store.connection(write=True) as conn:
+        with pytest.raises(ValueError):
+            store.write_page_in_connection(
+                conn,
+                bad_path,
+                "Bad",
+                {"summary": "s", "body": "b"},
+                page_type="concept",
+                created_by="agent",
+                tags=[],
+                source_ids=None,
+                parent_id=None,
+                chunk_index=None,
+                content_text="s b",
+            )
+
+
+def test_search_matches_page_title_path_tokens_and_tags_without_body_match(
+    store: SQLiteStore,
+):
+    store.write_page(
+        "topics/photon-engine",
+        "Photon Vectorized Engine",
+        {"summary": "Fast execution.", "body": "Runs native C++ code."},
+        tags=["sql-runtime"],
+    )
+
+    assert store.search("Photon")[0]["path"] == "topics/photon-engine"
+    assert store.search("Vectorized Engine")[0]["path"] == "topics/photon-engine"
+    assert store.search("photon-engine")[0]["path"] == "topics/photon-engine"
+    assert store.search("sql-runtime")[0]["path"] == "topics/photon-engine"
+
+
+def test_list_pages_escapes_underscore_wildcard_in_prefix(store: SQLiteStore):
+    store.write_page("a_b/one", "One", {"summary": "s", "body": "b"})
+    store.write_page("axb/two", "Two", {"summary": "s", "body": "b"})
+
+    listed = store.list_pages("a_b/")
+    assert [row["path"] for row in listed] == ["a_b/one"]

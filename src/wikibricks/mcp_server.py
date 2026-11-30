@@ -6,18 +6,29 @@ import asyncio
 import json
 import logging
 from contextlib import suppress
+from pathlib import Path
 from typing import Any
 
 from wikibricks.resources import get_server_instructions, get_tool_schemas
 
 _LOGGER = logging.getLogger(__name__)
+_TOOL_CACHE: dict[str, dict[str, Any]] = {}
 
 
 def _build_tools() -> dict[str, Any]:
     from wikibricks import WikiClient, make_agent_tools
+    from wikibricks.client import resolve_database_target
+    from wikibricks.storage.targets import is_postgres_target
 
-    client = WikiClient()
-    write_tools = make_agent_tools(database_path=str(client.database_path))
+    target = resolve_database_target()
+    is_pg = is_postgres_target(target)
+    cache_key = str(target) if is_pg else str(Path(target).expanduser().resolve())
+    cached = _TOOL_CACHE.get(cache_key)
+    if cached is not None and (is_pg or Path(cache_key).exists()):
+        return cached
+
+    client = WikiClient(target)
+    write_tools = make_agent_tools(client=client)
     def wiki_index(prefix=None):
         from wikibricks.curation.backlog import load_curation_backlog
         from wikibricks.curation.repository import pending_review_runs
@@ -57,7 +68,7 @@ def _build_tools() -> dict[str, Any]:
                     "items": backlog,
                 }
             )
-        pending_runs = pending_review_runs(client.store)
+        pending_runs = pending_review_runs(client.store, migrate=False)
         if pending_runs:
             pending = sum(run["pending_patches"] for run in pending_runs)
             pages.append(
@@ -76,13 +87,15 @@ def _build_tools() -> dict[str, Any]:
             )
         return pages
 
-    return {
+    tools = {
         "wiki_search": lambda query, k=5: client.search(query, num_results=k),
         "wiki_read_full": client.read_page,
         "wiki_index": wiki_index,
         "wiki_write_page": write_tools["wiki_write_page"],
         "wiki_promote_answer": write_tools["wiki_promote_answer"],
     }
+    _TOOL_CACHE[cache_key] = tools
+    return tools
 
 
 def dispatch_tool(
@@ -127,7 +140,8 @@ async def _serve() -> None:
 
     @server.call_tool()
     async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
-        return [TextContent(type="text", text=format_tool_response(name, arguments))]
+        text = await asyncio.to_thread(format_tool_response, name, arguments)
+        return [TextContent(type="text", text=text)]
 
     from wikibricks.automation import run_background_loop
     from wikibricks.config import load_config

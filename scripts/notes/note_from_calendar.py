@@ -32,6 +32,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 CALENDAR = "https://www.googleapis.com/calendar/v3/calendars/primary/events"
 DEFAULT_OUT = Path.home() / ".wikibricks" / "inbox" / "meetings"
 DEFAULT_QUOTA_PROJECT = os.environ.get("GOOGLE_CLOUD_QUOTA_PROJECT", "gcp-dev-field-eng-aiapiquota")
@@ -103,19 +105,18 @@ def note_body(event: dict[str, Any] | None, title: str, started_at: str) -> str:
         if attendee.get("email") and not attendee.get("resource")
     ]
     front = {
-        "title": title,
-        "platform": _platform(event) if event else "",
-        "started_at": started_at,
-        "attendees": attendees,
-        "source_uri": _source_uri(event) if event else "",
+        key: value
+        for key, value in {
+            "title": title,
+            "platform": _platform(event) if event else "",
+            "started_at": started_at,
+            "attendees": attendees,
+            "source_uri": _source_uri(event) if event else "",
+        }.items()
+        if value
     }
-    lines = ["---"]
-    for key, value in front.items():
-        if not value:
-            continue
-        lines.append(f"{key}: [{', '.join(value)}]" if isinstance(value, list) else f"{key}: {value}")
-    lines += ["---", "", TEMPLATE]
-    return "\n".join(lines)
+    header = yaml.safe_dump(front, sort_keys=False, allow_unicode=True).rstrip("\n")
+    return f"---\n{header}\n---\n\n{TEMPLATE}"
 
 
 def write_note(out: Path, event: dict[str, Any] | None, title: str | None) -> Path:

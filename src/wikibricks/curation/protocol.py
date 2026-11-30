@@ -59,7 +59,12 @@ def _validate_path(path: str) -> None:
         raise ValueError(f"invalid wiki page path: {path!r}")
 
 
-def _proposal_hash(operation: str, proposal: dict[str, Any]) -> str:
+def _proposal_hash(
+    operation: str,
+    proposal: dict[str, Any],
+    *,
+    path: str | None = None,
+) -> str:
     if operation in {"create_page", "update_page"}:
         if set(proposal) != _PAGE_FIELDS:
             missing = sorted(_PAGE_FIELDS - set(proposal))
@@ -83,13 +88,19 @@ def _proposal_hash(operation: str, proposal: dict[str, Any]) -> str:
     if operation == "add_link":
         if set(proposal) != {"target_path", "link_type"}:
             raise ValueError("add_link proposal requires target_path and link_type")
-        _validate_path(str(proposal["target_path"]))
+        target_path = str(proposal["target_path"])
+        _validate_path(target_path)
+        if path is not None and target_path == path:
+            raise ValueError(f"{operation} target_path must differ from path: {path}")
         if proposal["link_type"] not in _LINK_TYPES:
             raise ValueError(f"unsupported curation link type: {proposal['link_type']}")
         return content_hash(proposal)
     if set(proposal) != {"target_path"}:
         raise ValueError(f"{operation} proposal must contain only target_path")
-    _validate_path(str(proposal["target_path"]))
+    target_path = str(proposal["target_path"])
+    _validate_path(target_path)
+    if path is not None and target_path == path:
+        raise ValueError(f"{operation} target_path must differ from path: {path}")
     return content_hash(proposal)
 
 
@@ -143,7 +154,7 @@ def create_patch(
         "base_version_id": str(base_version_id) if base_version_id else None,
         "base_content_hash": base_content_hash,
         "proposal": proposal_copy,
-        "proposed_hash": _proposal_hash(operation, proposal_copy),
+        "proposed_hash": _proposal_hash(operation, proposal_copy, path=path),
         "evidence_ids": list(evidence_ids),
         "reason": reason.strip(),
         "risk_class": risk_class,
@@ -180,7 +191,7 @@ def _validate_patch(patch: dict[str, Any]) -> None:
                 f"{operation} requires a base version ID and content hash"
             )
         UUID(str(base_id))
-    calculated = _proposal_hash(operation, patch["proposal"])
+    calculated = _proposal_hash(operation, patch["proposal"], path=str(patch["path"]))
     if patch.get("proposed_hash") != calculated:
         raise ValueError(
             f"proposed hash mismatch for patch {patch['patch_id']}"

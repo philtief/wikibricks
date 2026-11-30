@@ -218,7 +218,11 @@ def build_parser(config: "WikiBricksConfig | None" = None) -> argparse.ArgumentP
 
         config = load_config()
     parser = argparse.ArgumentParser(prog="wikibricks")
-    parser.add_argument("--database-url", help="Optional PostgreSQL connection URL")
+    parser.add_argument(
+        "--database-url",
+        default=config.database_url,
+        help="Optional PostgreSQL connection URL",
+    )
     parser.add_argument("--database-path", type=Path, default=config.database_path)
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -301,11 +305,19 @@ def build_parser(config: "WikiBricksConfig | None" = None) -> argparse.ArgumentP
     sync = commands.add_parser("sync", help="Explicit remote archival")
     sync_targets = sync.add_subparsers(dest="sync_target", required=True)
     lakebase = sync_targets.add_parser("lakebase")
-    lakebase.add_argument("--profile", required=True)
-    lakebase.add_argument("--project", required=True)
-    lakebase.add_argument("--branch", default="production")
-    lakebase.add_argument("--endpoint", default="primary")
-    lakebase.add_argument("--database", default="wikibricks")
+    lakebase.add_argument(
+        "--profile",
+        default=config.sync_profile,
+        required=not bool(config.sync_profile),
+    )
+    lakebase.add_argument(
+        "--project",
+        default=config.sync_project,
+        required=not bool(config.sync_project),
+    )
+    lakebase.add_argument("--branch", default=config.sync_branch)
+    lakebase.add_argument("--endpoint", default=config.sync_endpoint)
+    lakebase.add_argument("--database", default=config.sync_database)
     lakebase.add_argument("--limit", type=int, default=config.sync_batch_size)
     lakebase.add_argument(
         "--drain",

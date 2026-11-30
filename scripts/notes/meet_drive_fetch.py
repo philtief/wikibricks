@@ -18,6 +18,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -164,6 +165,51 @@ def note_name(document: dict[str, Any]) -> str:
     return f"{date}--{slug[:60]}"
 
 
+def _sidecar_external_id(note: Path) -> str | None:
+    sidecar_path = note.with_suffix(".json")
+    if not sidecar_path.is_file():
+        return None
+    try:
+        payload = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    value = payload.get("external_id")
+    return str(value) if value else None
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temp.write_text(text, encoding="utf-8")
+    temp.replace(path)
+
+
+def _resolve_note_path(
+    out: Path,
+    document: dict[str, Any],
+    external_id: str,
+    seen: dict[Path, str],
+) -> tuple[Path, bool]:
+    base = note_name(document)
+    primary = out / f"{base}.md"
+    if primary in seen:
+        if seen[primary] == external_id:
+            return primary, True
+    elif not primary.exists():
+        return primary, False
+    elif _sidecar_external_id(primary) == external_id:
+        return primary, True
+
+    digest = hashlib.sha256(str(document["id"]).encode("utf-8")).hexdigest()[:8]
+    candidate = out / f"{base}--{digest}.md"
+    if candidate in seen:
+        return candidate, seen[candidate] == external_id
+    if candidate.exists() and _sidecar_external_id(candidate) == external_id:
+        return candidate, True
+    return candidate, candidate.exists()
+
+
 def fetch(out: Path, *, days: int, dry_run: bool, quota_project: str) -> dict[str, int]:
     token = resolve_token()
     try:
@@ -174,26 +220,26 @@ def fetch(out: Path, *, days: int, dry_run: bool, quota_project: str) -> dict[st
         token = resolve_token()
         documents = list_documents(token, quota_project, days=days)
     report = {"found": len(documents), "written": 0, "skipped": 0}
+    seen: dict[Path, str] = {}
     for document in documents:
-        name = note_name(document)
-        note = out / f"{name}.md"
-        if note.exists():
+        sidecar = _sidecar(document)
+        external_id = sidecar["external_id"]
+        note, exists = _resolve_note_path(out, document, external_id, seen)
+        seen[note] = external_id
+        if exists:
             report["skipped"] += 1
             continue
         if dry_run:
             print(f"would write {note.name}  <-  {document['name']}")
             report["written"] += 1
             continue
+        text = document_text(token, quota_project, document)
         out.mkdir(parents=True, exist_ok=True)
-        note.write_text(document_text(token, quota_project, document), encoding="utf-8")
-        note.with_suffix(".json").write_text(
-            json.dumps(
-                _sidecar(document),
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
+        _write_atomic(
+            note.with_suffix(".json"),
+            json.dumps(sidecar, indent=2) + "\n",
         )
+        _write_atomic(note, text)
         report["written"] += 1
     return report
 

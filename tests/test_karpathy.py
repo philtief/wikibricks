@@ -104,3 +104,56 @@ def test_export_excludes_session_and_archive_evidence():
 
     assert [page["path"] for page in pages] == ["topics/one"]
     assert edges == []
+
+
+def test_parse_frontmatter_unquotes_double_quoted_scalars_and_import_preserves_page_type(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from wikibricks.import_karpathy import main as import_main
+
+    meta, _ = parse_frontmatter(
+        '---\n'
+        'title: "Delta Lake: \\"ACID\\" Storage"\n'
+        'page_type: "entity"\n'
+        'tags:\n'
+        '  - "tag:one"\n'
+        '  - plain\n'
+        '---\n'
+        'Body text.'
+    )
+    assert meta["title"] == 'Delta Lake: "ACID" Storage'
+    assert meta["page_type"] == "entity"
+    assert meta["tags"] == ["tag:one", "plain"]
+
+    wiki_dir = tmp_path / "karpathy"
+    (wiki_dir / "wiki").mkdir(parents=True)
+    (wiki_dir / "wiki" / "alpha.md").write_text(
+        '---\n'
+        'title: "Alpha: Overview"\n'
+        'page_type: entity\n'
+        '---\n'
+        'Links to cites::[[Beta]].\n'
+    )
+    (wiki_dir / "wiki" / "beta.md").write_text(
+        '---\n'
+        'title: Beta\n'
+        'page_type: synthesis\n'
+        '---\n'
+        'Target page.\n'
+    )
+    db_path = tmp_path / "imported.db"
+    monkeypatch.setenv("WIKIBRICKS_DATABASE_PATH", str(db_path))
+    monkeypatch.delenv("WIKIBRICKS_DATABASE_URL", raising=False)
+    monkeypatch.setattr("sys.argv", ["import_karpathy", str(wiki_dir)])
+
+    assert import_main() == 0
+
+    client = WikiClient(db_path)
+    alpha = client.read_page("topics/alpha")
+    beta = client.read_page("topics/beta")
+    assert alpha is not None and beta is not None
+    assert alpha["title"] == "Alpha: Overview"
+    assert alpha["page_type"] == "entity"
+    assert beta["page_type"] == "synthesis"
+    assert [n["path"] for n in client.graph_neighbors("topics/alpha")] == ["topics/beta"]

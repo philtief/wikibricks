@@ -426,8 +426,13 @@ def list_conflicts(store: PostgresStore | SQLiteStore) -> list[dict[str, Any]]:
     ]
 
 
-def pending_review_runs(store: PostgresStore | SQLiteStore) -> list[dict[str, Any]]:
-    store.migrate()
+def pending_review_runs(
+    store: PostgresStore | SQLiteStore,
+    *,
+    migrate: bool = True,
+) -> list[dict[str, Any]]:
+    if migrate:
+        store.migrate()
     with store.connection() as conn:
         rows = conn.execute(
             "SELECT p.run_id, count(*) FROM curation_patches p "
