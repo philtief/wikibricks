@@ -5,6 +5,9 @@ resources:
       description: Publish reviewable curation manifests from the optional Lakebase archive.
       max_concurrent_runs: 1
       timeout_seconds: 3600
+      email_notifications:
+        on_failure:
+          - philipp.tiefenbacher@databricks.com
       schedule:
         quartz_cron_expression: "0 0 4 ? * SUN"
         timezone_id: UTC
