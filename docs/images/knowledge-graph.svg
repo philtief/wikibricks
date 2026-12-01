@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" font-family="Helvetica, Arial, sans-serif">
+<title>WikiBricks knowledge graph: communities, hubs, bridges, near-duplicates, contradictions</title>
+<rect width="1600" height="900" fill="#0F172A"/>
+<text x="60" y="88" font-size="60" font-weight="700" fill="#F8FAFC">Knowledge <tspan fill="#F97316">graph</tspan></text>
+<text x="60" y="132" font-size="24" fill="#94A3B8">Every wiki page links to others. WikiBricks reads those links and shows how your memory is structured.</text>
+<ellipse cx="230" cy="400" rx="195" ry="175" fill="#F97316" fill-opacity="0.08" stroke="#F97316" stroke-opacity="0.5" stroke-width="2" stroke-dasharray="6 6"/>
+<text x="40" y="215" font-size="15" fill="#F97316" letter-spacing="2">COMMUNITY: AGENTS AND CLIENTS</text>
+<ellipse cx="750" cy="400" rx="195" ry="175" fill="#2DD4BF" fill-opacity="0.08" stroke="#2DD4BF" stroke-opacity="0.5" stroke-width="2" stroke-dasharray="6 6"/>
+<text x="560" y="215" font-size="15" fill="#2DD4BF" letter-spacing="2">COMMUNITY: REMOTE ARCHIVE</text>
+<ellipse cx="490" cy="755" rx="280" ry="120" fill="#818CF8" fill-opacity="0.08" stroke="#818CF8" stroke-opacity="0.5" stroke-width="2" stroke-dasharray="6 6"/>
+<text x="120" y="625" font-size="15" fill="#818CF8" letter-spacing="2">COMMUNITY: LOCAL STORAGE</text>
+<line x1="250" y1="380" x2="130" y2="300" stroke="#CBD5E1" stroke-width="3"/>
+<line x1="250" y1="380" x2="340" y2="280" stroke="#CBD5E1" stroke-width="3"/>
+<line x1="250" y1="380" x2="120" y2="480" stroke="#CBD5E1" stroke-width="3"/>
+<line x1="250" y1="380" x2="290" y2="520" stroke="#CBD5E1" stroke-width="3"/>
+<line x1="720" y1="310" x2="870" y2="400" stroke="#CBD5E1" stroke-width="3"/>
+<line x1="720" y1="310" x2="640" y2="450" stroke="#CBD5E1" stroke-width="3"/>
+<line x1="870" y1="400" x2="830" y2="530" stroke="#CBD5E1" stroke-width="3"/>
+<line x1="480" y1="710" x2="300" y2="740" stroke="#CBD5E1" stroke-width="3"/>
+<line x1="480" y1="710" x2="640" y2="670" stroke="#CBD5E1" stroke-width="3"/>
+<line x1="480" y1="710" x2="650" y2="810" stroke="#CBD5E1" stroke-width="3"/>
+<line x1="250" y1="380" x2="490" y2="380" stroke="#CBD5E1" stroke-width="3"/>
+<line x1="490" y1="380" x2="720" y2="310" stroke="#CBD5E1" stroke-width="3"/>
+<line x1="490" y1="380" x2="480" y2="710" stroke="#CBD5E1" stroke-width="3"/>
+<line x1="130" y1="300" x2="340" y2="280" stroke="#CBD5E1" stroke-width="3" stroke-dasharray="10 7"/>
+<line x1="640" y1="450" x2="830" y2="530" stroke="#CBD5E1" stroke-width="3" stroke-dasharray="10 7"/>
+<line x1="640" y1="670" x2="650" y2="810" stroke="#CBD5E1" stroke-width="3" stroke-dasharray="10 7"/>
+<line x1="290" y1="520" x2="480" y2="710" stroke="#CBD5E1" stroke-width="3" stroke-dasharray="2 8" stroke-linecap="round"/>
+<line x1="640" y1="450" x2="480" y2="710" stroke="#EF4444" stroke-width="4" stroke-dasharray="14 6"/>
+<rect x="574" y="564" width="116" height="30" rx="15" fill="#EF4444"/>
+<text x="632" y="585" font-size="16" font-weight="700" fill="#FFFFFF" text-anchor="middle">contradicts</text>
+<rect x="264" y="710" width="122" height="120" rx="30" fill="none" stroke="#FB7185" stroke-width="3" stroke-dasharray="5 5"/>
+<rect x="132" y="755" width="124" height="30" rx="15" fill="#FB7185"/>
+<text x="194" y="775" font-size="15" font-weight="700" fill="#0F172A" text-anchor="middle">near-duplicate</text>
+<circle cx="250" cy="380" r="38" fill="#F97316" fill-opacity="0.2"/>
+<circle cx="250" cy="380" r="30" fill="#F97316" stroke="#0F172A" stroke-width="3"/>
+<text x="250" y="434" font-size="17" fill="#F8FAFC" text-anchor="middle" font-weight="600">agent-memory</text>
+<circle cx="130" cy="300" r="18" fill="#F97316" stroke="#0F172A" stroke-width="3"/>
+<text x="130" y="342" font-size="17" fill="#F8FAFC" text-anchor="middle" font-weight="400">mcp-setup</text>
+<circle cx="340" cy="280" r="18" fill="#F97316" stroke="#0F172A" stroke-width="3"/>
+<text x="340" y="322" font-size="17" fill="#F8FAFC" text-anchor="middle" font-weight="400">skills</text>
+<circle cx="120" cy="480" r="18" fill="#F97316" stroke="#0F172A" stroke-width="3"/>
+<text x="120" y="522" font-size="17" fill="#F8FAFC" text-anchor="middle" font-weight="400">harnesses</text>
+<circle cx="290" cy="520" r="18" fill="#F97316" stroke="#0F172A" stroke-width="3"/>
+<text x="264" y="526" font-size="17" fill="#F8FAFC" text-anchor="end">recall-rules</text>
+<circle cx="720" cy="310" r="36" fill="#2DD4BF" fill-opacity="0.2"/>
+<circle cx="720" cy="310" r="28" fill="#2DD4BF" stroke="#0F172A" stroke-width="3"/>
+<text x="720" y="362" font-size="17" fill="#F8FAFC" text-anchor="middle" font-weight="600">lakebase-archive</text>
+<circle cx="870" cy="400" r="18" fill="#2DD4BF" stroke="#0F172A" stroke-width="3"/>
+<text x="870" y="442" font-size="17" fill="#F8FAFC" text-anchor="middle" font-weight="400">weekly-curation</text>
+<circle cx="640" cy="450" r="18" fill="#2DD4BF" stroke="#0F172A" stroke-width="3"/>
+<text x="640" y="492" font-size="17" fill="#F8FAFC" text-anchor="middle" font-weight="400">vector-search</text>
+<circle cx="830" cy="530" r="18" fill="#2DD4BF" stroke="#0F172A" stroke-width="3"/>
+<text x="830" y="572" font-size="17" fill="#F8FAFC" text-anchor="middle" font-weight="400">job-failures</text>
+<circle cx="480" cy="710" r="34" fill="#818CF8" fill-opacity="0.2"/>
+<circle cx="480" cy="710" r="26" fill="#818CF8" stroke="#0F172A" stroke-width="3"/>
+<text x="480" y="760" font-size="17" fill="#F8FAFC" text-anchor="middle" font-weight="600">sqlite-fts5</text>
+<circle cx="300" cy="740" r="18" fill="#818CF8" stroke="#0F172A" stroke-width="3"/>
+<text x="300" y="782" font-size="17" fill="#F8FAFC" text-anchor="middle" font-weight="400">backup</text>
+<circle cx="350" cy="800" r="18" fill="#818CF8" stroke="#0F172A" stroke-width="3"/>
+<text x="350" y="842" font-size="17" fill="#F8FAFC" text-anchor="middle" font-weight="400">backup-restore</text>
+<circle cx="650" cy="810" r="18" fill="#818CF8" stroke="#0F172A" stroke-width="3"/>
+<text x="650" y="852" font-size="17" fill="#F8FAFC" text-anchor="middle" font-weight="400">vacuum</text>
+<circle cx="640" cy="670" r="18" fill="#818CF8" stroke="#0F172A" stroke-width="3"/>
+<text x="640" y="712" font-size="17" fill="#F8FAFC" text-anchor="middle" font-weight="400">outbox</text>
+<circle cx="490" cy="380" r="31" fill="none" stroke="#FACC15" stroke-width="3" stroke-opacity="0.6"/>
+<circle cx="490" cy="380" r="22" fill="#FACC15" stroke="#0F172A" stroke-width="3"/>
+<text x="490" y="426" font-size="17" fill="#F8FAFC" text-anchor="middle" font-weight="600">curation</text>
+<rect x="223" y="298" width="54" height="28" rx="14" fill="#F97316"/>
+<text x="250.0" y="317" font-size="15" font-weight="700" fill="#0F172A" text-anchor="middle">hub</text>
+<rect x="693" y="226" width="54" height="28" rx="14" fill="#2DD4BF"/>
+<text x="720.0" y="245" font-size="15" font-weight="700" fill="#0F172A" text-anchor="middle">hub</text>
+<rect x="520" y="318" width="68" height="28" rx="14" fill="#FACC15"/>
+<text x="554.0" y="337" font-size="15" font-weight="700" fill="#0F172A" text-anchor="middle">bridge</text>
+<rect x="1060" y="170" width="500" height="690" rx="22" fill="#1E293B" stroke="#334155" stroke-width="2"/>
+<text x="1090" y="215" font-size="16" fill="#94A3B8" letter-spacing="2">WHAT /graph SHOWS</text>
+<circle cx="1100" cy="249" r="9" fill="#F97316"/>
+<text x="1126" y="255" font-size="22" font-weight="700" fill="#F8FAFC">Communities</text>
+<text x="1126" y="281" font-size="18" fill="#94A3B8">clusters of related pages</text>
+<circle cx="1100" cy="311" r="9" fill="#F8FAFC"/>
+<text x="1126" y="317" font-size="22" font-weight="700" fill="#F8FAFC">Hubs</text>
+<text x="1126" y="343" font-size="18" fill="#94A3B8">the most connected pages</text>
+<circle cx="1100" cy="373" r="9" fill="#FACC15"/>
+<text x="1126" y="379" font-size="22" font-weight="700" fill="#F8FAFC">Bridges</text>
+<text x="1126" y="405" font-size="18" fill="#94A3B8">pages that connect clusters</text>
+<circle cx="1100" cy="435" r="9" fill="#FB7185"/>
+<text x="1126" y="441" font-size="22" font-weight="700" fill="#F8FAFC">Near-duplicates</text>
+<text x="1126" y="467" font-size="18" fill="#94A3B8">pages worth merging</text>
+<circle cx="1100" cy="497" r="9" fill="#EF4444"/>
+<text x="1126" y="503" font-size="22" font-weight="700" fill="#F8FAFC">Contradictions</text>
+<text x="1126" y="529" font-size="18" fill="#94A3B8">conflicting claims, flagged</text>
+<line x1="1090" y1="580" x2="1530" y2="580" stroke="#334155" stroke-width="2"/>
+<text x="1090" y="618" font-size="16" fill="#94A3B8" letter-spacing="2">EDGE CONFIDENCE</text>
+<line x1="1090" y1="648" x2="1160" y2="648" stroke="#CBD5E1" stroke-width="3" />
+<text x="1178" y="654" font-size="19" fill="#F8FAFC">Explicit link</text>
+<text x="1530" y="654" font-size="19" fill="#F97316" font-weight="700" text-anchor="end">1.0</text>
+<line x1="1090" y1="684" x2="1160" y2="684" stroke="#CBD5E1" stroke-width="3" stroke-dasharray="10 7"/>
+<text x="1178" y="690" font-size="19" fill="#F8FAFC">Page mentioned in text</text>
+<text x="1530" y="690" font-size="19" fill="#F97316" font-weight="700" text-anchor="end">0.65</text>
+<line x1="1090" y1="720" x2="1160" y2="720" stroke="#CBD5E1" stroke-width="3" stroke-dasharray="2 8" stroke-linecap="round"/>
+<text x="1178" y="726" font-size="19" fill="#F8FAFC">Unclear relation</text>
+<text x="1530" y="726" font-size="19" fill="#F97316" font-weight="700" text-anchor="end">&lt; 0.5</text>
+<line x1="1090" y1="770" x2="1530" y2="770" stroke="#334155" stroke-width="2"/>
+<text x="1090" y="805" font-size="16" fill="#94A3B8" letter-spacing="2">TRUST FADES WITH AGE</text>
+<text x="1090" y="838" font-size="19" fill="#F8FAFC" font-family="Menlo, Consolas, monospace">confidence &#215; 2^(-age / half-life)</text>
+<text x="60" y="886" font-size="16" fill="#64748B">Illustrative example. Run `wikibricks browse` and open /graph for your own memory. Inspired by Graphify.</text>
+</svg>

@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" font-family="Helvetica, Arial, sans-serif">
+  <title>WikiBricks: one local memory shared by all your coding agents</title>
+  <defs>
+    <marker id="arr" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#F97316"/></marker>
+    <marker id="arrT" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#2DD4BF"/></marker>
+  </defs>
+  <rect width="1600" height="900" fill="#0F172A"/>
+
+  <!-- Header -->
+  <text x="80" y="118" font-size="76" font-weight="700" fill="#F8FAFC">Wiki<tspan fill="#F97316">Bricks</tspan></text>
+  <text x="80" y="170" font-size="34" fill="#E2E8F0">One local memory shared by all your coding agents</text>
+  <text x="80" y="210" font-size="22" fill="#94A3B8">Agents recall past decisions before they work and save new knowledge when they finish.</text>
+
+  <!-- Agents -->
+  <text x="80" y="262" font-size="18" fill="#94A3B8" letter-spacing="2">YOUR AGENTS</text>
+  <g font-size="26" font-weight="600" fill="#F8FAFC">
+    <rect x="80" y="280" width="300" height="70" rx="14" fill="#1E293B" stroke="#475569" stroke-width="2"/>
+    <circle cx="116" cy="315" r="12" fill="#F97316"/><text x="145" y="324">Codex</text>
+    <rect x="80" y="370" width="300" height="70" rx="14" fill="#1E293B" stroke="#475569" stroke-width="2"/>
+    <circle cx="116" cy="405" r="12" fill="#F97316"/><text x="145" y="414">Claude Code</text>
+    <rect x="80" y="460" width="300" height="70" rx="14" fill="#1E293B" stroke="#475569" stroke-width="2"/>
+    <circle cx="116" cy="495" r="12" fill="#F97316"/><text x="145" y="504">Kimi</text>
+    <rect x="80" y="550" width="300" height="70" rx="14" fill="#1E293B" stroke="#475569" stroke-width="2"/>
+    <circle cx="116" cy="585" r="12" fill="#F97316"/><text x="145" y="594">Any MCP client</text>
+  </g>
+
+  <!-- Connectors to MCP -->
+  <g stroke="#F97316" stroke-width="3" fill="none">
+    <path d="M380,315 C430,315 430,450 470,450"/>
+    <path d="M380,405 C430,405 430,450 470,450"/>
+    <path d="M380,495 C430,495 430,450 470,450"/>
+    <path d="M380,585 C430,585 430,450 470,450"/>
+    <path d="M520,450 L548,450" marker-end="url(#arr)"/>
+  </g>
+  <rect x="470" y="430" width="50" height="40" rx="20" fill="#F97316"/>
+  <text x="495" y="457" font-size="18" font-weight="700" fill="#0F172A" text-anchor="middle">MCP</text>
+
+  <!-- Central card -->
+  <rect x="560" y="250" width="480" height="400" rx="24" fill="#1E293B" stroke="#F97316" stroke-width="3"/>
+  <text x="600" y="305" font-size="38" font-weight="700" fill="#F8FAFC">Wiki<tspan fill="#F97316">Bricks</tspan> memory</text>
+  <text x="600" y="337" font-size="20" fill="#94A3B8">One shared database on your machine</text>
+  <!-- Cylinder -->
+  <g>
+    <path d="M600,375 L600,435 A40,14 0 0 0 680,435 L680,375" fill="#F97316" opacity="0.9"/>
+    <ellipse cx="640" cy="375" rx="40" ry="14" fill="#FDBA74"/>
+    <path d="M600,400 A40,14 0 0 0 680,400" fill="none" stroke="#0F172A" stroke-width="2" opacity="0.5"/>
+    <path d="M600,418 A40,14 0 0 0 680,418" fill="none" stroke="#0F172A" stroke-width="2" opacity="0.5"/>
+  </g>
+  <text x="710" y="400" font-size="24" font-weight="600" fill="#F8FAFC">SQLite + full-text search</text>
+  <text x="710" y="432" font-size="18" fill="#94A3B8" font-family="Menlo, Consolas, monospace">~/.wikibricks/wikibricks.db</text>
+
+  <text x="600" y="492" font-size="16" fill="#94A3B8" letter-spacing="2">5 MCP TOOLS</text>
+  <g font-family="Menlo, Consolas, monospace" font-size="18" fill="#F8FAFC">
+    <rect x="600" y="508" width="160" height="38" rx="19" fill="#0F172A" stroke="#F97316"/><text x="680" y="533" text-anchor="middle">wiki_search</text>
+    <rect x="776" y="508" width="190" height="38" rx="19" fill="#0F172A" stroke="#F97316"/><text x="871" y="533" text-anchor="middle">wiki_read_full</text>
+    <rect x="600" y="556" width="200" height="38" rx="19" fill="#0F172A" stroke="#F97316"/><text x="700" y="581" text-anchor="middle">wiki_write_page</text>
+    <rect x="816" y="556" width="150" height="38" rx="19" fill="#0F172A" stroke="#F97316"/><text x="891" y="581" text-anchor="middle">wiki_index</text>
+    <rect x="600" y="604" width="250" height="38" rx="19" fill="#0F172A" stroke="#F97316"/><text x="725" y="629" text-anchor="middle">wiki_promote_answer</text>
+  </g>
+
+  <!-- Remote archive -->
+  <path d="M1040,450 L1118,450" stroke="#2DD4BF" stroke-width="3" stroke-dasharray="8 6" marker-end="url(#arrT)"/>
+  <text x="1079" y="436" font-size="16" fill="#2DD4BF" text-anchor="middle">optional</text>
+  <rect x="1130" y="250" width="390" height="400" rx="24" fill="#0F172A" stroke="#2DD4BF" stroke-width="3" stroke-dasharray="12 8"/>
+  <text x="1162" y="305" font-size="30" font-weight="700" fill="#2DD4BF">Databricks add-on</text>
+  <text x="1162" y="338" font-size="20" fill="#94A3B8">Optional. Not needed for local use.</text>
+  <g font-size="22" fill="#E2E8F0">
+    <text x="1162" y="400">&#8226; Archive + search in Lakebase</text>
+    <text x="1162" y="440">&#8226; Weekly curation job</text>
+    <text x="1186" y="472" font-size="20" fill="#94A3B8">proposes merges, links, fixes</text>
+    <text x="1162" y="520">&#8226; Browse in your browser:</text>
+  </g>
+  <rect x="1162" y="540" width="260" height="44" rx="10" fill="#1E293B"/>
+  <text x="1180" y="569" font-size="20" fill="#F8FAFC" font-family="Menlo, Consolas, monospace">$ wikibricks browse</text>
+
+  <!-- Steps -->
+  <g>
+    <rect x="80" y="690" width="460" height="110" rx="18" fill="#1E293B"/>
+    <circle cx="130" cy="745" r="26" fill="#F97316"/><text x="130" y="755" font-size="28" font-weight="700" fill="#0F172A" text-anchor="middle">1</text>
+    <text x="175" y="737" font-size="28" font-weight="700" fill="#F8FAFC">Recall</text>
+    <text x="175" y="772" font-size="20" fill="#CBD5E1">Agent searches memory first</text>
+
+    <rect x="570" y="690" width="460" height="110" rx="18" fill="#1E293B"/>
+    <circle cx="620" cy="745" r="26" fill="#F97316"/><text x="620" y="755" font-size="28" font-weight="700" fill="#0F172A" text-anchor="middle">2</text>
+    <text x="665" y="737" font-size="28" font-weight="700" fill="#F8FAFC">Work</text>
+    <text x="665" y="772" font-size="20" fill="#CBD5E1">Builds on earlier decisions</text>
+
+    <rect x="1060" y="690" width="460" height="110" rx="18" fill="#1E293B"/>
+    <circle cx="1110" cy="745" r="26" fill="#F97316"/><text x="1110" y="755" font-size="28" font-weight="700" fill="#0F172A" text-anchor="middle">3</text>
+    <text x="1155" y="737" font-size="28" font-weight="700" fill="#F8FAFC">Save</text>
+    <text x="1155" y="772" font-size="20" fill="#CBD5E1">Writes new facts as linked pages</text>
+  </g>
+
+  <text x="800" y="860" font-size="20" fill="#94A3B8" text-anchor="middle">Local-first  &#183;  Linked pages  &#183;  Confidence that fades with age  &#183;  Knowledge graph view  &#183;  Open source</text>
+</svg>

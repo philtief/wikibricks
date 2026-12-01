@@ -1,8 +1,8 @@
 # WikiBricks
 
-![One local memory shared by coding agents, backed by SQLite](docs/images/wikibricks-hero.png)
+![WikiBricks overview: coding agents connect over MCP to one local SQLite memory with an optional Lakebase archive](docs/images/overview.svg)
 
-![Knowledge graph of wiki topics, hubs, and bridge pages](docs/images/wikibricks-graph.png)
+![Knowledge graph view: communities, hubs, bridges, near-duplicates, contradictions, and edge confidence](docs/images/knowledge-graph.svg)
 
 WikiBricks gives Codex, Claude Code, Kimi, and other agent harnesses one local
 memory. Each client connects through MCP and reads or writes the same database.
