@@ -15,7 +15,7 @@ Usage:
     wikibricks-note                 # the most recently started event
     wikibricks-note --list          # show today's events and their indexes
     wikibricks-note --event 2       # pick one from that list
-    wikibricks-note --title "Ad-hoc call with the Allianz team"
+    wikibricks-note --title "Ad-hoc call with the Acme team"
 """
 
 from __future__ import annotations

@@ -62,7 +62,7 @@ def _session(events: list[SessionEvent], *, external_id: str = "conversation-1")
     return SessionRecord(
         harness="omnigent",
         external_id=external_id,
-        user_id="philipp",
+        user_id="alex",
         agent="codex",
         workspace="/tmp/project",
         events=events,
@@ -285,7 +285,7 @@ def test_search_returns_one_session_for_multiple_event_versions(store: SQLiteSto
     hits = store.search("lakebase maintenance")
 
     assert [hit["path"] for hit in hits if hit["page_type"] == "session"] == [
-        "omnigent-sessions/philipp/1970/01/01/conversation-1"
+        "omnigent-sessions/alex/1970/01/01/conversation-1"
     ]
 
 
@@ -424,7 +424,7 @@ def test_read_page_exposes_active_outgoing_and_incoming_links(store: SQLiteStore
     ]
 
     store.ingest_session(_session([SessionEvent("0", "user", "hello")]))
-    session_page = store.read_page("omnigent-sessions/philipp/1970/01/01/conversation-1")
+    session_page = store.read_page("omnigent-sessions/alex/1970/01/01/conversation-1")
     assert session_page is not None
     assert "outgoing_links" not in session_page
     assert "incoming_links" not in session_page
@@ -657,7 +657,7 @@ def test_sqlite_read_page_monotonic_decay_and_clock_boundaries(store: SQLiteStor
 
     # Sessions must not expose trust fields.
     store.ingest_session(_session([SessionEvent("0", "user", "hello")]))
-    sess = store.read_page("omnigent-sessions/philipp/1970/01/01/conversation-1")
+    sess = store.read_page("omnigent-sessions/alex/1970/01/01/conversation-1")
     assert sess is not None
     for key in ("confidence", "effective_confidence", "verified_at", "age_days", "stale"):
         assert key not in sess

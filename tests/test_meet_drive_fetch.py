@@ -21,11 +21,11 @@ def _docx(paragraphs: list[str]) -> bytes:
 
 def test_word_transcript_becomes_a_plain_text_note():
     # Teams transcripts reach Drive as .docx, which the Docs export cannot convert.
-    payload = _docx(["Meeting Transcript", "00:00:01 Anna: SAP ingestion is next.", "00:00:04 Philipp: Agreed."])
+    payload = _docx(["Meeting Transcript", "00:00:01 Anna: SAP ingestion is next.", "00:00:04 Alex: Agreed."])
     document = {"name": "Meeting Transcript- Contoso ML Oct 26 2026.docx", "createdTime": "2026-10-26T17:44:00Z"}
 
     assert docx_text(payload) == (
-        "Meeting Transcript\n00:00:01 Anna: SAP ingestion is next.\n00:00:04 Philipp: Agreed."
+        "Meeting Transcript\n00:00:01 Anna: SAP ingestion is next.\n00:00:04 Alex: Agreed."
     )
     assert note_name(document) == "2026-10-26--meeting-transcript-contoso-ml-oct-26-2026"
 

@@ -93,21 +93,21 @@ def test_import_notes_maps_meeting_files_and_stays_unrouted(
     database = tmp_path / "wikibricks.db"
     notes = tmp_path / "meetings"
     notes.mkdir()
-    (notes / "2026-10-19--allianz-pricing.md").write_text(
-        "# Allianz pricing follow-up\n\nAgreed to send the serverless estimate.\n"
+    (notes / "2026-10-19--acme-pricing.md").write_text(
+        "# Acme pricing follow-up\n\nAgreed to send the serverless estimate.\n"
     )
-    (notes / "2026-10-19--allianz-pricing.json").write_text(
+    (notes / "2026-10-19--acme-pricing.json").write_text(
         json.dumps(
             {
                 "platform": "gmeet",
-                "attendees": ["philipp@databricks.com"],
+                "attendees": ["alex@example.com"],
                 "source_uri": "https://meet.google.com/abc-defg-hij",
             }
         )
     )
-    (notes / "2026-10-20--rwe-sap.vtt").write_text(
+    (notes / "2026-10-20--acme-sap.vtt").write_text(
         "WEBVTT\n\n"
-        "00:00:01.500 --> 00:00:04.000\n<v Philipp>SAP ingestion is next.</v>\n\n"
+        "00:00:01.500 --> 00:00:04.000\n<v Alex>SAP ingestion is next.</v>\n\n"
         "00:00:04.000 --> 00:00:07.000\n<v Anna>We need Lakeflow Connect.</v>\n"
     )
 
@@ -119,13 +119,13 @@ def test_import_notes_maps_meeting_files_and_stays_unrouted(
     assert report == {"scanned": 2, "imported": 2, "errors": 0}
     assert repeat == report
     store = SQLiteStore(database)
-    meeting = store.read_page("meeting-notes-sessions/user/2026/10/19/2026-10-19--allianz-pricing")
-    transcript = store.read_page("meeting-notes-sessions/user/2026/10/20/2026-10-20--rwe-sap")
+    meeting = store.read_page("meeting-notes-sessions/user/2026/10/19/2026-10-19--acme-pricing")
+    transcript = store.read_page("meeting-notes-sessions/user/2026/10/20/2026-10-20--acme-sap")
 
-    assert meeting["title"] == "Allianz pricing follow-up"
+    assert meeting["title"] == "Acme pricing follow-up"
     assert "serverless estimate" in meeting["content_text"]
     assert [event["content"] for event in transcript["events"]] == [
-        "Philipp: SAP ingestion is next.",
+        "Alex: SAP ingestion is next.",
         "Anna: We need Lakeflow Connect.",
     ]
     with store.connection() as conn:
@@ -141,11 +141,11 @@ def test_import_notes_reads_frontmatter_and_skips_dot_folders(
     database = tmp_path / "wikibricks.db"
     vault = tmp_path / "vault"
     (vault / ".trash").mkdir(parents=True)
-    (vault / "2026-10-21--rwe-sap-review.md").write_text(
+    (vault / "2026-10-21--acme-sap-review.md").write_text(
         "---\n"
-        "title: RWE SAP ingestion review\n"
+        "title: Acme SAP ingestion review\n"
         "platform: teams\n"
-        "attendees: [philipp@databricks.com, anna@rwe.com]\n"
+        "attendees: [alex@example.com, anna@example.com]\n"
         "started_at: 2026-10-21T15:00:00+00:00\n"
         "---\n\n"
         "Lakeflow Connect covers the SAP extractors.\n"
@@ -157,16 +157,16 @@ def test_import_notes_reads_frontmatter_and_skips_dot_folders(
     report = json.loads(capsys.readouterr().out)
 
     store = SQLiteStore(database)
-    page = store.read_page("meeting-notes-sessions/user/2026/10/21/2026-10-21--rwe-sap-review")
+    page = store.read_page("meeting-notes-sessions/user/2026/10/21/2026-10-21--acme-sap-review")
     with store.connection() as conn:
         row = conn.execute("SELECT metadata, started_at FROM sessions").fetchone()
     metadata = json.loads(row[0])
 
     assert report == {"scanned": 1, "imported": 1, "errors": 0}
-    assert page["title"] == "RWE SAP ingestion review"
+    assert page["title"] == "Acme SAP ingestion review"
     assert page["events"][0]["content"] == "Lakeflow Connect covers the SAP extractors.\n"
     assert metadata["platform"] == "teams"
-    assert metadata["attendees"] == ["philipp@databricks.com", "anna@rwe.com"]
+    assert metadata["attendees"] == ["alex@example.com", "anna@example.com"]
     # YAML types a timestamp as a datetime, which still has to reach the store as ISO text.
     assert row[1] == "2026-10-21T15:00:00+00:00"
 

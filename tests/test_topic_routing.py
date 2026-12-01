@@ -523,7 +523,7 @@ def test_run_curator_since_days_widens_the_routing_window(tmp_path: Path):
             sessions = [session["session_id"] for session in request["sessions"]]
             return {
                 "routes": [
-                    {"session_id": session, "page_path": "topics/allianz", "reason": "r"}
+                    {"session_id": session, "page_path": "topics/acme", "reason": "r"}
                     for session in sessions
                 ]
             }
@@ -534,7 +534,7 @@ def test_run_curator_since_days_widens_the_routing_window(tmp_path: Path):
 
     assert default["routing"]["sessions"] == 0
     assert widened["routing"]["sessions"] == 1
-    assert widened["routing"]["new_topics"] == ["topics/allianz"]
+    assert widened["routing"]["new_topics"] == ["topics/acme"]
     assert old
 
 

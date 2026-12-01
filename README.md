@@ -420,14 +420,14 @@ wikibricks import notes ~/.wikibricks/inbox/meetings --user-id "$USER"
 `.md` and `.txt` files are stored as one event. `.vtt` transcripts are stored as
 one event per cue, with the speaker, start and end kept in event metadata. A
 `YYYY-MM-DD` filename prefix sets the meeting date. An optional sidecar named
-after the note (`2026-10-19--allianz-pricing.json`) carries the rest:
+after the note (`2026-10-19--acme-pricing.json`) carries the rest:
 
 ```json
 {
-  "title": "Allianz pricing follow-up",
+  "title": "Acme pricing follow-up",
   "platform": "gmeet",
   "started_at": "2026-10-19T15:00:00+00:00",
-  "attendees": ["philipp@example.com"],
+  "attendees": ["alex@example.com"],
   "source_uri": "https://meet.google.com/abc-defg-hij",
   "external_id": "gmeet-abc-defg-hij"
 }
@@ -439,10 +439,10 @@ a `.json` sidecar wins if both exist. `examples/meeting-note.md` is a template:
 
 ```markdown
 ---
-title: Allianz pricing follow-up
+title: Acme pricing follow-up
 platform: teams
 started_at: 2026-10-21T15:00:00+00:00
-attendees: [philipp.tiefenbacher@databricks.com, first.last@customer.example]
+attendees: [alex@example.com, first.last@customer.example]
 ---
 
 ## Decisions

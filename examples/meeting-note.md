@@ -1,8 +1,8 @@
 ---
-title: Allianz pricing follow-up
+title: Acme pricing follow-up
 platform: teams
 started_at: 2026-10-21T15:00:00+00:00
-attendees: [philipp.tiefenbacher@databricks.com, first.last@customer.example]
+attendees: [alex@example.com, first.last@customer.example]
 source_uri: https://teams.microsoft.com/l/meetup-join/...
 ---
 

@@ -51,7 +51,7 @@ def test_postgres_migration_preserves_memory_history_and_pending_work(
         SessionRecord(
             harness="omnigent",
             external_id="migration-session",
-            user_id="philipp",
+            user_id="alex",
             agent="codex",
             events=[SessionEvent("1", "user", "preserve this session")],
         )

@@ -97,7 +97,7 @@ def test_curated_pages_precede_cross_runner_session_evidence(tmp_path):
     client.write_page("decisions/database", "Database", {"summary": "Use SQLite", "body": "Offline first."})
     client.ingest_session(session("old-conversation", "codex", "SQLite benchmark notes"))
     packet = client.retrieve_memory(
-        MemoryQuery("Which database?", "philipp", current_session_id="new-conversation")
+        MemoryQuery("Which database?", "alex", current_session_id="new-conversation")
     )
     assert packet.items[0].path == "decisions/database"
     assert len(packet.rendered) <= 6000
@@ -202,11 +202,11 @@ def test_online_backup_restores_a_consistent_database(tmp_path):
 ### Task 6: Omnigent memory bridge and capture worker
 
 **Files:**
-- Create: `/Users/philipp.tiefenbacher/work/30-demos/code/omnigent-fix/omnigent/memory.py`
-- Modify: `/Users/philipp.tiefenbacher/work/30-demos/code/omnigent-fix/omnigent/stores/conversation_store/sqlalchemy_store.py`
-- Modify: `/Users/philipp.tiefenbacher/work/30-demos/code/omnigent-fix/pyproject.toml`
-- Modify: `/Users/philipp.tiefenbacher/work/30-demos/code/omnigent-fix/uv.lock`
-- Create: `/Users/philipp.tiefenbacher/work/30-demos/code/omnigent-fix/tests/test_wikibricks_memory.py`
+- Create: `/path/to/omnigent-fix/omnigent/memory.py`
+- Modify: `/path/to/omnigent-fix/omnigent/stores/conversation_store/sqlalchemy_store.py`
+- Modify: `/path/to/omnigent-fix/pyproject.toml`
+- Modify: `/path/to/omnigent-fix/uv.lock`
+- Create: `/path/to/omnigent-fix/tests/test_wikibricks_memory.py`
 
 **Interfaces:**
 - Produces: `notify_conversation_appended(store, conversation_id) -> None`.
@@ -224,11 +224,11 @@ def test_online_backup_restores_a_consistent_database(tmp_path):
 ### Task 7: Pre-turn injection and native MCP relay
 
 **Files:**
-- Modify: `/Users/philipp.tiefenbacher/work/30-demos/code/omnigent-fix/omnigent/memory.py`
-- Modify: `/Users/philipp.tiefenbacher/work/30-demos/code/omnigent-fix/omnigent/runner/app.py`
-- Modify: `/Users/philipp.tiefenbacher/work/30-demos/code/omnigent-fix/omnigent/server/routes/_sessions/helpers.py`
-- Modify: `/Users/philipp.tiefenbacher/work/30-demos/code/omnigent-fix/omnigent/server/routes/_sessions/orchestration.py`
-- Modify: `/Users/philipp.tiefenbacher/work/30-demos/code/omnigent-fix/tests/test_wikibricks_memory.py`
+- Modify: `/path/to/omnigent-fix/omnigent/memory.py`
+- Modify: `/path/to/omnigent-fix/omnigent/runner/app.py`
+- Modify: `/path/to/omnigent-fix/omnigent/server/routes/_sessions/helpers.py`
+- Modify: `/path/to/omnigent-fix/omnigent/server/routes/_sessions/orchestration.py`
+- Modify: `/path/to/omnigent-fix/tests/test_wikibricks_memory.py`
 
 **Interfaces:**
 - Produces: `memory_packet_for_turn(conversation_id, content, *, max_chars=6000) -> str`.
@@ -247,7 +247,7 @@ def test_online_backup_restores_a_consistent_database(tmp_path):
 
 **Files:**
 - Create: `tests/test_omnigent_shared_memory_e2e.py`
-- Create: `/Users/philipp.tiefenbacher/work/30-demos/code/omnigent-fix/tests/e2e/test_wikibricks_shared_memory.py`
+- Create: `/path/to/omnigent-fix/tests/e2e/test_wikibricks_shared_memory.py`
 
 **Interfaces:**
 - Consumes: SQLite store, Omnigent capture worker, pre-turn packet, and MCP relay from Tasks 1 through 7.
@@ -268,8 +268,8 @@ def test_online_backup_restores_a_consistent_database(tmp_path):
 - Modify: `AGENTS.md`
 - Modify: `CHANGELOG.md`
 - Modify: `pyproject.toml`
-- Modify: `/Users/philipp.tiefenbacher/work/30-demos/code/omnigent-fix/README.md`
-- Modify: `/Users/philipp.tiefenbacher/work/30-demos/code/omnigent-fix/AGENTS.md`
+- Modify: `/path/to/omnigent-fix/README.md`
+- Modify: `/path/to/omnigent-fix/AGENTS.md`
 
 **Interfaces:**
 - Documents: zero-touch Omnigent, standalone MCP, local SQLite path, deterministic local maintenance, optional Lakebase, and PostgreSQL migration.

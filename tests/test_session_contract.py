@@ -20,7 +20,7 @@ def _record(**overrides) -> SessionRecord:
     values = {
         "harness": "omnigent",
         "external_id": "conversation-123",
-        "user_id": "philipp-at-example.com",
+        "user_id": "alex-at-example.com",
         "agent": "codex-native-ui",
         "workspace": "/tmp/project",
         "started_at": "2026-08-30T10:00:00+00:00",
@@ -68,8 +68,8 @@ def test_page_paths_preserve_existing_claude_and_omnigent_prefixes():
     claude = _record(harness="claude-code", external_id="session-1")
     omnigent = _record(harness="omnigent", external_id="conversation-1")
 
-    assert session_page_path(claude) == "sessions/philipp-at-example.com/2026/08/30/session-1"
-    assert session_page_path(omnigent) == "omnigent-sessions/philipp-at-example.com/2026/08/30/conversation-1"
+    assert session_page_path(claude) == "sessions/alex-at-example.com/2026/08/30/session-1"
+    assert session_page_path(omnigent) == "omnigent-sessions/alex-at-example.com/2026/08/30/conversation-1"
 
 
 def test_jsonl_contract_loads_a_version_one_session():

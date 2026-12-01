@@ -10,7 +10,7 @@ def _session(external_id: str, agent: str, text: str) -> SessionRecord:
     return SessionRecord(
         harness="omnigent",
         external_id=external_id,
-        user_id="philipp",
+        user_id="alex",
         agent=agent,
         workspace="/tmp/project",
         events=[SessionEvent("user-1", "user", text)],
@@ -33,7 +33,7 @@ def test_curated_pages_precede_cross_runner_session_evidence(tmp_path: Path):
     packet = client.retrieve_memory(
         MemoryQuery(
             "Which SQLite database?",
-            "philipp",
+            "alex",
             workspace="/tmp/project",
             current_session_id="new-conversation",
         )
@@ -55,7 +55,7 @@ def test_memory_packet_hard_limits_items_and_characters(tmp_path: Path):
             {"summary": "SQLite " + ("x" * 2000), "body": "details"},
         )
 
-    packet = client.retrieve_memory(MemoryQuery("SQLite", "philipp", max_chars=1000))
+    packet = client.retrieve_memory(MemoryQuery("SQLite", "alex", max_chars=1000))
 
     assert len(packet.items) <= 5
     assert all(len(item.text) <= 1200 for item in packet.items)

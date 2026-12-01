@@ -14,23 +14,23 @@ def test_note_from_calendar_serializes_colons_and_iso_timestamps_safely(tmp_path
         "attendees": [{"email": "alice@example.com"}, {"email": "room@resource.calendar.google.com", "resource": True}],
     }
     started = "2026-10-20T14:30:00+02:00"
-    rendered = note_body(event, "Allianz: Q4 Architecture & Pricing", started)
-    note_path = tmp_path / "2026-10-20--allianz.md"
+    rendered = note_body(event, "Acme: Q4 Architecture & Pricing", started)
+    note_path = tmp_path / "2026-10-20--acme.md"
     note_path.write_text(rendered, encoding="utf-8")
 
     session = note_to_session(note_path, user_id="user", root=tmp_path)
 
-    assert session.metadata["title"] == "Allianz: Q4 Architecture & Pricing"
+    assert session.metadata["title"] == "Acme: Q4 Architecture & Pricing"
     assert session.started_at == started
     assert session.metadata["attendees"] == ["alice@example.com"]
 
 
 def test_meeting_notes_disambiguates_shared_stem_suffixes(tmp_path: Path):
-    md = tmp_path / "2026-10-20--rwe-sap.md"
-    vtt = tmp_path / "2026-10-20--rwe-sap.vtt"
-    md.write_text("# RWE SAP\n\nSummary notes.\n", encoding="utf-8")
+    md = tmp_path / "2026-10-20--acme-sap.md"
+    vtt = tmp_path / "2026-10-20--acme-sap.vtt"
+    md.write_text("# Acme SAP\n\nSummary notes.\n", encoding="utf-8")
     vtt.write_text(
-        "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n<v Philipp>Hello.</v>\n",
+        "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n<v Alex>Hello.</v>\n",
         encoding="utf-8",
     )
 
@@ -38,8 +38,8 @@ def test_meeting_notes_disambiguates_shared_stem_suffixes(tmp_path: Path):
     vtt_session = note_to_session(vtt, user_id="user", root=tmp_path)
 
     assert md_session.external_id != vtt_session.external_id
-    assert md_session.external_id == "2026-10-20--rwe-sap.md"
-    assert vtt_session.external_id == "2026-10-20--rwe-sap.vtt"
+    assert md_session.external_id == "2026-10-20--acme-sap.md"
+    assert vtt_session.external_id == "2026-10-20--acme-sap.vtt"
 
 
 def test_meeting_notes_normalizes_yaml_dates_and_tracks_file_mtime(tmp_path: Path):
