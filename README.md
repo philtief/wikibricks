@@ -1,8 +1,17 @@
 # WikiBricks
 
-![WikiBricks overview: coding agents connect over MCP to one local SQLite memory with an optional Lakebase archive](docs/images/overview.svg)
+<p align="center">
+  <img src="docs/images/overview.svg" alt="WikiBricks overview: coding agents connect over MCP to one local SQLite memory with an optional Lakebase archive" width="100%">
+</p>
 
-![Knowledge graph view: communities, hubs, bridges, near-duplicates, contradictions, and edge confidence](docs/images/knowledge-graph.svg)
+<p align="center">
+  <a href="https://github.com/philtief/wikibricks/releases/tag/v0.18.0">Release v0.18.0</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#knowledge-graph-and-confidence-graphify">Knowledge graph</a> ·
+  <a href="#browse-the-wiki">Browse</a> ·
+  <a href="#license">License</a>
+</p>
 
 WikiBricks gives Codex, Claude Code, Kimi, and other agent harnesses one local
 memory. Each client connects through MCP and reads or writes the same database.
@@ -205,6 +214,13 @@ The MCP server exposes one fixed contract to Omnigent and direct clients:
 Tool names and schemas do not change between harnesses.
 
 ### Knowledge graph and confidence (Graphify)
+
+<p align="center">
+  <img src="docs/images/knowledge-graph.svg" alt="Knowledge graph view: communities, hubs, bridges, near-duplicates, contradictions, and edge confidence" width="100%">
+</p>
+
+The image is an illustrative example. Run `wikibricks browse` and open `/graph`
+for your own wiki.
 
 Knowledge-graph recall, edge confidence tiers, and deterministic topology
 analytics follow patterns from
