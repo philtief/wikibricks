@@ -1,5 +1,9 @@
 # WikiBricks
 
+![One local memory shared by coding agents, backed by SQLite](docs/images/wikibricks-hero.png)
+
+![Knowledge graph of wiki topics, hubs, and bridge pages](docs/images/wikibricks-graph.png)
+
 WikiBricks gives Codex, Claude Code, Kimi, and other agent harnesses one local
 memory. Each client connects through MCP and reads or writes the same database.
 The shared WikiBricks skill tells the active agent when to recall and save
