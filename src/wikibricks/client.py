@@ -75,11 +75,19 @@ class WikiClient:
                 parent_id=page.get("parent_id"),
                 chunk_index=page.get("chunk_index"),
                 content_text_override=page.get("content_text_override"),
+                confidence=page.get("confidence"),
+                verified_at=page.get("verified_at"),
+                half_life_days=page.get("half_life_days"),
             )
         return len(pages)
 
-    def read_page(self, path: str) -> dict[str, Any] | None:
-        page = self.store.read_page(path)
+    def read_page(
+        self,
+        path: str,
+        *,
+        as_of: str | None = None,
+    ) -> dict[str, Any] | None:
+        page = self.store.read_page(path, as_of=as_of)
         if page:
             self._log("read", path=path)
         return page
@@ -102,8 +110,16 @@ class WikiClient:
         self,
         query: str,
         num_results: int = 5,
+        *,
+        freshness: str | None = "annotate",
+        as_of: str | None = None,
     ) -> list[dict[str, Any]]:
-        hits = self.store.search(query, num_results=num_results)
+        hits = self.store.search(
+            query,
+            num_results=num_results,
+            freshness=freshness,
+            as_of=as_of,
+        )
         self._log("search", query=query)
         return hits
 

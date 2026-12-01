@@ -21,13 +21,18 @@ from wikibricks.session_ingest import (
     session_title,
 )
 from wikibricks.storage.content import (
+    apply_page_trust,
     canonical_hash,
+    compute_page_trust,
     edge_confidence,
     escape_like,
     iter_search_chunks,
     merge_edge_confidence,
     page_content_hash,
+    parse_iso_timestamp,
+    validate_freshness,
     validate_page_path,
+    validate_trust_metadata,
 )
 from wikibricks.storage.search import _snippet, select_hits
 
@@ -157,11 +162,20 @@ class SQLiteStore:
         parent_id: str | None = None,
         chunk_index: int | None = None,
         content_text_override: str | None = None,
+        *,
+        confidence: float | None = None,
+        verified_at: str | None = None,
+        half_life_days: float | None = None,
     ) -> str:
         validate_page_path(path)
         content = json.loads(content_json) if isinstance(content_json, str) else content_json
         if not isinstance(content, dict):
             raise TypeError("page content must be a JSON object")
+        validate_trust_metadata(
+            confidence=confidence,
+            verified_at=verified_at,
+            half_life_days=half_life_days,
+        )
         content_text = content_text_override
         if content_text is None:
             content_text = " ".join(
@@ -185,6 +199,9 @@ class SQLiteStore:
                 parent_id=parent_id,
                 chunk_index=chunk_index,
                 content_text=content_text,
+                confidence=confidence,
+                verified_at=verified_at,
+                half_life_days=half_life_days,
             )
             self._failpoint("before_commit")
         return message
@@ -205,11 +222,14 @@ class SQLiteStore:
         content_text: str,
         curation_patch_id: str | None = None,
         expected_base_content_hash: str | None | object = _UNSET,
+        confidence: float | None = None,
+        verified_at: str | None = None,
+        half_life_days: float | None = None,
     ) -> tuple[str, str]:
         """Write one curated page version inside an existing transaction."""
         validate_page_path(path)
         existing = conn.execute(
-            "SELECT p.page_id, p.status, v.version, v.content_hash "
+            "SELECT p.page_id, p.status, v.version, v.content_hash, v.content "
             "FROM pages p LEFT JOIN page_versions v "
             "ON v.version_id = p.current_version_id WHERE p.path = ?",
             (path,),
@@ -221,17 +241,30 @@ class SQLiteStore:
                 not existing or existing["content_hash"] != expected_base_content_hash
             ):
                 raise RuntimeError(f"curation base changed: {path}")
+        timestamp = _now()
+        existing_content = (
+            json.loads(existing["content"])
+            if existing and existing["content"]
+            else None
+        )
+        merged_content = apply_page_trust(
+            content,
+            existing_content=existing_content,
+            confidence=confidence,
+            verified_at=verified_at,
+            half_life_days=half_life_days,
+            write_timestamp=timestamp,
+        )
         page_hash = page_content_hash(
             title=title,
             page_type=page_type,
-            content=content,
+            content=merged_content,
             content_text=content_text,
             tags=tags,
             source_ids=source_ids,
             parent_id=parent_id,
             chunk_index=chunk_index,
         )
-        timestamp = _now()
         if existing:
             if existing["status"] != "active":
                 raise RuntimeError(f"curation target is not active: {path}")
@@ -264,7 +297,7 @@ class SQLiteStore:
                 version,
                 title,
                 page_type,
-                _json(content),
+                _json(merged_content),
                 content_text,
                 _json(tags),
                 _json(source_ids) if source_ids is not None else None,
@@ -295,7 +328,12 @@ class SQLiteStore:
         )
         return f"Wrote wiki page: {path}", version_id
 
-    def read_page(self, path: str) -> dict[str, Any] | None:
+    def read_page(
+        self,
+        path: str,
+        *,
+        as_of: str | None = None,
+    ) -> dict[str, Any] | None:
         with self.connection() as conn:
             row = conn.execute(
                 "SELECT p.page_id, p.path, v.title, v.page_type, v.content, "
@@ -327,18 +365,27 @@ class SQLiteStore:
                     "ORDER BY source.path, l.link_type",
                     (row["page_id"],),
                 ).fetchall()
+                content = json.loads(row["content"])
+                tags = json.loads(row["tags"])
+                trust = compute_page_trust(
+                    content,
+                    row["updated_at"] or row["created_at"],
+                    tags=tags,
+                    as_of=as_of,
+                )
                 return {
                     "page_id": row["page_id"],
                     "path": row["path"],
                     "title": row["title"],
                     "page_type": row["page_type"],
-                    "content": json.loads(row["content"]),
+                    "content": content,
                     "content_text": row["content_text"],
-                    "tags": json.loads(row["tags"]),
+                    "tags": tags,
                     "created_by": row["created_by"],
                     "created_at": row["created_at"],
                     "updated_at": row["updated_at"],
                     "version": row["version"],
+                    **trust,
                     "outgoing_links": [
                         {
                             "path": link[0],
@@ -1051,7 +1098,15 @@ class SQLiteStore:
         *,
         num_results: int = 5,
         k: int | None = None,
+        freshness: str | None = "annotate",
+        as_of: str | None = None,
     ) -> list[dict[str, Any]]:
+        validate_freshness(freshness)
+        as_of_dt = (
+            parse_iso_timestamp(as_of)
+            if as_of is not None
+            else datetime.now(timezone.utc)
+        )
         limit = num_results if k is None else k
         tokens = re.findall(r"[\w-]+", query, flags=re.UNICODE)
         if not tokens:
@@ -1074,21 +1129,25 @@ class SQLiteStore:
                 "WHERE page_search_fts MATCH ?), page_hits AS ("
                 "SELECT p.page_id, p.path, v.title, "
                 "v.page_type, v.content_text, v.tags, v.version, "
-                "min(f.rank) AS relevance, 'fts' AS hit_source "
+                "min(f.rank) AS relevance, 'fts' AS hit_source, "
+                "v.content, p.updated_at, p.created_at "
                 "FROM page_fts f JOIN page_versions v ON v.version_id = f.version_id "
                 "JOIN pages p ON p.current_version_id = v.version_id "
                 "WHERE p.status = 'active' "
                 "AND LOWER(p.path) != ? GROUP BY p.page_id), exact_page_hits AS ("
                 "SELECT p.page_id, p.path, v.title, v.page_type, v.content_text, "
-                "v.tags, v.version, NULL AS relevance, 'exact' AS hit_source FROM pages p "
+                "v.tags, v.version, NULL AS relevance, 'exact' AS hit_source, "
+                "v.content, p.updated_at, p.created_at FROM pages p "
                 "JOIN page_versions v ON v.version_id = p.current_version_id "
                 "WHERE p.status = 'active' AND LOWER(p.path) = ?), meta_candidates AS ("
                 "SELECT p.page_id, p.path, v.title, v.page_type, v.content_text, "
-                f"v.tags, v.version, ({meta_score_expr}) AS matched_tokens FROM pages p "
+                f"v.tags, v.version, ({meta_score_expr}) AS matched_tokens, "
+                "v.content, p.updated_at, p.created_at FROM pages p "
                 "JOIN page_versions v ON v.version_id = p.current_version_id "
                 "WHERE p.status = 'active' AND LOWER(p.path) != ?), meta_page_hits AS ("
                 "SELECT page_id, path, title, page_type, content_text, tags, version, "
-                "CAST(matched_tokens AS REAL) AS relevance, 'meta' AS hit_source "
+                "CAST(matched_tokens AS REAL) AS relevance, 'meta' AS hit_source, "
+                "content, updated_at, created_at "
                 "FROM meta_candidates WHERE matched_tokens > 0 "
                 "ORDER BY (LOWER(title) = ?) DESC, "
                 "(LOWER(path) LIKE ? ESCAPE '\\' OR LOWER(title) LIKE ? ESCAPE '\\') DESC, "
@@ -1097,14 +1156,15 @@ class SQLiteStore:
                 "WHERE session_search_fts MATCH ?), session_hits AS ("
                 "SELECT NULL AS page_id, s.page_path, s.title, 'session', v.content, "
                 "json_array('session', 'harness:' || s.harness), 1, "
-                "min(f.rank) AS relevance, 'fts' AS hit_source "
+                "min(f.rank) AS relevance, 'fts' AS hit_source, "
+                "NULL AS content, NULL AS updated_at, NULL AS created_at "
                 "FROM session_fts f JOIN session_event_versions v "
                 "ON v.version_id = f.version_id JOIN session_events e "
                 "ON e.current_version_id = v.version_id JOIN sessions s "
                 "ON s.session_id = e.session_id "
                 "WHERE e.active = 1 GROUP BY s.session_id) "
                 "SELECT page_id, path, title, page_type, content_text, tags, version, "
-                "relevance, hit_source "
+                "relevance, hit_source, content, updated_at, created_at "
                 # Boosts and the session weight are applied in Python, so fetch
                 # enough candidates of each kind for them to reorder.
                 "FROM (SELECT * FROM (SELECT * FROM page_hits ORDER BY relevance LIMIT ?) "
@@ -1128,6 +1188,7 @@ class SQLiteStore:
                 ),
             ).fetchall()
             best_hits: dict[str, dict[str, Any]] = {}
+            trust_inputs: dict[str, tuple[str | None, str | None]] = {}
             token_total = len(unique_tokens)
             for row in rows:
                 hit_source = row[8]
@@ -1168,11 +1229,30 @@ class SQLiteStore:
                 previous = best_hits.get(row[1])
                 if previous is None or candidate["score"] > previous["score"]:
                     best_hits[row[1]] = candidate
+                    if row[3] != "session":
+                        trust_inputs[row[1]] = (row[9], row[10] or row[11])
             hits = list(best_hits.values())
-            hits.sort(key=lambda hit: (-hit["score"], hit["path"]))
+            if freshness in {"annotate", "rerank"}:
+                for hit in hits:
+                    if hit["page_type"] == "session":
+                        continue
+                    raw_content, fallback_ts = trust_inputs.get(hit["path"], (None, None))
+                    parsed_content = json.loads(raw_content) if raw_content else {}
+                    trust = compute_page_trust(
+                        parsed_content,
+                        fallback_ts or as_of_dt,
+                        tags=hit["tags"],
+                        as_of=as_of_dt,
+                    )
+                    hit.update(trust)
+                    if freshness == "rerank":
+                        hit["score"] = float(hit["score"] * trust["effective_confidence"])
 
             curated_hits = [hit for hit in hits if hit["page_type"] != "session"]
             session_hits = [hit for hit in hits if hit["page_type"] == "session"]
+            curated_hits.sort(key=lambda hit: (-hit["score"], hit["path"]))
+            session_hits.sort(key=lambda hit: (-hit["score"], hit["path"]))
+
             expanded_hits: list[dict[str, Any]] = []
             if curated_hits and len(curated_hits) < limit:
                 expand_budget = min(2, limit - len(curated_hits))
@@ -1186,7 +1266,8 @@ class SQLiteStore:
                         continue
                     neighbor_rows = conn.execute(
                         "SELECT neighbor.page_id, neighbor.path, v.title, v.page_type, "
-                        "v.content_text, v.tags, v.version, l.link_type, l.origin "
+                        "v.content_text, v.tags, v.version, l.link_type, l.origin, "
+                        "v.content, neighbor.updated_at, neighbor.created_at "
                         "FROM links l "
                         "JOIN pages neighbor ON neighbor.page_id = CASE "
                         "WHEN l.source_page_id = ? THEN l.target_page_id "
@@ -1210,19 +1291,33 @@ class SQLiteStore:
                         if npath in seen_paths:
                             continue
                         seen_paths.add(npath)
-                        expanded_hits.append(
-                            {
-                                "page_id": nrow[0],
-                                "path": npath,
-                                "title": nrow[2],
-                                "page_type": nrow[3],
-                                "snippet": _snippet(nrow[4], tokens),
-                                "tags": json.loads(nrow[5]),
-                                "version": nrow[6],
-                                "score": round(seed["score"] * 0.85, 6),
-                                "expanded_from": seed["path"],
-                            }
-                        )
+                        ntags = json.loads(nrow[5])
+                        expanded_score = round(seed["score"] * 0.85, 6)
+                        expanded_hit: dict[str, Any] = {
+                            "page_id": nrow[0],
+                            "path": npath,
+                            "title": nrow[2],
+                            "page_type": nrow[3],
+                            "snippet": _snippet(nrow[4], tokens),
+                            "tags": ntags,
+                            "version": nrow[6],
+                            "score": expanded_score,
+                            "expanded_from": seed["path"],
+                        }
+                        if freshness in {"annotate", "rerank"}:
+                            ntrust = compute_page_trust(
+                                json.loads(nrow[9]) if nrow[9] else {},
+                                nrow[10] or nrow[11] or as_of_dt,
+                                tags=ntags,
+                                as_of=as_of_dt,
+                            )
+                            expanded_hit.update(ntrust)
+                            if freshness == "rerank":
+                                expanded_hit["score"] = round(
+                                    expanded_score * ntrust["effective_confidence"],
+                                    6,
+                                )
+                        expanded_hits.append(expanded_hit)
 
             if expanded_hits:
                 combined_curated = curated_hits + expanded_hits
@@ -1231,7 +1326,7 @@ class SQLiteStore:
                 remaining = max(0, limit - len(selected_curated))
                 selected = selected_curated + session_hits[:remaining]
             else:
-                selected = select_hits(hits, limit)
+                selected = select_hits(curated_hits + session_hits, limit)
 
             curated_ids = [
                 hit["page_id"]

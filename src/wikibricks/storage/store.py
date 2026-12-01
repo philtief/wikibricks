@@ -98,6 +98,10 @@ class PostgresStore:
         parent_id: str | None = None,
         chunk_index: int | None = None,
         content_text_override: str | None = None,
+        *,
+        confidence: float | None = None,
+        verified_at: str | None = None,
+        half_life_days: float | None = None,
     ) -> str:
         return self.pages.write(
             path,
@@ -110,13 +114,21 @@ class PostgresStore:
             parent_id=parent_id,
             chunk_index=chunk_index,
             content_text_override=content_text_override,
+            confidence=confidence,
+            verified_at=verified_at,
+            half_life_days=half_life_days,
         )
 
     def current_page_state(self, path: str) -> dict[str, Any] | None:
         return self.pages.current_state(path)
 
-    def read_page(self, path: str) -> dict[str, Any] | None:
-        return self.pages.read(path)
+    def read_page(
+        self,
+        path: str,
+        *,
+        as_of: str | None = None,
+    ) -> dict[str, Any] | None:
+        return self.pages.read(path, as_of=as_of)
 
     def list_pages(self, path_prefix: str | None = None) -> list[dict[str, Any]]:
         return self.pages.list(path_prefix)
@@ -129,8 +141,15 @@ class PostgresStore:
         query: str,
         *,
         num_results: int = 5,
+        freshness: str | None = "annotate",
+        as_of: str | None = None,
     ) -> list[dict[str, Any]]:
-        return self.search_index.query(query, num_results=num_results)
+        return self.search_index.query(
+            query,
+            num_results=num_results,
+            freshness=freshness,
+            as_of=as_of,
+        )
 
     def ingest_session(self, record: SessionRecord) -> IngestResult:
         return self.sessions.ingest(record)

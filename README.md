@@ -62,7 +62,7 @@ WikiBricks requires Python 3.10 or newer. SQLite is included with Python, so
 there is no local database service to install.
 
 ```bash
-uv tool install https://github.com/philtief/wikibricks/releases/download/v0.17.2/wikibricks-0.17.2-py3-none-any.whl
+uv tool install https://github.com/philtief/wikibricks/releases/download/v0.18.0/wikibricks-0.18.0-py3-none-any.whl
 wikibricks install
 ```
 
@@ -78,7 +78,7 @@ client, run:
 
 ```bash
 claude --version
-uv tool install https://github.com/philtief/wikibricks/releases/download/v0.17.2/wikibricks-0.17.2-py3-none-any.whl
+uv tool install https://github.com/philtief/wikibricks/releases/download/v0.18.0/wikibricks-0.18.0-py3-none-any.whl
 wikibricks install
 claude mcp get wikibricks
 ```
@@ -110,7 +110,7 @@ brew tap omnigent-ai/tap
 brew install omnigent-ai/tap/omnigent
 omnigent --version
 
-uv tool install https://github.com/philtief/wikibricks/releases/download/v0.17.2/wikibricks-0.17.2-py3-none-any.whl
+uv tool install https://github.com/philtief/wikibricks/releases/download/v0.18.0/wikibricks-0.18.0-py3-none-any.whl
 wikibricks install
 ```
 
@@ -189,21 +189,34 @@ embedding model or vector database is required.
 
 The MCP server exposes one fixed contract to Omnigent and direct clients:
 
-- `wiki_search` finds relevant pages and raw session evidence.
-- `wiki_read_full` reads one page or reconstructs one session.
+- `wiki_search` finds relevant pages and raw session evidence, expands 1-hop
+  graph links when direct matches are sparse, and flags active conflicts via
+  `contradicted_by`.
+- `wiki_read_full` reads one page (including `outgoing_links`, `incoming_links`,
+  and age-aware confidence metadata) or reconstructs one session.
 - `wiki_index` lists maintained pages.
 - `wiki_write_page` creates or updates a page.
 - `wiki_promote_answer` saves an answer and links it to its source pages.
 
 Tool names and schemas do not change between harnesses.
 
+### Knowledge graph and confidence
+
+Typed edges carry confidence tiers (`EXTRACTED`, `INFERRED`, `AMBIGUOUS`).
+Repeated writes upgrade edge confidence rather than downgrading it and keep
+secondary origins in `also_seen`. Pages support optional `confidence`,
+`verified_at`, and `half_life_days` metadata; reads compute
+`effective_confidence` and `stale` dynamically without rewriting stored pages.
+
 ## Background maintenance
 
 The MCP server starts a local scheduler when a configured harness launches it.
 It performs a cheap due-work check every five minutes.
 Deterministic local maintenance runs once a day and repairs search metadata,
-rebuilds `_meta/index`, and reports duplicate or orphan pages. It does not call
-a model.
+rebuilds `_meta/index` with graph highlights, computes graph analytics
+(communities, hub pages, Brandes betweenness bridges, and shingle-based
+near-duplicate candidates), and reports stale, duplicate, or orphan pages. It
+does not call a model.
 
 These commands are available for diagnosis and recovery:
 
@@ -289,9 +302,14 @@ wikibricks browse            # --port 9000 to change the port
 - The home page lists the pages created or changed in the last seven days with
   their summaries, the meetings imported, and the curation groups that wait for
   review, with the commands to apply them.
+- The `/graph` view shows an inline SVG overview of the top hub and bridge pages
+  (rendered with Graphviz when installed, or a pure-Python SVG fallback), hub
+  and bridge lists, topic clusters with cohesion scores, and near-duplicate
+  candidates.
 - Search shows a page by its summary. Sessions are hidden unless you include them.
-- A page shows its summary, the rendered body, the pages it links to and from,
-  and its version history.
+- A page shows its summary, any active contradiction callout, the rendered body,
+  the pages it links to and from with link-type and confidence-tier chips, and
+  its version history.
 - A session shows its user and assistant messages; tool output opens on request.
 
 The browser opens the database read-only and never writes. It answers requests
@@ -306,7 +324,7 @@ are never copied to SQLite or required by an agent harness.
 Reinstall WikiBricks with the Lakebase extra. Omnigent remains unchanged:
 
 ```bash
-uv tool install --force "wikibricks[lakebase] @ https://github.com/philtief/wikibricks/releases/download/v0.17.2/wikibricks-0.17.2-py3-none-any.whl"
+uv tool install --force "wikibricks[lakebase] @ https://github.com/philtief/wikibricks/releases/download/v0.18.0/wikibricks-0.18.0-py3-none-any.whl"
 ```
 
 Create `~/.wikibricks/config.yml`:

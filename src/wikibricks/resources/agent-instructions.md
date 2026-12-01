@@ -10,10 +10,12 @@ back into the wiki. The human chooses sources and directs the analysis.
 
 At the start of every task that may have relevant history, call `wiki_search`
 automatically with the user, account, project, or topic. Search returns ranked
-snippets, listing curated pages first and then recorded sessions. Read the best
-relevant full pages with `wiki_read_full` before
-answering. Do this without asking the user to run a command or manage
-WikiBricks. If no useful result exists, continue normally.
+snippets, listing curated pages first and then recorded sessions; it flags
+active conflicts via `contradicted_by` and expands 1-hop links when direct
+matches are sparse. Read the best relevant full pages with `wiki_read_full`
+(which returns `outgoing_links`, `incoming_links`, and confidence/freshness
+metadata) before answering. Do this without asking the user to run a command or
+manage WikiBricks. If no useful result exists, continue normally.
 
 ## Knowledge layers
 

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import gzip
+import json
+import math
 import os
 import shutil
 import sqlite3
@@ -18,7 +20,11 @@ from wikibricks.curation.backlog import load_curation_backlog
 from wikibricks.curation.digest import undigested_pages
 from wikibricks.curation.graph_analysis import analyze_wiki_graph
 from wikibricks.curation.mentions import new_mention_edges
-from wikibricks.storage.content import insert_search_chunks
+from wikibricks.storage.content import (
+    compute_page_trust,
+    insert_search_chunks,
+    parse_iso_timestamp,
+)
 from wikibricks.storage.sqlite_store import SQLiteStore
 from wikibricks.storage.targets import is_postgres_target
 
@@ -224,10 +230,53 @@ def _prioritize_undigested(
     return sorted(undigested, key=_priority)
 
 
+def _stale_pages(
+    conn: Any,
+    *,
+    min_confidence: float,
+    as_of: datetime,
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT p.path, v.title, v.content, v.tags, p.updated_at, p.created_at "
+        "FROM pages p "
+        "JOIN page_versions v ON v.version_id = p.current_version_id "
+        "WHERE p.status = 'active' "
+        "AND p.path NOT LIKE '\\_meta/%' ESCAPE '\\' "
+        "AND v.page_type NOT IN ('session', 'archive') "
+        "ORDER BY p.path"
+    ).fetchall()
+    stale: list[dict[str, Any]] = []
+    for row in rows:
+        content = json.loads(row[2]) if isinstance(row[2], str) else row[2]
+        tags = json.loads(row[3]) if isinstance(row[3], str) else list(row[3] or [])
+        fallback_ts = row[4] or row[5]
+        trust = compute_page_trust(
+            content,
+            fallback_ts,
+            tags=tags,
+            as_of=as_of,
+            stale_threshold=min_confidence,
+        )
+        if trust["stale"]:
+            stale.append(
+                {
+                    "path": row[0],
+                    "title": row[1],
+                    "effective_confidence": trust["effective_confidence"],
+                    "verified_at": trust["verified_at"],
+                    "age_days": trust["age_days"],
+                }
+            )
+    stale.sort(key=lambda item: (item["effective_confidence"], item["path"]))
+    return stale
+
+
 def curate_database(
     database_url: str | Path,
     *,
     prune_archived_sessions_after_days: int | None = None,
+    min_confidence: float = 0.5,
+    as_of: str | None = None,
 ) -> dict[str, Any]:
     """Repair local indexes, report wiki hygiene, and apply explicit retention."""
     if (
@@ -235,6 +284,18 @@ def curate_database(
         and prune_archived_sessions_after_days < 1
     ):
         raise ValueError("session retention must be at least one day")
+    if (
+        isinstance(min_confidence, bool)
+        or not isinstance(min_confidence, (int, float))
+        or not math.isfinite(float(min_confidence))
+        or not (0.0 <= float(min_confidence) <= 1.0)
+    ):
+        raise ValueError("min_confidence must be between 0.0 and 1.0")
+    as_of_dt = (
+        parse_iso_timestamp(as_of)
+        if as_of is not None
+        else datetime.now(timezone.utc)
+    )
 
     if not is_postgres_target(database_url):
         store = SQLiteStore(database_url)
@@ -261,6 +322,11 @@ def curate_database(
             graph = _analyze_connection_graph(conn)
             undigested = _prioritize_undigested(
                 undigested_pages(conn), graph["node_metrics"]
+            )
+            stale_pages = _stale_pages(
+                conn,
+                min_confidence=float(min_confidence),
+                as_of=as_of_dt,
             )
 
         pruned_sessions = 0
@@ -328,6 +394,7 @@ def curate_database(
             "community_count": graph["community_count"],
             "curation_backlog": curation_backlog,
             "undigested_pages": undigested,
+            "stale_pages": stale_pages,
             "pruned_sessions": pruned_sessions,
             "linked_pages": linked_pages,
             "pending_outbox": store.outbox_count(),
@@ -387,6 +454,11 @@ def curate_database(
         undigested = _prioritize_undigested(
             undigested_pages(conn), graph["node_metrics"]
         )
+        stale_pages = _stale_pages(
+            conn,
+            min_confidence=float(min_confidence),
+            as_of=as_of_dt,
+        )
 
     pruned_sessions = 0
     if prune_archived_sessions_after_days is not None:
@@ -438,6 +510,7 @@ def curate_database(
         "community_count": graph["community_count"],
         "curation_backlog": curation_backlog,
         "undigested_pages": undigested,
+        "stale_pages": stale_pages,
         "pruned_sessions": pruned_sessions,
         "linked_pages": linked_pages,
         "pending_outbox": store.outbox_count(),

@@ -576,3 +576,282 @@ def test_search_surfaces_contradictions_and_expands_high_signal_neighbors(store:
     assert "contradicted_by" not in by_path["topics/ext"]
     # Remaining slot (4 - 3 = 1) filled with session hit
     assert hits[-1]["page_type"] == "session"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"confidence": -0.01},
+        {"confidence": 1.01},
+        {"confidence": True},
+        {"confidence": float("nan")},
+        {"half_life_days": 0},
+        {"half_life_days": -10},
+        {"half_life_days": False},
+        {"verified_at": "not-a-timestamp"},
+        {"verified_at": ""},
+    ],
+)
+def test_sqlite_write_page_validates_trust_metadata(store: SQLiteStore, kwargs: dict):
+    with pytest.raises(ValueError):
+        store.write_page("topics/bad-trust", "Bad Trust", {"summary": "s", "body": "b"}, **kwargs)
+
+
+def test_sqlite_read_page_monotonic_decay_and_clock_boundaries(store: SQLiteStore):
+    store.write_page(
+        "topics/decay",
+        "Decaying Fact",
+        {"summary": "summary text", "body": "body text"},
+        confidence=1.0,
+        half_life_days=30,
+        verified_at="2026-01-01T00:00:00Z",
+    )
+
+    # Trust keys must not pollute summary, body, or content_text.
+    before = store.read_page("topics/decay", as_of="2025-12-25T00:00:00Z")
+    assert before is not None
+    assert before["content"]["summary"] == "summary text"
+    assert before["content"]["body"] == "body text"
+    assert before["content_text"] == "summary text body text"
+    assert before["confidence"] == 1.0
+    assert before["verified_at"] == "2026-01-01T00:00:00Z"
+    assert before["age_days"] == 0.0
+    assert before["effective_confidence"] == 1.0
+    assert before["stale"] is False
+
+    at_zero = store.read_page("topics/decay", as_of="2026-01-01T00:00:00Z")
+    day_15 = store.read_page("topics/decay", as_of="2026-01-16T00:00:00Z")
+    day_30 = store.read_page("topics/decay", as_of="2026-01-31T00:00:00Z")
+    day_31 = store.read_page("topics/decay", as_of="2026-02-01T00:00:00Z")
+    day_60 = store.read_page("topics/decay", as_of="2026-03-02T00:00:00Z")
+
+    assert at_zero is not None and day_15 is not None and day_30 is not None
+    assert day_31 is not None and day_60 is not None
+
+    assert at_zero["effective_confidence"] == 1.0
+    assert day_15["age_days"] == 15.0
+    assert day_15["effective_confidence"] == round(2.0 ** (-15.0 / 30.0), 4)
+    assert day_15["stale"] is False
+
+    # Exact half-life boundary: effective_confidence == 0.5, not stale (< 0.5).
+    assert day_30["age_days"] == 30.0
+    assert day_30["effective_confidence"] == 0.5
+    assert day_30["stale"] is False
+
+    assert day_31["age_days"] == 31.0
+    assert day_31["effective_confidence"] < 0.5
+    assert day_31["stale"] is True
+
+    assert day_60["age_days"] == 60.0
+    assert day_60["effective_confidence"] == 0.25
+    assert day_60["stale"] is True
+
+    series = [
+        at_zero["effective_confidence"],
+        day_15["effective_confidence"],
+        day_30["effective_confidence"],
+        day_31["effective_confidence"],
+        day_60["effective_confidence"],
+    ]
+    assert all(left > right for left, right in zip(series, series[1:]))
+
+    # Sessions must not expose trust fields.
+    store.ingest_session(_session([SessionEvent("0", "user", "hello")]))
+    sess = store.read_page("omnigent-sessions/philipp/1970/01/01/conversation-1")
+    assert sess is not None
+    for key in ("confidence", "effective_confidence", "verified_at", "age_days", "stale"):
+        assert key not in sess
+
+
+def test_sqlite_no_decay_and_evergreen_pages_do_not_decay(store: SQLiteStore):
+    store.write_page(
+        "topics/plain",
+        "Plain",
+        {"summary": "s", "body": "b"},
+        confidence=0.85,
+        verified_at="2025-01-01T00:00:00Z",
+    )
+    store.write_page(
+        "topics/no-decay-tag",
+        "No Decay",
+        {"summary": "s", "body": "b"},
+        confidence=0.9,
+        half_life_days=10,
+        verified_at="2025-01-01T00:00:00Z",
+        tags=["no-decay"],
+    )
+    store.write_page(
+        "topics/evergreen-tag",
+        "Evergreen",
+        {"summary": "s", "body": "b"},
+        confidence=0.8,
+        half_life_days=10,
+        verified_at="2025-01-01T00:00:00Z",
+        tags=["evergreen"],
+    )
+
+    later = "2026-01-01T00:00:00Z"
+    plain = store.read_page("topics/plain", as_of=later)
+    no_decay = store.read_page("topics/no-decay-tag", as_of=later)
+    evergreen = store.read_page("topics/evergreen-tag", as_of=later)
+
+    assert plain is not None and no_decay is not None and evergreen is not None
+    assert plain["effective_confidence"] == 0.85
+    assert plain["stale"] is False
+    assert no_decay["effective_confidence"] == 0.9
+    assert no_decay["stale"] is False
+    assert evergreen["effective_confidence"] == 0.8
+    assert evergreen["stale"] is False
+
+
+def test_sqlite_verification_reset_and_trust_preservation_on_update(store: SQLiteStore):
+    store.write_page(
+        "topics/reset",
+        "Resettable",
+        {"summary": "v1", "body": "initial"},
+        confidence=0.8,
+        half_life_days=30,
+        verified_at="2026-01-01T00:00:00Z",
+    )
+
+    # Formatting-only update without trust kwargs preserves existing trust & verified_at.
+    store.write_page(
+        "topics/reset",
+        "Resettable",
+        {"summary": "v1 formatted", "body": "## Key points\n\n- initial"},
+    )
+    after_format = store.read_page("topics/reset", as_of="2026-03-02T00:00:00Z")
+    assert after_format is not None
+    assert after_format["confidence"] == 0.8
+    assert after_format["verified_at"] == "2026-01-01T00:00:00Z"
+    assert after_format["effective_confidence"] == 0.2
+    assert after_format["stale"] is True
+
+    # Explicit verification reset preserves confidence & half_life_days and resets age.
+    store.write_page(
+        "topics/reset",
+        "Resettable",
+        {"summary": "v1 formatted", "body": "## Key points\n\n- initial"},
+        verified_at="2026-03-01T00:00:00Z",
+    )
+    after_reset = store.read_page("topics/reset", as_of="2026-03-02T00:00:00Z")
+    assert after_reset is not None
+    assert after_reset["confidence"] == 0.8
+    assert after_reset["verified_at"] == "2026-03-01T00:00:00Z"
+    assert after_reset["age_days"] == 1.0
+    assert after_reset["effective_confidence"] > 0.75
+    assert after_reset["stale"] is False
+
+    # Passing confidence without verified_at defaults verified_at to write timestamp.
+    store.write_page(
+        "topics/default-ts",
+        "Default Timestamp",
+        {"summary": "s", "body": "b"},
+        confidence=0.95,
+        half_life_days=30,
+    )
+    default_page = store.read_page("topics/default-ts")
+    assert default_page is not None
+    assert default_page["confidence"] == 0.95
+    assert default_page["verified_at"]
+    assert default_page["stale"] is False
+
+
+def test_sqlite_search_annotates_trust_and_supports_freshness_rerank(store: SQLiteStore):
+    store.write_page(
+        "topics/stale-doc",
+        "Trustmarker",
+        {"summary": "trustmarker", "body": ("trustmarker details " * 10).strip()},
+        confidence=1.0,
+        half_life_days=10,
+        verified_at="2026-01-01T00:00:00Z",
+    )
+    store.write_page(
+        "topics/fresh-doc",
+        "Fresh Trustmarker Notes",
+        {"summary": "notes", "body": "trustmarker mentioned in fresh notes"},
+        confidence=1.0,
+        half_life_days=10,
+        verified_at="2026-03-01T00:00:00Z",
+    )
+    store.ingest_session(
+        _session(
+            [SessionEvent("0", "user", "trustmarker session log")],
+            external_id="trust-session",
+        )
+    )
+
+    as_of = "2026-03-02T00:00:00Z"
+    annotated = store.search("trustmarker", num_results=5, as_of=as_of)
+    assert [hit["path"] for hit in annotated[:2]] == ["topics/stale-doc", "topics/fresh-doc"]
+    assert annotated[0]["stale"] is True
+    assert annotated[0]["effective_confidence"] < 0.05
+    assert annotated[1]["stale"] is False
+    assert annotated[1]["effective_confidence"] > 0.9
+    assert annotated[-1]["page_type"] == "session"
+    assert "effective_confidence" not in annotated[-1]
+
+    reranked = store.search("trustmarker", num_results=5, freshness="rerank", as_of=as_of)
+    assert [hit["path"] for hit in reranked[:2]] == ["topics/fresh-doc", "topics/stale-doc"]
+    assert reranked[0]["score"] > reranked[1]["score"]
+    assert reranked[-1]["page_type"] == "session"
+    assert "effective_confidence" not in reranked[-1]
+
+    raw = store.search("trustmarker", num_results=5, freshness=None, as_of=as_of)
+    assert [hit["path"] for hit in raw[:2]] == ["topics/stale-doc", "topics/fresh-doc"]
+
+    with pytest.raises(ValueError):
+        store.search("trustmarker", freshness="invalid")
+
+
+def test_compute_page_trust_direct_and_digest_connection_preservation(store: SQLiteStore):
+    from datetime import datetime, timezone
+
+    from wikibricks.storage.content import compute_page_trust
+
+    as_of_dt = datetime(2026, 3, 2, 0, 0, 0, tzinfo=timezone.utc)
+    trust = compute_page_trust(
+        {"summary": "s", "body": "b", "confidence": 0.9, "half_life_days": 30},
+        "2026-01-01T00:00:00",
+        as_of=as_of_dt,
+        stale_threshold=0.3,
+    )
+    assert trust == {
+        "confidence": 0.9,
+        "effective_confidence": 0.225,
+        "verified_at": "2026-01-01T00:00:00",
+        "age_days": 60.0,
+        "stale": True,
+    }
+
+    # Simulate a formatting-only curator patch via write_page_in_connection.
+    store.write_page(
+        "topics/digest-target",
+        "Digest Target",
+        {"summary": "old summary", "body": "long body"},
+        confidence=0.85,
+        half_life_days=30,
+        verified_at="2026-01-01T00:00:00Z",
+    )
+    with store.connection(write=True) as conn:
+        store.write_page_in_connection(
+            conn,
+            "topics/digest-target",
+            "Digest Target",
+            {"summary": "short card", "body": "## Key points\n\n- one\n\nlong body"},
+            page_type="concept",
+            created_by="local-curator",
+            tags=[],
+            source_ids=None,
+            parent_id=None,
+            chunk_index=None,
+            content_text="short card long body",
+        )
+    page = store.read_page("topics/digest-target", as_of="2026-03-02T00:00:00Z")
+    assert page is not None
+    assert page["confidence"] == 0.85
+    assert page["verified_at"] == "2026-01-01T00:00:00Z"
+    assert page["effective_confidence"] == 0.2125
+    assert page["stale"] is True
+
+

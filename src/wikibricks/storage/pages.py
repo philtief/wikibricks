@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
@@ -12,10 +13,13 @@ from psycopg.types.json import Jsonb
 from wikibricks.models import SessionRecord
 from wikibricks.session_ingest import session_tags
 from wikibricks.storage.content import (
+    apply_page_trust,
+    compute_page_trust,
     escape_like,
     insert_search_chunks,
     page_content_hash,
     validate_page_path,
+    validate_trust_metadata,
 )
 
 if TYPE_CHECKING:
@@ -40,7 +44,16 @@ class PageRepository:
         parent_id: str | None = None,
         chunk_index: int | None = None,
         content_text_override: str | None = None,
+        *,
+        confidence: float | None = None,
+        verified_at: str | None = None,
+        half_life_days: float | None = None,
     ) -> str:
+        validate_trust_metadata(
+            confidence=confidence,
+            verified_at=verified_at,
+            half_life_days=half_life_days,
+        )
         with self.store.connection() as conn, conn.transaction():
             message, _version_id = self.write_in_connection(
                 conn,
@@ -54,6 +67,9 @@ class PageRepository:
                 parent_id=parent_id,
                 chunk_index=chunk_index,
                 content_text_override=content_text_override,
+                confidence=confidence,
+                verified_at=verified_at,
+                half_life_days=half_life_days,
             )
             self.store._failpoint("before_commit")
         return message
@@ -75,15 +91,47 @@ class PageRepository:
         expected_base_content_hash: str | None | object = NO_PRECONDITION,
         curation_patch_id: UUID | None = None,
         preserve_llm_tags: bool = True,
+        confidence: float | None = None,
+        verified_at: str | None = None,
+        half_life_days: float | None = None,
     ) -> tuple[str, UUID | None]:
         validate_page_path(path)
-        content = (
+        raw_content = (
             json.loads(content_json)
             if isinstance(content_json, str)
             else content_json
         )
-        if not isinstance(content, dict):
+        if not isinstance(raw_content, dict):
             raise TypeError("page content must be a JSON object")
+        validate_trust_metadata(
+            confidence=confidence,
+            verified_at=verified_at,
+            half_life_days=half_life_days,
+        )
+        existing = conn.execute(
+            "SELECT p.page_id, v.version, v.content_hash, v.tags, p.status, v.content "
+            "FROM pages p LEFT JOIN page_versions v "
+            "ON v.version_id = p.current_version_id "
+            "WHERE p.path = %s FOR UPDATE OF p",
+            (path,),
+        ).fetchone()
+        if existing and existing[4] != "active":
+            raise ValueError(f"wiki page is superseded: {path}")
+        if expected_base_content_hash is None and existing:
+            raise RuntimeError(f"page already exists: {path}")
+        if isinstance(expected_base_content_hash, str):
+            if not existing or existing[2] != expected_base_content_hash:
+                raise RuntimeError(f"page base content hash changed: {path}")
+        write_timestamp = datetime.now(timezone.utc).isoformat()
+        existing_content = existing[5] if existing else None
+        content = apply_page_trust(
+            raw_content,
+            existing_content=existing_content,
+            confidence=confidence,
+            verified_at=verified_at,
+            half_life_days=half_life_days,
+            write_timestamp=write_timestamp,
+        )
         content_text = content_text_override
         if content_text is None:
             content_text = " ".join(
@@ -99,20 +147,6 @@ class PageRepository:
             parent_id=parent_id,
             chunk_index=chunk_index,
         )
-        existing = conn.execute(
-            "SELECT p.page_id, v.version, v.content_hash, v.tags, p.status "
-            "FROM pages p LEFT JOIN page_versions v "
-            "ON v.version_id = p.current_version_id "
-            "WHERE p.path = %s FOR UPDATE OF p",
-            (path,),
-        ).fetchone()
-        if existing and existing[4] != "active":
-            raise ValueError(f"wiki page is superseded: {path}")
-        if expected_base_content_hash is None and existing:
-            raise RuntimeError(f"page already exists: {path}")
-        if isinstance(expected_base_content_hash, str):
-            if not existing or existing[2] != expected_base_content_hash:
-                raise RuntimeError(f"page base content hash changed: {path}")
         if existing and existing[2] == page_hash:
             current_id = conn.execute(
                 "SELECT current_version_id FROM pages WHERE page_id = %s",
@@ -120,7 +154,7 @@ class PageRepository:
             ).fetchone()[0]
             return f"Wiki page unchanged: {path}", current_id
         if existing:
-            page_id, current_version, _old_hash, old_tags, _status = existing
+            page_id, current_version, _old_hash, old_tags, _status, _old_content = existing
             version = int(current_version) + 1
             preserved = (
                 [tag for tag in (old_tags or []) if tag.startswith("llm:")]
@@ -236,7 +270,12 @@ class PageRepository:
             "content_hash": row[14],
         }
 
-    def read(self, path: str) -> dict[str, Any] | None:
+    def read(
+        self,
+        path: str,
+        *,
+        as_of: str | None = None,
+    ) -> dict[str, Any] | None:
         with self.store.connection() as conn:
             row = conn.execute(
                 "SELECT p.page_id, p.path, v.title, v.page_type, v.content, "
@@ -258,6 +297,14 @@ class PageRepository:
                 ).fetchone()
             if row:
                 page = self._page_row(row)
+                page.update(
+                    compute_page_trust(
+                        page["content"],
+                        page["updated_at"] or page["created_at"],
+                        tags=page["tags"],
+                        as_of=as_of,
+                    )
+                )
                 outgoing_rows = conn.execute(
                     "SELECT target.path, v.title, l.link_type, l.origin, l.metadata "
                     "FROM links l "

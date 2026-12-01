@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import re
+import shutil
 import sqlite3
+import subprocess
 from datetime import datetime, timedelta, timezone
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,11 +16,13 @@ from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from wikibricks.curation.digest import undigested_pages
+from wikibricks.curation.graph_analysis import analyze_wiki_graph
 from wikibricks.storage.sqlite_store import SQLiteStore
 
 _DIGEST_DAYS = 7
 _MAX_SESSION_EVENTS = 500
 _MAX_TOOL_CHARS = 5000
+_MAX_GRAPH_NODES = 25
 
 
 class _ReadOnlyStore(SQLiteStore):
@@ -197,6 +202,8 @@ body{margin:0;background:var(--page);color:var(--ink);font:16px/1.55 -apple-syst
 header{display:flex;gap:1.5rem;align-items:center;padding:.8rem 1.5rem;border-bottom:1px solid var(--line);
 background:var(--card);position:sticky;top:0}
 .brand{font-weight:700;color:var(--ink);text-decoration:none}
+.nav{color:var(--muted);text-decoration:none;font-weight:500}
+.nav:hover{color:var(--accent)}
 header form{flex:1;max-width:32rem}
 header input{width:100%;padding:.45rem .7rem;border:1px solid var(--line);border-radius:6px;
 background:var(--page);color:var(--ink);font:inherit}
@@ -215,7 +222,9 @@ section>h2{display:flex;justify-content:space-between;align-items:baseline}
 .meta{color:var(--muted);font-size:.85rem}
 .chip{display:inline-block;background:var(--chip);border-radius:4px;padding:0 .4rem;margin-right:.3rem;
 font-size:.78rem}
-.chip.new{background:var(--accent);color:#fff}
+.chip.new,.chip.warn{background:var(--accent);color:#fff}
+.callout{background:var(--card);border:1px solid var(--accent);border-left:4px solid var(--accent);
+border-radius:0 8px 8px 0;padding:.75rem 1rem;margin:1rem 0}
 .summary{font-size:1.08rem;background:var(--card);border-left:4px solid var(--accent);
 padding:.8rem 1rem;border-radius:0 8px 8px 0;margin:1rem 0 1.5rem}
 .body{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.4rem 1.4rem 1rem}
@@ -227,8 +236,12 @@ pre code{padding:0;background:none}
 table{border-collapse:collapse;margin:.6rem 0}
 th,td{border:1px solid var(--line);padding:.35rem .6rem;text-align:left;vertical-align:top}
 blockquote{margin:.6rem 0;padding:0 1rem;border-left:3px solid var(--line);color:var(--muted)}
-.links{display:grid;grid-template-columns:1fr 1fr;gap:1rem}
+.links,.grid{display:grid;grid-template-columns:1fr 1fr;gap:1rem}
+@media (max-width:640px){.links,.grid{grid-template-columns:1fr}}
 .links ul,.history{padding-left:1.1rem}
+.graph-canvas{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:1rem;overflow-x:auto}
+.graph-canvas svg{max-width:100%;height:auto;display:block;margin:0 auto}
+.members{display:flex;flex-wrap:wrap;gap:.35rem .65rem;margin:.55rem 0 0;padding:0;list-style:none}
 .event{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.3rem 1rem;margin:.6rem 0}
 .event.user{border-left:4px solid var(--accent)}
 details{margin:.4rem 0;color:var(--muted)}
@@ -242,7 +255,8 @@ def _layout(title: str, body: str, *, query: str = "") -> str:
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         f"<title>{escape(title)} · WikiBricks</title><style>{_STYLE}</style></head><body>"
-        '<header><a class="brand" href="/">WikiBricks</a><form action="/search">'
+        '<header><a class="brand" href="/">WikiBricks</a>'
+        '<a class="nav" href="/graph">Graph</a><form action="/search">'
         f'<input name="q" value="{escape(query)}" placeholder="Search the wiki" aria-label="Search">'
         f"</form></header><main>{body}</main></body></html>"
     )
@@ -418,32 +432,98 @@ def _without_title(body: str, title: str) -> str:
     return body
 
 
+def _confidence_tier(link: dict[str, Any]) -> str:
+    metadata = link.get("metadata") or {}
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except ValueError:
+            metadata = {}
+    if isinstance(metadata, dict):
+        for key in ("confidence_tier", "tier"):
+            value = metadata.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip().upper()
+        raw_conf = metadata.get("confidence")
+        if isinstance(raw_conf, str) and raw_conf.strip():
+            return raw_conf.strip().upper()
+        if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool):
+            if raw_conf >= 0.95:
+                return "EXTRACTED"
+            if raw_conf >= 0.7:
+                return "INFERRED"
+            return "AMBIGUOUS"
+    origin = str(link.get("origin") or "")
+    if origin in {"manual", "extracted"}:
+        return "EXTRACTED"
+    if origin == "mention":
+        return "AMBIGUOUS"
+    return "INFERRED"
+
+
+def _link_item(link: dict[str, Any]) -> str:
+    link_type = str(link.get("link_type") or "related")
+    tier = _confidence_tier(link)
+    chip_class = "chip warn" if link_type == "contradicts" else "chip"
+    return (
+        f"<li>{_page_link(link['path'], link['title'])} "
+        f'<span class="{chip_class}">{escape(link_type)}</span>'
+        f'<span class="chip">{escape(tier)}</span></li>'
+    )
+
+
 def _page(store: _ReadOnlyStore, path: str, query: dict[str, list[str]]) -> tuple[int, str]:
     page = store.read_page(path)
     if page is None:
         return 404, _layout("Not found", f"<h1>Not found</h1><p>No page at {escape(path)}.</p>")
     if page["page_type"] == "session":
         return 200, _session(page, with_tools=query.get("tools") == ["1"])
-    outgoing = store.graph_neighbors(page["path"])
-    with store.connection() as conn:
-        backlinks = conn.execute(
-            "SELECT source.path, v.title, l.link_type FROM links l "
-            "JOIN pages source ON source.page_id = l.source_page_id "
-            "JOIN pages target ON target.page_id = l.target_page_id "
-            "JOIN page_versions v ON v.version_id = source.current_version_id "
-            "WHERE target.path = ? AND source.status = 'active' ORDER BY source.path",
-            (page["path"],),
-        ).fetchall()
+    outgoing = (
+        list(page["outgoing_links"])
+        if "outgoing_links" in page
+        else store.graph_neighbors(page["path"])
+    )
+    if "incoming_links" in page:
+        backlinks = list(page["incoming_links"])
+    else:
+        with store.connection() as conn:
+            rows = conn.execute(
+                "SELECT source.path, v.title, l.link_type, l.origin, l.metadata FROM links l "
+                "JOIN pages source ON source.page_id = l.source_page_id "
+                "JOIN pages target ON target.page_id = l.target_page_id "
+                "JOIN page_versions v ON v.version_id = source.current_version_id "
+                "WHERE target.path = ? AND source.status = 'active' ORDER BY source.path",
+                (page["path"],),
+            ).fetchall()
+        backlinks = [
+            {
+                "path": row[0],
+                "title": row[1],
+                "link_type": row[2],
+                "origin": row[3],
+                "metadata": json.loads(row[4]) if row[4] else {},
+            }
+            for row in rows
+        ]
     history = store.history(page["path"])
     content = page["content"]
-    outgoing_items = "".join(
-        f"<li>{_page_link(link['path'], link['title'])} <span class=\"meta\">{escape(link['link_type'])}</span></li>"
-        for link in outgoing
-    )
-    backlink_items = "".join(
-        f"<li>{_page_link(row[0], row[1])} <span class=\"meta\">{escape(row[2])}</span></li>"
-        for row in backlinks
-    )
+    contradictions: dict[str, dict[str, Any]] = {}
+    for link in (*outgoing, *backlinks):
+        if link.get("link_type") == "contradicts" and link["path"] not in contradictions:
+            contradictions[link["path"]] = link
+    contradiction_html = ""
+    if contradictions:
+        peers = ", ".join(
+            _page_link(item["path"], item["title"]) for item in contradictions.values()
+        )
+        contradiction_html = (
+            '<div class="callout">'
+            '<span class="chip warn">contradicts</span> '
+            f"Conflicting claims recorded with {peers}."
+            "</div>"
+        )
+    outgoing_items = "".join(_link_item(link) for link in outgoing)
+    backlink_items = "".join(_link_item(link) for link in backlinks)
     history_items = "".join(
         f"<li>v{version['version']} · {_date(version['created_at'])} · {escape(version['created_by'])}</li>"
         for version in history
@@ -454,7 +534,8 @@ def _page(store: _ReadOnlyStore, path: str, query: dict[str, list[str]]) -> tupl
         f'<p class="meta"><span class="chip">{escape(page["page_type"])}</span>{escape(page["path"])} · '
         f"v{page['version']} · updated {_date(page['updated_at'])} by {escape(page['created_by'])} {tags}</p>"
         f'<p class="summary">{escape(str(content.get("summary") or ""))}</p>'
-        f'<div class="body">{render_markdown(_without_title(str(content.get("body") or ""), page["title"]))}</div>'
+        + contradiction_html
+        + f'<div class="body">{render_markdown(_without_title(str(content.get("body") or ""), page["title"]))}</div>'
         '<div class="links">'
         + _section("Links to", len(outgoing), f"<ul>{outgoing_items}</ul>")
         + _section("Linked from", len(backlinks), f"<ul>{backlink_items}</ul>")
@@ -464,11 +545,286 @@ def _page(store: _ReadOnlyStore, path: str, query: dict[str, list[str]]) -> tupl
     return 200, _layout(page["title"], body)
 
 
+def _find_dot() -> str | None:
+    found = shutil.which("dot")
+    if found:
+        return found
+    homebrew_dot = Path("/opt/homebrew/bin/dot")
+    return str(homebrew_dot) if homebrew_dot.is_file() else None
+
+
+def _dot_escape(value: str) -> str:
+    return " ".join(value.split()).replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _truncate(value: str, limit: int = 24) -> str:
+    cleaned = " ".join(value.split())
+    return cleaned if len(cleaned) <= limit else cleaned[: limit - 1] + "…"
+
+
+def _select_graph_subset(
+    pages: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    analysis: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    page_by_path = {page["path"]: page for page in pages}
+    node_metrics = analysis.get("node_metrics") or {}
+    ordered_paths: list[str] = []
+    seen: set[str] = set()
+    for group in (analysis.get("hub_pages") or [], analysis.get("bridge_pages") or []):
+        for item in group:
+            path = item["path"]
+            if path in page_by_path and path not in seen:
+                seen.add(path)
+                ordered_paths.append(path)
+    remaining = sorted(
+        (
+            path
+            for path, metrics in node_metrics.items()
+            if metrics.get("degree", 0) > 0 and path in page_by_path and path not in seen
+        ),
+        key=lambda p: (-int(node_metrics[p]["degree"]), p),
+    )
+    for path in remaining:
+        if len(ordered_paths) >= _MAX_GRAPH_NODES:
+            break
+        seen.add(path)
+        ordered_paths.append(path)
+    selected_paths = ordered_paths[:_MAX_GRAPH_NODES]
+    selected_set = set(selected_paths)
+    nodes = [page_by_path[path] for path in selected_paths]
+    seen_edges: set[tuple[str, str, str]] = set()
+    subset_edges: list[dict[str, Any]] = []
+    for edge in edges:
+        src, tgt = edge["source_path"], edge["target_path"]
+        link_type = str(edge.get("link_type") or "related")
+        key = (src, tgt, link_type)
+        if src in selected_set and tgt in selected_set and src != tgt and key not in seen_edges:
+            seen_edges.add(key)
+            subset_edges.append(edge)
+    return nodes, subset_edges
+
+
+def _render_dot_svg(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> str | None:
+    dot_bin = _find_dot()
+    if not dot_bin:
+        return None
+    node_ids = {node["path"]: f"n{idx}" for idx, node in enumerate(nodes)}
+    lines = [
+        "digraph G {",
+        '  rankdir=LR; bgcolor="transparent";',
+        '  node [shape=box, style="rounded,filled", fillcolor="#eef0f4", color="#c4361d",'
+        ' fontname="Helvetica", fontsize=11, fontcolor="#1d2433"];',
+        '  edge [color="#5d6678", fontname="Helvetica", fontsize=9, fontcolor="#5d6678"];',
+    ]
+    for node in nodes:
+        nid = node_ids[node["path"]]
+        label = _dot_escape(_truncate(str(node.get("title") or node["path"])))
+        href = _dot_escape("/page/" + quote(node["path"]))
+        tooltip = _dot_escape(f"{node['title']} ({node['path']})")
+        lines.append(f'  {nid} [label="{label}", href="{href}", tooltip="{tooltip}"];')
+    for edge in edges:
+        src_id = node_ids[edge["source_path"]]
+        tgt_id = node_ids[edge["target_path"]]
+        link_type = str(edge.get("link_type") or "related")
+        attrs = [f'label="{_dot_escape(link_type)}"']
+        if link_type == "contradicts":
+            attrs.append('color="#c4361d"')
+            attrs.append("style=dashed")
+        lines.append(f"  {src_id} -> {tgt_id} [{', '.join(attrs)}];")
+    lines.append("}")
+    dot_source = "\n".join(lines) + "\n"
+    try:
+        completed = subprocess.run(
+            [dot_bin, "-Tsvg"],
+            input=dot_source,
+            text=True,
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    match = re.search(r"<svg\b.*</svg>", completed.stdout, re.DOTALL)
+    return match.group(0) if match else None
+
+
+def _render_fallback_svg(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> str:
+    if not nodes:
+        return (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 120" role="img" '
+            'aria-label="Knowledge graph overview">'
+            '<text x="320" y="64" text-anchor="middle" fill="#5d6678" font-size="14">'
+            "No linked pages yet."
+            "</text></svg>"
+        )
+    width, height = 780, 440
+    cx, cy = width / 2.0, height / 2.0
+    rx, ry = 290.0, 165.0
+    positions: dict[str, tuple[float, float]] = {}
+    count = len(nodes)
+    for idx, node in enumerate(nodes):
+        if count == 1:
+            positions[node["path"]] = (cx, cy)
+        else:
+            angle = (2.0 * math.pi * idx / count) - (math.pi / 2.0)
+            positions[node["path"]] = (cx + rx * math.cos(angle), cy + ry * math.sin(angle))
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
+        'role="img" aria-label="Knowledge graph overview">'
+    ]
+    for edge in edges:
+        x1, y1 = positions[edge["source_path"]]
+        x2, y2 = positions[edge["target_path"]]
+        is_conflict = edge.get("link_type") == "contradicts"
+        stroke = "#c4361d" if is_conflict else "#9aa3b5"
+        dash = ' stroke-dasharray="5,3"' if is_conflict else ""
+        parts.append(
+            f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
+            f'stroke="{stroke}" stroke-width="1.5"{dash}/>'
+        )
+    for node in nodes:
+        x, y = positions[node["path"]]
+        label = _truncate(str(node.get("title") or node["path"]), limit=20)
+        box_w = max(84, min(156, len(label) * 7 + 18))
+        box_h = 28
+        href = escape("/page/" + quote(node["path"]), quote=True)
+        tooltip = escape(f"{node['title']} ({node['path']})")
+        parts.append(
+            f'<a href="{href}">'
+            f"<title>{tooltip}</title>"
+            f'<rect x="{x - box_w / 2:.1f}" y="{y - box_h / 2:.1f}" '
+            f'width="{box_w}" height="{box_h}" rx="6" fill="#eef0f4" stroke="#c4361d" stroke-width="1.2"/>'
+            f'<text x="{x:.1f}" y="{y + 4:.1f}" text-anchor="middle" '
+            f'fill="#1d2433" font-size="11">{escape(label)}</text>'
+            "</a>"
+        )
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def _graph_svg(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> str:
+    if not nodes:
+        return _render_fallback_svg([], [])
+    return _render_dot_svg(nodes, edges) or _render_fallback_svg(nodes, edges)
+
+
+def _graph(store: _ReadOnlyStore) -> str:
+    with store.connection() as conn:
+        page_rows = conn.execute(
+            "SELECT p.path, v.title, p.status, v.page_type FROM pages p "
+            "JOIN page_versions v ON v.version_id = p.current_version_id "
+            "WHERE p.status = 'active' AND p.path NOT LIKE '\\_meta/%' ESCAPE '\\' "
+            "AND v.page_type NOT IN ('session', 'archive') ORDER BY p.path"
+        ).fetchall()
+        edge_rows = conn.execute(
+            "SELECT src.path, tgt.path, l.link_type, l.origin FROM links l "
+            "JOIN pages src ON src.page_id = l.source_page_id "
+            "JOIN pages tgt ON tgt.page_id = l.target_page_id "
+            "WHERE src.status = 'active' AND tgt.status = 'active' "
+            "AND src.path NOT LIKE '\\_meta/%' ESCAPE '\\' "
+            "AND tgt.path NOT LIKE '\\_meta/%' ESCAPE '\\'"
+        ).fetchall()
+    pages = [
+        {"path": row[0], "title": row[1], "status": row[2], "page_type": row[3]}
+        for row in page_rows
+    ]
+    edges = [
+        {
+            "source_path": row[0],
+            "target_path": row[1],
+            "link_type": row[2],
+            "origin": row[3],
+        }
+        for row in edge_rows
+    ]
+    title_by_path = {page["path"]: page["title"] for page in pages}
+    analysis = analyze_wiki_graph(pages, edges)
+    subset_nodes, subset_edges = _select_graph_subset(pages, edges, analysis)
+    svg = _graph_svg(subset_nodes, subset_edges)
+
+    hubs = analysis["hub_pages"]
+    bridges = analysis["bridge_pages"]
+    communities = analysis["communities"]
+    near_dups = analysis["near_duplicate_pages"]
+
+    hub_cards = (
+        "".join(
+            '<article class="card">'
+            f"<h3>{_page_link(hub['path'], hub['title'])}</h3>"
+            f'<p class="meta"><span class="chip">degree {hub["degree"]}</span>'
+            f'<span class="chip">betweenness {hub["betweenness"]:.3f}</span>'
+            f"{escape(hub['path'])}</p></article>"
+            for hub in hubs
+        )
+        or '<p class="meta">No connected hub pages yet.</p>'
+    )
+    bridge_cards = (
+        "".join(
+            '<article class="card">'
+            f"<h3>{_page_link(bridge['path'], bridge['title'])}</h3>"
+            f'<p class="meta"><span class="chip">betweenness {bridge["betweenness"]:.3f}</span>'
+            f'<span class="chip">degree {bridge["degree"]}</span>'
+            f"{escape(bridge['path'])}</p></article>"
+            for bridge in bridges
+        )
+        or '<p class="meta">No bridge pages detected yet.</p>'
+    )
+    cluster_cards = (
+        "".join(
+            '<article class="card">'
+            f"<h3>{_page_link(cluster['hub_path'], cluster['hub_title'])}</h3>"
+            f'<p class="meta"><span class="chip">{cluster["size"]} pages</span>'
+            f'<span class="chip">cohesion {cluster["cohesion"]:.2f}</span></p>'
+            '<ul class="members">'
+            + "".join(
+                f"<li>{_page_link(member, title_by_path.get(member, member))}</li>"
+                for member in cluster["members"]
+            )
+            + "</ul></article>"
+            for cluster in communities
+        )
+        or '<p class="meta">No topic clusters detected yet.</p>'
+    )
+    duplicate_cards = (
+        "".join(
+            '<article class="card">'
+            f"<h3>{_page_link(dup['paths'][0], dup['titles'][0] or dup['paths'][0])} &harr; "
+            f"{_page_link(dup['paths'][1], dup['titles'][1] or dup['paths'][1])}</h3>"
+            f'<p class="meta"><span class="chip">similarity {dup["similarity"]:.2f}</span>'
+            f"{escape(dup['paths'][0])} · {escape(dup['paths'][1])}</p></article>"
+            for dup in near_dups
+        )
+        or '<p class="meta">No near-duplicate candidates found.</p>'
+    )
+
+    body = (
+        f'<h1>Knowledge graph</h1><p class="meta">{len(pages)} active pages, '
+        f"{len(edges)} links, {len(communities)} topic clusters</p>"
+        + _section("Graph overview", len(subset_nodes), f'<div class="graph-canvas">{svg}</div>')
+        + '<div class="grid">'
+        + _section("Hub pages", len(hubs), f'<div class="cards">{hub_cards}</div>')
+        + _section("Bridge pages", len(bridges), f'<div class="cards">{bridge_cards}</div>')
+        + "</div>"
+        + _section("Topic clusters", len(communities), f'<div class="cards">{cluster_cards}</div>')
+        + _section(
+            "Near-duplicate candidates",
+            len(near_dups),
+            f'<div class="cards">{duplicate_cards}</div>',
+        )
+    )
+    return _layout("Knowledge graph", body)
+
+
 def route(database_path: str | Path, path: str, query: dict[str, list[str]]) -> tuple[int, str]:
     """Return the status and HTML for one request."""
     store = _ReadOnlyStore(database_path)
     if path == "/":
         return 200, _home(store)
+    if path == "/graph":
+        return 200, _graph(store)
     if path == "/search":
         return 200, _search(store, query)
     if path.startswith("/page/"):

@@ -121,3 +121,108 @@ def test_cli_browse_serves_the_local_store(tmp_path: Path, monkeypatch: pytest.M
     assert cli.main(["--database-path", str(tmp_path / "w.db"), "browse", "--port", "9000"]) == 0
     assert calls == [(tmp_path / "w.db", {"host": "127.0.0.1", "port": 9000})]
 
+
+def _graph_store(tmp_path: Path) -> SQLiteStore:
+    store = SQLiteStore(tmp_path / "graph.db")
+    store.migrate()
+    pages = [
+        ("topics/alpha", "Alpha Hub", "Main alpha hub."),
+        ("topics/alpha-one", "Alpha One", "First alpha detail."),
+        ("topics/alpha-two", "Alpha Two", "Second alpha detail."),
+        ("topics/beta", "Beta Hub", "Main beta hub."),
+        ("topics/beta-one", "Beta One", "First beta detail."),
+        ("topics/beta-two", "Beta Two", "Second beta detail."),
+        ("topics/bridge", "Bridge Topic", "Connects alpha and beta."),
+        ("topics/lakebase-sync", "Lakebase Sync", "Sync notes."),
+        ("topics/lakebase-syncs", "Lakebase Syncs", "Duplicate sync notes."),
+        ("topics/conflict", "Conflicting Claim", "Contradicts Alpha Hub."),
+    ]
+    for path, title, summary in pages:
+        store.write_page(path, title, {"summary": summary, "body": summary}, page_type="entity")
+    edges = [
+        ("topics/alpha", "topics/alpha-one", "extends", "manual"),
+        ("topics/alpha", "topics/alpha-two", "cites", "mention"),
+        ("topics/alpha-one", "topics/alpha-two", "related", "manual"),
+        ("topics/beta", "topics/beta-one", "extends", "manual"),
+        ("topics/beta", "topics/beta-two", "extends", "manual"),
+        ("topics/beta-one", "topics/beta-two", "related", "manual"),
+        ("topics/bridge", "topics/alpha", "related", "local-curator"),
+        ("topics/bridge", "topics/beta", "related", "local-curator"),
+        ("topics/conflict", "topics/alpha", "contradicts", "local-curator"),
+    ]
+    store.commit_edges(
+        [
+            {"source_path": src, "target_path": tgt, "link_type": kind, "origin": origin}
+            for src, tgt, kind, origin in edges
+        ]
+    )
+    return store
+
+
+def test_browse_page_renders_link_confidence_tiers_and_contradictions(tmp_path: Path):
+    from wikibricks.browse import route
+
+    store = _graph_store(tmp_path)
+    status_alpha, alpha_html = route(store.database_path, "/page/topics/alpha", {})
+    status_conflict, conflict_html = route(store.database_path, "/page/topics/conflict", {})
+
+    assert status_alpha == 200
+    assert status_conflict == 200
+    # Header navigation includes /graph link
+    assert 'href="/graph"' in alpha_html
+    # Link type and confidence tier chips appear on outgoing and incoming links
+    assert "extends" in alpha_html and "EXTRACTED" in alpha_html
+    assert "cites" in alpha_html and "AMBIGUOUS" in alpha_html
+    assert "INFERRED" in alpha_html
+    # Contradiction callout appears on both sides of a contradicts edge
+    assert "callout" in alpha_html and "contradicts" in alpha_html
+    assert 'href="/page/topics/conflict"' in alpha_html
+    assert "callout" in conflict_html and 'href="/page/topics/alpha"' in conflict_html
+
+
+def test_browse_graph_renders_svg_hubs_bridges_clusters_and_near_duplicates(tmp_path: Path):
+    from wikibricks.browse import route
+
+    store = _graph_store(tmp_path)
+    status, html = route(store.database_path, "/graph", {})
+
+    assert status == 200
+    assert "<svg" in html and "</svg>" in html
+    assert "Graph overview" in html
+    assert "Hub pages" in html and "Alpha Hub" in html
+    assert "Bridge pages" in html and "Bridge Topic" in html
+    assert "Topic clusters" in html and "cohesion" in html
+    assert "Near-duplicate candidates" in html
+    assert 'href="/page/topics/lakebase-sync"' in html
+    assert 'href="/page/topics/lakebase-syncs"' in html
+
+
+def test_browse_graph_falls_back_to_pure_python_svg_without_graphviz(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from wikibricks import browse
+
+    store = _graph_store(tmp_path)
+    monkeypatch.setattr(browse, "_find_dot", lambda: None)
+
+    status, html = browse.route(store.database_path, "/graph", {})
+
+    assert status == 200
+    assert "<svg" in html and "</svg>" in html
+    assert 'href="/page/topics/alpha"' in html
+    assert "Hub pages" in html and "Bridge pages" in html
+
+
+def test_browse_graph_handles_store_with_no_links(tmp_path: Path):
+    from wikibricks.browse import route
+
+    store = SQLiteStore(tmp_path / "empty.db")
+    store.migrate()
+    store.write_page("topics/solo", "Solo", {"summary": "Alone.", "body": "Alone."})
+
+    status, html = route(store.database_path, "/graph", {})
+
+    assert status == 200
+    assert "<svg" in html and "</svg>" in html
+
+

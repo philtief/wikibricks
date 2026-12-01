@@ -289,3 +289,118 @@ def test_postgres_read_page_exposes_links_and_commit_edges_upgrades_confidence(
             "metadata": {"confidence": 1.0, "also_seen": ["mention"]},
         }
     ]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"confidence": -0.1},
+        {"confidence": 1.2},
+        {"confidence": True},
+        {"half_life_days": 0},
+        {"half_life_days": -5},
+        {"verified_at": "invalid-date"},
+    ],
+)
+def test_postgres_write_page_validates_trust_metadata(store: PostgresStore, kwargs: dict):
+    with pytest.raises(ValueError):
+        store.write_page("topics/bad-trust", "Bad Trust", {"summary": "s", "body": "b"}, **kwargs)
+
+
+def test_postgres_read_page_decay_no_decay_and_verification_reset(store: PostgresStore):
+    store.write_page(
+        "topics/pg-decay",
+        "PG Decay",
+        {"summary": "s", "body": "b"},
+        confidence=0.8,
+        half_life_days=30,
+        verified_at="2026-01-01T00:00:00Z",
+    )
+    store.write_page(
+        "topics/pg-evergreen",
+        "PG Evergreen",
+        {"summary": "s", "body": "b"},
+        confidence=0.9,
+        half_life_days=10,
+        verified_at="2025-01-01T00:00:00Z",
+        tags=["evergreen"],
+    )
+
+    at_start = store.read_page("topics/pg-decay", as_of="2026-01-01T00:00:00Z")
+    at_half = store.read_page("topics/pg-decay", as_of="2026-01-31T00:00:00Z")
+    at_double = store.read_page("topics/pg-decay", as_of="2026-03-02T00:00:00Z")
+    evergreen = store.read_page("topics/pg-evergreen", as_of="2026-03-02T00:00:00Z")
+
+    assert at_start is not None and at_half is not None and at_double is not None
+    assert evergreen is not None
+    assert at_start["effective_confidence"] == 0.8
+    assert at_start["stale"] is False
+    assert at_half["effective_confidence"] == 0.4
+    assert at_half["stale"] is True
+    assert at_double["effective_confidence"] == 0.2
+    assert at_double["stale"] is True
+    assert evergreen["effective_confidence"] == 0.9
+    assert evergreen["stale"] is False
+
+    # Updating body without trust kwargs preserves existing trust & verified_at.
+    store.write_page("topics/pg-decay", "PG Decay", {"summary": "s2", "body": "b2"})
+    preserved = store.read_page("topics/pg-decay", as_of="2026-03-02T00:00:00Z")
+    assert preserved is not None
+    assert preserved["verified_at"] == "2026-01-01T00:00:00Z"
+    assert preserved["effective_confidence"] == 0.2
+
+    # Verification reset restores effective confidence.
+    store.write_page(
+        "topics/pg-decay",
+        "PG Decay",
+        {"summary": "s2", "body": "b2"},
+        verified_at="2026-03-02T00:00:00Z",
+    )
+    reset = store.read_page("topics/pg-decay", as_of="2026-03-02T00:00:00Z")
+    assert reset is not None
+    assert reset["confidence"] == 0.8
+    assert reset["age_days"] == 0.0
+    assert reset["effective_confidence"] == 0.8
+    assert reset["stale"] is False
+
+    store.ingest_session(_session([SessionEvent("0", "user", "pg session")]))
+    session_page = store.read_page("omnigent-sessions/u/2026/08/30/conversation-1")
+    assert session_page is not None
+    assert "effective_confidence" not in session_page
+
+
+def test_postgres_search_annotates_and_reranks_by_freshness(store: PostgresStore):
+    store.write_page(
+        "topics/pg-stale",
+        "Pgtrustmarker Reference",
+        {"summary": "pgtrustmarker", "body": ("pgtrustmarker details " * 8).strip()},
+        confidence=1.0,
+        half_life_days=10,
+        verified_at="2026-01-01T00:00:00Z",
+    )
+    store.write_page(
+        "topics/pg-fresh",
+        "Fresh Note",
+        {"summary": "note", "body": "pgtrustmarker appears here"},
+        confidence=1.0,
+        half_life_days=10,
+        verified_at="2026-03-01T00:00:00Z",
+    )
+    store.ingest_session(_session([SessionEvent("0", "user", "pgtrustmarker session")]))
+
+    as_of = "2026-03-02T00:00:00Z"
+    annotated = store.search("pgtrustmarker", num_results=5, as_of=as_of)
+    assert [hit["path"] for hit in annotated[:2]] == ["topics/pg-stale", "topics/pg-fresh"]
+    assert annotated[0]["stale"] is True
+    assert annotated[1]["stale"] is False
+    assert annotated[-1]["page_type"] == "session"
+    assert "effective_confidence" not in annotated[-1]
+
+    reranked = store.search("pgtrustmarker", num_results=5, freshness="rerank", as_of=as_of)
+    assert [hit["path"] for hit in reranked[:2]] == ["topics/pg-fresh", "topics/pg-stale"]
+    assert reranked[-1]["page_type"] == "session"
+    assert "effective_confidence" not in reranked[-1]
+
+    raw = store.search("pgtrustmarker", num_results=5, freshness=None, as_of=as_of)
+    assert [hit["path"] for hit in raw[:2]] == ["topics/pg-stale", "topics/pg-fresh"]
+

@@ -3,7 +3,14 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
+
+from wikibricks.storage.content import (
+    compute_page_trust,
+    parse_iso_timestamp,
+    validate_freshness,
+)
 
 if TYPE_CHECKING:
     from wikibricks.storage.store import PostgresStore
@@ -27,10 +34,24 @@ class SearchRepository:
     def __init__(self, store: PostgresStore) -> None:
         self.store = store
 
-    def query(self, query: str, *, num_results: int = 5) -> list[dict[str, Any]]:
+    def query(
+        self,
+        query: str,
+        *,
+        num_results: int = 5,
+        freshness: str | None = "annotate",
+        as_of: str | None = None,
+    ) -> list[dict[str, Any]]:
+        validate_freshness(freshness)
+        as_of_dt = (
+            parse_iso_timestamp(as_of)
+            if as_of is not None
+            else datetime.now(timezone.utc)
+        )
         if not query.strip():
             return []
         pattern = f"%{query}%"
+        candidate_limit = num_results * 3 if freshness == "rerank" else num_results
         statement = """
             WITH q AS (SELECT websearch_to_tsquery('simple', %s) AS value),
             page_hits AS (
@@ -41,7 +62,9 @@ class SearchRepository:
                            similarity(p.path, %s) * 3.0,
                            similarity(v.title, %s) * 2.0,
                            COALESCE(max(ts_rank_cd(c.search_vector, q.value)), 0.0)
-                       ) AS score
+                       ) AS score,
+                       v.content,
+                       COALESCE(p.updated_at, p.created_at) AS fallback_ts
                 FROM pages p
                 JOIN page_versions v ON v.version_id = p.current_version_id
                 LEFT JOIN page_search_chunks c ON c.version_id = v.version_id
@@ -53,7 +76,8 @@ class SearchRepository:
                     OR c.search_vector @@ q.value
                   )
                 GROUP BY p.page_id, p.path, v.title, v.page_type,
-                         v.content_text, v.tags, v.version
+                         v.content_text, v.tags, v.version, v.content,
+                         p.updated_at, p.created_at
             ),
             session_hits AS (
                 SELECT s.session_id AS id, s.page_path AS path, s.title,
@@ -65,7 +89,9 @@ class SearchRepository:
                            similarity(s.page_path, %s) * 3.0,
                            similarity(s.title, %s) * 2.0,
                            COALESCE(max(ts_rank_cd(c.search_vector, q.value)), 0.0)
-                       ) AS score
+                       ) AS score,
+                       NULL::jsonb AS content,
+                       NULL::timestamptz AS fallback_ts
                 FROM sessions s
                 JOIN session_events e
                   ON e.session_id = s.session_id AND e.active
@@ -95,13 +121,16 @@ class SearchRepository:
                              ) - 0.25
                              ELSE 0.0
                            END
-                       ) AS score
+                       ) AS score,
+                       a.content,
+                       a.imported_at AS fallback_ts
                 FROM archive_pages a CROSS JOIN q
                 WHERE a.path ILIKE %s
                    OR a.title ILIKE %s
                    OR to_tsvector('simple', a.content_text) @@ q.value
             )
-            SELECT id, path, title, page_type, content_text, tags, version, score
+            SELECT id, path, title, page_type, content_text, tags, version, score,
+                   content, fallback_ts
             FROM (
                 SELECT hits.*, row_number() OVER (
                     PARTITION BY (page_type = 'session')
@@ -133,26 +162,40 @@ class SearchRepository:
             query,
             pattern,
             pattern,
-            num_results,
+            candidate_limit,
         )
         with self.store.connection() as conn:
             rows = conn.execute(statement, params).fetchall()
-        hits = [
-            {
+        tokens = re.findall(r"[\w-]+", query, flags=re.UNICODE)
+        hits: list[dict[str, Any]] = []
+        for row in rows:
+            tags = list(row[5] or [])
+            hit: dict[str, Any] = {
                 "page_id": str(row[0]) if row[0] is not None else None,
                 "path": row[1],
                 "title": row[2],
                 "page_type": row[3],
-                "snippet": _snippet(
-                    row[4],
-                    re.findall(r"[\w-]+", query, flags=re.UNICODE),
-                ),
-                "tags": list(row[5] or []),
+                "snippet": _snippet(row[4], tokens),
+                "tags": tags,
                 "version": row[6],
                 "score": float(row[7]),
             }
-            for row in rows
-        ]
+            if row[3] != "session" and freshness in {"annotate", "rerank"}:
+                trust = compute_page_trust(
+                    row[8] if isinstance(row[8], dict) else {},
+                    row[9] or as_of_dt,
+                    tags=tags,
+                    as_of=as_of_dt,
+                )
+                hit.update(trust)
+                if freshness == "rerank":
+                    hit["score"] = float(hit["score"] * trust["effective_confidence"])
+            hits.append(hit)
+        if freshness == "rerank":
+            curated = [hit for hit in hits if hit["page_type"] != "session"]
+            sessions = [hit for hit in hits if hit["page_type"] == "session"]
+            curated.sort(key=lambda hit: (-hit["score"], hit["path"]))
+            hits = curated + sessions
         return select_hits(hits, num_results)
 
 

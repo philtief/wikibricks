@@ -158,3 +158,48 @@ def test_materialize_index_includes_graph_highlights_when_links_exist(tmp_path: 
     # Calling again with identical graph is idempotent (no new version).
     client.materialize_index()
     assert len(client.history("_meta/index")) == 1
+
+
+def test_wiki_client_trust_metadata_write_pages_read_and_search(tmp_path: Path):
+    client = WikiClient(tmp_path / "trust.db")
+    client.write_pages(
+        [
+            {
+                "path": "topics/stale-client",
+                "title": "Clienttrust",
+                "content": {
+                    "summary": "clienttrust",
+                    "body": ("clienttrust spec " * 10).strip(),
+                },
+                "confidence": 1.0,
+                "half_life_days": 15,
+                "verified_at": "2026-01-01T00:00:00Z",
+            },
+            {
+                "path": "topics/fresh-client",
+                "title": "Fresh Clienttrust Note",
+                "content": {"summary": "note", "body": "clienttrust note"},
+                "confidence": 0.9,
+                "half_life_days": 15,
+                "verified_at": "2026-02-28T00:00:00Z",
+            },
+        ]
+    )
+
+    as_of = "2026-03-02T00:00:00Z"
+    stale_page = client.read_page("topics/stale-client", as_of=as_of)
+    fresh_page = client.read_page("topics/fresh-client", as_of=as_of)
+    assert stale_page is not None and fresh_page is not None
+    assert stale_page["stale"] is True
+    assert stale_page["effective_confidence"] == 0.0625
+    assert fresh_page["stale"] is False
+    assert fresh_page["confidence"] == 0.9
+
+    annotated = client.search("clienttrust", num_results=5, as_of=as_of)
+    assert [hit["path"] for hit in annotated] == ["topics/stale-client", "topics/fresh-client"]
+    assert annotated[0]["stale"] is True
+    assert annotated[1]["stale"] is False
+
+    reranked = client.search("clienttrust", num_results=5, freshness="rerank", as_of=as_of)
+    assert [hit["path"] for hit in reranked] == ["topics/fresh-client", "topics/stale-client"]
+

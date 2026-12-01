@@ -564,3 +564,107 @@ def test_sqlite_curate_reports_graph_analytics_and_prioritizes_hubs_in_undigeste
     undigested_paths = [item["path"] for item in result["undigested_pages"]]
     assert undigested_paths[-1] == "topics/isolated"
     assert set(undigested_paths[:2]) == {"topics/hub", "topics/bridge"}
+
+
+def test_sqlite_curate_reports_stale_pages(tmp_path: Path):
+    database_path = tmp_path / "stale_curate.db"
+    store = SQLiteStore(database_path)
+    store.migrate()
+    store.write_page(
+        "topics/stale",
+        "Stale Fact",
+        {"summary": "s", "body": "b"},
+        confidence=1.0,
+        half_life_days=30,
+        verified_at="2026-01-01T00:00:00Z",
+    )
+    store.write_page(
+        "topics/fresh",
+        "Fresh Fact",
+        {"summary": "s", "body": "b"},
+        confidence=1.0,
+        half_life_days=30,
+        verified_at="2026-02-25T00:00:00Z",
+    )
+    store.write_page(
+        "topics/evergreen",
+        "Evergreen Fact",
+        {"summary": "s", "body": "b"},
+        confidence=1.0,
+        half_life_days=10,
+        verified_at="2025-01-01T00:00:00Z",
+        tags=["evergreen"],
+    )
+    store.write_page(
+        "topics/low-conf",
+        "Low Confidence",
+        {"summary": "s", "body": "b"},
+        confidence=0.4,
+        verified_at="2026-03-01T00:00:00Z",
+    )
+
+    as_of = "2026-03-02T00:00:00Z"
+    result = curate_database(database_path, as_of=as_of)
+
+    assert result["stale_pages"] == [
+        {
+            "path": "topics/stale",
+            "title": "Stale Fact",
+            "effective_confidence": 0.25,
+            "verified_at": "2026-01-01T00:00:00Z",
+            "age_days": 60.0,
+        },
+        {
+            "path": "topics/low-conf",
+            "title": "Low Confidence",
+            "effective_confidence": 0.4,
+            "verified_at": "2026-03-01T00:00:00Z",
+            "age_days": 1.0,
+        },
+    ]
+
+    strict = curate_database(database_path, min_confidence=0.95, as_of=as_of)
+    assert [item["path"] for item in strict["stale_pages"]] == [
+        "topics/stale",
+        "topics/low-conf",
+        "topics/fresh",
+    ]
+
+    with pytest.raises(ValueError):
+        curate_database(database_path, min_confidence=1.5)
+    with pytest.raises(ValueError):
+        curate_database(database_path, as_of="not-a-timestamp")
+
+
+def test_postgres_curate_reports_stale_pages(postgres_url: str):
+    store = PostgresStore(postgres_url)
+    store.migrate()
+    store.clear_all()
+    store.write_page(
+        "topics/pg-stale",
+        "PG Stale",
+        {"summary": "s", "body": "b"},
+        confidence=1.0,
+        half_life_days=30,
+        verified_at="2026-01-01T00:00:00Z",
+    )
+    store.write_page(
+        "topics/pg-fresh",
+        "PG Fresh",
+        {"summary": "s", "body": "b"},
+        confidence=1.0,
+        half_life_days=30,
+        verified_at="2026-02-28T00:00:00Z",
+    )
+
+    result = curate_database(postgres_url, as_of="2026-03-02T00:00:00Z")
+    assert result["stale_pages"] == [
+        {
+            "path": "topics/pg-stale",
+            "title": "PG Stale",
+            "effective_confidence": 0.25,
+            "verified_at": "2026-01-01T00:00:00Z",
+            "age_days": 60.0,
+        }
+    ]
+

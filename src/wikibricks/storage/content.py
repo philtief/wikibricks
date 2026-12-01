@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator
+import math
+from collections.abc import Iterable, Iterator
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
@@ -12,6 +14,8 @@ if TYPE_CHECKING:
     from psycopg import Connection
 
 MAX_SEARCH_CHUNK_BYTES = 64 * 1024
+NO_DECAY_TAGS = frozenset({"no-decay", "evergreen"})
+VALID_FRESHNESS_MODES = frozenset({None, "annotate", "rerank"})
 
 
 def canonical_hash(value: Any) -> str:
@@ -153,6 +157,185 @@ def merge_edge_confidence(
     else:
         merged.pop("also_seen", None)
     return winner_origin, merged
+
+
+def parse_iso_timestamp(value: str | datetime) -> datetime:
+    """Parse an ISO-8601 timestamp string or datetime into a UTC-aware datetime."""
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise ValueError("timestamp must be a non-empty ISO-8601 string")
+        parsed = datetime.fromisoformat(text)
+    else:
+        raise ValueError("timestamp must be an ISO-8601 string or datetime")
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def validate_freshness(freshness: str | None) -> str | None:
+    if freshness not in VALID_FRESHNESS_MODES:
+        raise ValueError(
+            f"freshness must be 'annotate', 'rerank', or None; got {freshness!r}"
+        )
+    return freshness
+
+
+def validate_trust_metadata(
+    *,
+    confidence: Any = None,
+    verified_at: Any = None,
+    half_life_days: Any = None,
+) -> tuple[float | None, str | None, float | None]:
+    """Validate optional page trust metadata."""
+    validated_confidence: float | None = None
+    if confidence is not None:
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+            raise ValueError("confidence must be a float between 0.0 and 1.0")
+        conf_val = float(confidence)
+        if not math.isfinite(conf_val) or not (0.0 <= conf_val <= 1.0):
+            raise ValueError("confidence must be between 0.0 and 1.0")
+        validated_confidence = conf_val
+
+    validated_half_life: float | None = None
+    if half_life_days is not None:
+        if isinstance(half_life_days, bool) or not isinstance(half_life_days, (int, float)):
+            raise ValueError("half_life_days must be a positive number")
+        hl_val = float(half_life_days)
+        if not math.isfinite(hl_val) or hl_val <= 0.0:
+            raise ValueError("half_life_days must be greater than 0")
+        validated_half_life = hl_val
+
+    validated_verified_at: str | None = None
+    if verified_at is not None:
+        if not isinstance(verified_at, str) or not verified_at.strip():
+            raise ValueError("verified_at must be a valid ISO-8601 timestamp string")
+        parse_iso_timestamp(verified_at)
+        validated_verified_at = verified_at.strip()
+
+    return validated_confidence, validated_verified_at, validated_half_life
+
+
+def apply_page_trust(
+    content: dict[str, Any],
+    *,
+    existing_content: dict[str, Any] | None = None,
+    confidence: float | None = None,
+    verified_at: str | None = None,
+    half_life_days: float | None = None,
+    write_timestamp: str,
+) -> dict[str, Any]:
+    """Return a copy of content with validated and merged trust metadata."""
+    merged = dict(content)
+    effective_conf = confidence if confidence is not None else merged.get("confidence")
+    effective_ver = verified_at if verified_at is not None else merged.get("verified_at")
+    effective_hl = (
+        half_life_days if half_life_days is not None else merged.get("half_life_days")
+    )
+    val_conf, val_ver, val_hl = validate_trust_metadata(
+        confidence=effective_conf,
+        verified_at=effective_ver,
+        half_life_days=effective_hl,
+    )
+
+    prev = existing_content if isinstance(existing_content, dict) else {}
+    explicit_conf = confidence is not None or (
+        "confidence" in content and content["confidence"] is not None
+    )
+    explicit_hl = half_life_days is not None or (
+        "half_life_days" in content and content["half_life_days"] is not None
+    )
+    explicit_hl_clear = half_life_days is None and (
+        "half_life_days" in content and content["half_life_days"] is None
+    )
+
+    if val_conf is not None:
+        merged["confidence"] = val_conf
+    elif prev.get("confidence") is not None:
+        merged["confidence"] = prev["confidence"]
+    else:
+        merged.pop("confidence", None)
+
+    if val_hl is not None:
+        merged["half_life_days"] = val_hl
+    elif explicit_hl_clear:
+        merged.pop("half_life_days", None)
+    elif prev.get("half_life_days") is not None:
+        merged["half_life_days"] = prev["half_life_days"]
+    else:
+        merged.pop("half_life_days", None)
+
+    if val_ver is not None:
+        merged["verified_at"] = val_ver
+    elif explicit_conf or explicit_hl:
+        merged["verified_at"] = write_timestamp
+    elif prev.get("verified_at") is not None:
+        merged["verified_at"] = prev["verified_at"]
+    else:
+        merged.pop("verified_at", None)
+
+    return merged
+
+
+def compute_page_trust(
+    content: dict[str, Any] | None,
+    fallback_timestamp: str | datetime,
+    *,
+    tags: Iterable[str] | None = None,
+    as_of: str | datetime | None = None,
+    stale_threshold: float = 0.5,
+) -> dict[str, Any]:
+    """Compute deterministic read-time confidence and staleness for a curated page."""
+    payload = content if isinstance(content, dict) else {}
+    raw_conf = payload.get("confidence")
+    confidence = 1.0 if raw_conf is None else float(raw_conf)
+
+    raw_verified = payload.get("verified_at")
+    if raw_verified:
+        verified_at = str(raw_verified)
+    elif isinstance(fallback_timestamp, datetime):
+        ts = (
+            fallback_timestamp
+            if fallback_timestamp.tzinfo is not None
+            else fallback_timestamp.replace(tzinfo=timezone.utc)
+        )
+        verified_at = ts.isoformat()
+    else:
+        verified_at = str(fallback_timestamp)
+
+    tag_set = {str(tag).strip().lower() for tag in (tags or ())}
+    if tag_set & NO_DECAY_TAGS:
+        half_life_days: float | None = None
+    else:
+        raw_hl = payload.get("half_life_days")
+        half_life_days = float(raw_hl) if raw_hl is not None else None
+
+    verified_dt = parse_iso_timestamp(verified_at)
+    as_of_dt = (
+        datetime.now(timezone.utc)
+        if as_of is None
+        else parse_iso_timestamp(as_of)
+    )
+    age_days = round(
+        max(0.0, (as_of_dt - verified_dt).total_seconds() / 86400.0),
+        4,
+    )
+    if half_life_days is None:
+        effective_confidence = round(confidence, 4)
+    else:
+        effective_confidence = round(
+            confidence * (2.0 ** (-age_days / float(half_life_days))),
+            4,
+        )
+    return {
+        "confidence": confidence,
+        "effective_confidence": effective_confidence,
+        "verified_at": verified_at,
+        "age_days": age_days,
+        "stale": bool(effective_confidence < stale_threshold),
+    }
 
 
 def insert_search_chunks(
