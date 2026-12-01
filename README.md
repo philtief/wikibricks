@@ -200,13 +200,24 @@ The MCP server exposes one fixed contract to Omnigent and direct clients:
 
 Tool names and schemas do not change between harnesses.
 
-### Knowledge graph and confidence
+### Knowledge graph and confidence (Graphify)
 
-Typed edges carry confidence tiers (`EXTRACTED`, `INFERRED`, `AMBIGUOUS`).
-Repeated writes upgrade edge confidence rather than downgrading it and keep
-secondary origins in `also_seen`. Pages support optional `confidence`,
-`verified_at`, and `half_life_days` metadata; reads compute
-`effective_confidence` and `stale` dynamically without rewriting stored pages.
+Knowledge-graph recall, edge confidence tiers, and deterministic topology
+analytics follow patterns from
+[Graphify](https://github.com/Graphify-Labs/graphify), implemented in the
+standard library over SQLite without adding AST or graph dependencies:
+
+- Typed edges carry confidence tiers (`EXTRACTED`, `INFERRED`, `AMBIGUOUS`).
+  Repeated writes upgrade edge confidence rather than downgrading it and keep
+  secondary origins in `also_seen`.
+- `graph_neighbors` traverses up to three hops in either direction and caps
+  high-degree hubs so transit nodes do not fan out into the whole wiki.
+- `wikibricks curate` computes weighted label-propagation communities, degree
+  hubs, Brandes betweenness bridges, and character-shingle near-duplicate
+  candidates with numeric/version guards.
+- Pages support optional `confidence`, `verified_at`, and `half_life_days`
+  metadata; reads compute `effective_confidence` and `stale` dynamically without
+  rewriting stored pages.
 
 ## Background maintenance
 

@@ -2,19 +2,20 @@
 
 ## 0.18.0 - 2026-12-01
 
-- Graph-aware recall and maintenance: `wiki_read_full` returns `outgoing_links`
-  and `incoming_links` with link type, origin, and confidence metadata.
-  `graph_neighbors` supports bounded bidirectional traversal with hub capping.
-  `wiki_search` expands 1-hop graph links when direct matches are sparse and
-  flags active conflicts with `contradicted_by`. Edge writes upgrade confidence
-  tiers (`EXTRACTED`, `INFERRED`, `AMBIGUOUS`) without downgrading existing
-  links and keep secondary origins in `also_seen`. `wikibricks curate` computes
-  communities, hub pages, Brandes betweenness bridges, and shingle-based
-  near-duplicate candidates, and `_meta/index` includes graph highlights.
-  `wikibricks browse` adds `/graph` with an inline SVG overview (Graphviz when
-  available, pure-Python SVG fallback otherwise), hubs, bridges, topic clusters,
-  and near-duplicates, while page views display link confidence tiers and a
-  contradiction callout.
+- Graphify-inspired recall and maintenance
+  ([Graphify](https://github.com/Graphify-Labs/graphify)): `wiki_read_full`
+  returns `outgoing_links` and `incoming_links` with link type, origin, and
+  confidence metadata. `graph_neighbors` supports bounded bidirectional
+  traversal with hub capping. `wiki_search` expands 1-hop graph links when
+  direct matches are sparse and flags active conflicts with `contradicted_by`.
+  Edge writes upgrade confidence tiers (`EXTRACTED`, `INFERRED`, `AMBIGUOUS`)
+  without downgrading existing links and keep secondary origins in `also_seen`.
+  `wikibricks curate` computes communities, hub pages, Brandes betweenness
+  bridges, and shingle-based near-duplicate candidates, and `_meta/index`
+  includes graph highlights. `wikibricks browse` adds `/graph` with an inline
+  SVG overview (Graphviz when available, pure-Python SVG fallback otherwise),
+  hubs, bridges, topic clusters, and near-duplicates, while page views display
+  link confidence tiers and a contradiction callout.
 - Age-aware page confidence: pages support `confidence`, `verified_at`, and
   `half_life_days` metadata. Read paths compute `effective_confidence` and
   `stale` dynamically without rewriting stored versions, and `wikibricks curate`
