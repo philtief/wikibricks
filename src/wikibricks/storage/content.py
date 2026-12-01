@@ -167,6 +167,8 @@ def parse_iso_timestamp(value: str | datetime) -> datetime:
         text = value.strip()
         if not text:
             raise ValueError("timestamp must be a non-empty ISO-8601 string")
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
         parsed = datetime.fromisoformat(text)
     else:
         raise ValueError("timestamp must be an ISO-8601 string or datetime")

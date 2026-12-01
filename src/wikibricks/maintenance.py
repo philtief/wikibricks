@@ -104,7 +104,7 @@ def capture_status(conn: Any) -> dict[str, Any]:
     if newest is None:
         return {"capture": {"last_session_at": None, "age_hours": None}, "capture_stale": True}
     if not isinstance(newest, datetime):
-        newest = datetime.fromisoformat(str(newest))
+        newest = datetime.fromisoformat(str(newest).replace("Z", "+00:00"))
     if newest.tzinfo is None:
         newest = newest.replace(tzinfo=timezone.utc)
     age_hours = max(0.0, (datetime.now(timezone.utc) - newest).total_seconds() / 3600)
