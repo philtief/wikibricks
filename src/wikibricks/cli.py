@@ -12,7 +12,7 @@ from uuid import UUID
 from wikibricks.adapters.jsonl import iter_jsonl_sessions
 from wikibricks.adapters.meeting_notes import iter_note_files, note_to_session
 from wikibricks.adapters.omnigent_export import export_to_session
-from wikibricks.omnigent_server import export_session, list_sessions, resolve_token
+from wikibricks.omnigent_server import export_session, list_project_names, list_sessions, resolve_token
 from wikibricks.storage.sqlite_store import SQLiteStore
 from wikibricks.storage.targets import is_postgres_target
 
@@ -131,6 +131,7 @@ def import_omnigent_server(
         export_fn=export_session,
         token_fn=resolve_token,
         convert_fn=export_to_session,
+        project_names_fn=list_project_names,
     )
 
 
@@ -392,6 +393,12 @@ def _command_init(args: argparse.Namespace) -> int:
     return 0
 
 
+_RESTART_NOTE = (
+    "Running WikiBricks MCP servers keep the old version until their client "
+    "restarts or reconnects them."
+)
+
+
 def _command_install(args: argparse.Namespace) -> int:
     from wikibricks.maintenance import initialize_database
     from wikibricks.omnigent_install import install_integrations, install_omnigent
@@ -402,7 +409,7 @@ def _command_install(args: argparse.Namespace) -> int:
         if args.install_target == "omnigent"
         else install_integrations()
     )
-    _print_json(result)
+    _print_json({**result, "restart_note": _RESTART_NOTE})
     return 0
 
 

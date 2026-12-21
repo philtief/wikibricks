@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import socket
 import sqlite3
@@ -27,6 +28,9 @@ from wikibricks.omnigent_server import (
     export_session as default_export_session,
 )
 from wikibricks.omnigent_server import (
+    list_project_names as default_list_project_names,
+)
+from wikibricks.omnigent_server import (
     list_sessions as default_list_sessions,
 )
 from wikibricks.omnigent_server import (
@@ -35,7 +39,10 @@ from wikibricks.omnigent_server import (
 from wikibricks.omnigent_server import (
     resolve_token as default_resolve_token,
 )
+from wikibricks.projects import sync_omnigent_project_names
 from wikibricks.storage.sqlite_store import SQLiteStore
+
+_LOGGER = logging.getLogger(__name__)
 
 LEASE_CAPTURE_LOCAL = "wikibricks:capture:local"
 LEASE_CAPTURE_OMNIGENT_SERVER = "wikibricks:capture:omnigent-server"
@@ -435,6 +442,26 @@ def import_local_omnigent_db(
         return _run()
 
 
+def _sync_project_names(
+    store: Any,
+    server: str,
+    token_fn: Callable[[], str],
+    lister: Callable[..., dict[str, str]] | None,
+    **kwargs: Any,
+) -> dict[str, str]:
+    """Fetch and store Omnigent project names once; a failure only logs a warning."""
+    if lister is None:
+        return {}
+    try:
+        names = lister(server, token_fn(), **kwargs)
+        sync_omnigent_project_names(store, server, names)
+        return dict(names)
+    except Exception as exc:
+        category, _, _ = classify_capture_error(exc)
+        _LOGGER.warning("WikiBricks Omnigent project names unavailable (%s)", category)
+        return {}
+
+
 def import_omnigent_server_manual(
     store: Any,
     *,
@@ -448,6 +475,7 @@ def import_omnigent_server_manual(
     export_fn: Callable[..., list[str]] | None = None,
     token_fn: Callable[[str], str] | None = None,
     convert_fn: Callable[..., Any] | None = None,
+    project_names_fn: Callable[..., dict[str, str]] | None = None,
 ) -> dict[str, int]:
     """Manual Omnigent server import keeping existing CLI semantics and shared lease."""
     current_time = time.time() if now is None else now
@@ -470,6 +498,8 @@ def import_omnigent_server_manual(
                 raise
             token = resolver(profile)
             listed_sessions = lister(server, token)
+        project_names = _sync_project_names(store, server, lambda: token, project_names_fn)
+        convert_extra = {"project_names": project_names} if project_names else {}
         since_epoch = int(current_time - since_days * 86400) if since_days else None
         cursor = (int(saved.get("updated_at") or 0), str(saved.get("id") or ""))
 
@@ -495,6 +525,7 @@ def import_omnigent_server_manual(
                     user_id=user_id,
                     server=server,
                     list_metadata=session,
+                    **convert_extra,
                 )
                 if record is None:
                     result["skipped"] += 1
@@ -600,6 +631,7 @@ def capture_omnigent_server_tick(
     export_fn: Callable[..., list[str]] | None = None,
     token_fn: Callable[..., str] | None = None,
     opener: Callable[..., Any] = urllib.request.urlopen,
+    list_projects_fn: Callable[..., dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Run one bounded incremental Omnigent server capture tick with saved continuation & backoff."""
     if not config.capture_omnigent_server_enabled:
@@ -640,6 +672,8 @@ def capture_omnigent_server_tick(
     lister = list_bounded_fn or default_list_sessions_bounded
     exporter = export_fn or default_export_session
     resolver = token_fn or default_resolve_token
+    # Project names come from the real server only; injected listers (tests) opt in explicitly.
+    names_lister = list_projects_fn or (default_list_project_names if list_bounded_fn is None else None)
 
     lease_ttl = max(300, max_seconds * 2)
     with source_lease(store, LEASE_CAPTURE_OMNIGENT_SERVER, ttl_seconds=lease_ttl, now=current_time) as acquired:
@@ -797,6 +831,18 @@ def capture_omnigent_server_tick(
                 "errors": 1,
             }
 
+        # Project names: one bounded fetch per run; failures never fail the tick.
+        project_names: dict[str, str] = {}
+        if names_lister is not None and time.monotonic() < deadline:
+            project_names = _sync_project_names(
+                store,
+                server,
+                _resolve_token_safe,
+                names_lister,
+                timeout_seconds=req_timeout,
+                opener=opener,
+            )
+
         # 3. Export phase (bounded by max_exports and deadline).
         ordered_pending = sorted(pending_by_id.values(), key=_session_key)
         imported = 0
@@ -820,6 +866,7 @@ def capture_omnigent_server_tick(
                     user_id=user_id,
                     server=server,
                     list_metadata=session,
+                    project_names=project_names,
                 )
                 if record is None:
                     skipped += 1

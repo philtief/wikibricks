@@ -51,6 +51,16 @@
   with interactive confirmation and concurrent-edit conflict protection.
   Updated `/review` and `_meta/curation-review` to separate ready proposals from
   stale or conflicting groups and emit single-group CLI commands only.
+- Pre-release fixes from a real-store install: running MCP servers keep the
+  packaged defaults they started with and answer tool calls with a restart
+  notice after an upgrade, and `wikibricks install` prints a `restart_note`.
+  The README capture example now loads, and a test checks every README config
+  example. The Today view skips the SQLite integrity scan, `/health` runs it only
+  on request (`/health?integrity=1`), and Today builds the project catalog once.
+  Omnigent project names come from the server's project list, with
+  `Omnigent project <id prefix>` as fallback. `doctor` counts client sessions
+  across runtime names, and its note matches the count. The curator router
+  rejects a topic route when the session text never mentions the target.
 
 ## 0.18.0 - 2026-12-01
 

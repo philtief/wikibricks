@@ -650,3 +650,69 @@ def test_focused_graph_edge_dates_freshness_renderers_parity_and_cycles(
     st_h, html_h = browse.route(db, "/graph", {"project": ["proj-x"], "harness": ["cursor-native"]})
     assert st_h == 200
     assert "Cursor Native Session" in html_h
+
+
+def _traced_sql(monkeypatch) -> list[str]:
+    import sqlite3
+
+    statements: list[str] = []
+    real_connect = sqlite3.connect
+
+    def traced_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", traced_connect)
+    return statements
+
+
+def _has_integrity_sql(statements: list[str]) -> bool:
+    return any("quick_check" in s.lower() or "integrity_check" in s.lower() for s in statements)
+
+
+def test_today_and_health_skip_integrity_check_unless_requested(tmp_path: Path, monkeypatch):
+    from wikibricks.browse import route
+
+    db = tmp_path / "fast.db"
+    SQLiteStore(db).migrate()
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    statements = _traced_sql(monkeypatch)
+    status, today_html = route(db, "/", {})
+    assert status == 200
+    assert not _has_integrity_sql(statements)
+
+    status, health_html = route(db, "/health", {})
+    assert status == 200
+    assert not _has_integrity_sql(statements)
+    assert "not checked" in health_html.lower()
+    assert 'href="/health?integrity=1"' in health_html
+    assert "<script" not in health_html.lower()
+
+    status, checked_html = route(db, "/health", {"integrity": ["1"]})
+    assert status == 200
+    assert _has_integrity_sql(statements)
+    assert "not checked" not in checked_html.lower()
+    assert 'href="/health?integrity=1"' not in checked_html
+
+
+def test_today_builds_project_catalog_once(tmp_path: Path, monkeypatch):
+    from wikibricks import projects as projects_module
+    from wikibricks.browse import route
+
+    db = tmp_path / "catalog.db"
+    SQLiteStore(db).migrate()
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    calls: list[int] = []
+    real_build = projects_module._build_catalog
+
+    def counting_build(*args, **kwargs):
+        calls.append(1)
+        return real_build(*args, **kwargs)
+
+    monkeypatch.setattr(projects_module, "_build_catalog", counting_build)
+    status, _html = route(db, "/", {})
+    assert status == 200
+    assert len(calls) == 1

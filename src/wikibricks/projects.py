@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +22,9 @@ from wikibricks.curation.backlog import (
 from wikibricks.storage.content import validate_page_path
 
 VALID_PROJECT_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+
+
+OMNIGENT_LABEL_SOURCE = "omnigent_server"
 
 
 def _now() -> str:
@@ -344,6 +347,54 @@ def register_project(
     )
 
 
+def sync_omnigent_project_names(
+    store: Any,
+    server: str,
+    names: Mapping[str, str],
+) -> int:
+    """Store real Omnigent project names as labels; return how many rows were written.
+
+    Rows use the same opaque key the resolver derives, so project keys never change. A project the
+    user registered (or renamed) themselves, or one registered under another key, is left alone.
+    """
+    norm_server = normalize_server_url(server)
+    if not norm_server:
+        return 0
+    with store.connection() as conn:
+        existing = conn.execute(
+            "SELECT project_key, label, omnigent_server, omnigent_project_id, metadata FROM projects"
+        ).fetchall()
+    by_id: dict[str, list[tuple[str, str, dict[str, Any]]]] = {}
+    for key, label, row_server, row_id, raw_meta in existing:
+        if row_id and normalize_server_url(row_server) == norm_server:
+            by_id.setdefault(str(row_id), []).append((str(key), str(label), _parse_json(raw_meta)))
+
+    written = 0
+    for project_id, name in names.items():
+        clean_id = str(project_id).strip()
+        clean_name = str(name).strip()
+        if not clean_id or not clean_name:
+            continue
+        og_key = omnigent_project_key(norm_server, clean_id)
+        rows = by_id.get(clean_id, [])
+        if any(
+            key != og_key or meta.get("label_source") != OMNIGENT_LABEL_SOURCE for key, _l, meta in rows
+        ):
+            continue
+        if any(label == clean_name for _k, label, _m in rows):
+            continue
+        register_project(
+            store,
+            project_key=og_key,
+            label=clean_name,
+            omnigent_server=norm_server,
+            omnigent_project_id=clean_id,
+            metadata={"label_source": OMNIGENT_LABEL_SOURCE},
+        )
+        written += 1
+    return written
+
+
 def move_session_project(
     store: Any,
     session_id: str,
@@ -479,6 +530,7 @@ def _build_catalog(
     configured_ws_map: dict[str, str] = {}
     omnigent_map: dict[tuple[str, str], str] = {}
     topic_map: dict[str, str] = {}
+    omnigent_names: dict[tuple[str, str], str] = {}
 
     # 1. Config project mappings
     if loaded is not None and getattr(loaded, "projects", None):
@@ -517,6 +569,13 @@ def _build_catalog(
         for row in rows:
             key = validate_project_key(str(row[0]))
             meta = _parse_json(row[6])
+            if meta.get("label_source") == OMNIGENT_LABEL_SOURCE:
+                # Name synced from the Omnigent server: only labels sessions that reference the
+                # project, so it neither adds empty projects nor displaces a user mapping.
+                stored_server = normalize_server_url(row[3])
+                if stored_server and row[4]:
+                    omnigent_names[(stored_server, str(row[4]).strip())] = str(row[1])
+                continue
             workspaces = []
             norm_root = normalize_workspace_path(row[5], home=effective_home)
             if norm_root:
@@ -675,7 +734,11 @@ def _build_catalog(
             omnigent_map[(norm_server, raw_og_id)] = og_key
             og_info = ProjectInfo(
                 project_key=og_key,
-                label=og_name or raw_og_id,
+                label=(
+                    omnigent_names.get((norm_server, raw_og_id))
+                    or og_name
+                    or f"Omnigent project {raw_og_id[:8]}"
+                ),
                 omnigent_server=norm_server,
                 omnigent_project_id=raw_og_id,
                 source="omnigent",
@@ -1124,15 +1187,28 @@ def resolve_project(
     return _resolved_from_info(winner_info, reason=winner_reason)
 
 
+def build_project_catalog(
+    conn: Any,
+    *,
+    config: WikiBricksConfig | None = None,
+    generic: Iterable[str] | None = None,
+    home: Path | None = None,
+) -> _ProjectCatalog:
+    """Build the project catalog once so callers can pass it to several list/map helpers."""
+    return _build_catalog(conn, config=config, generic=generic, home=home)
+
+
 def list_projects(
     conn: Any,
     *,
     config: WikiBricksConfig | None = None,
     generic: Iterable[str] | None = None,
     home: Path | None = None,
+    catalog: _ProjectCatalog | None = None,
 ) -> list[ProjectInfo]:
     """Return all known projects sorted deterministically by project_key."""
-    catalog = _build_catalog(conn, config=config, generic=generic, home=home)
+    if catalog is None:
+        catalog = _build_catalog(conn, config=config, generic=generic, home=home)
     return sorted(catalog.projects.values(), key=lambda item: item.project_key)
 
 
@@ -1142,9 +1218,11 @@ def session_project_map(
     config: WikiBricksConfig | None = None,
     generic: Iterable[str] | None = None,
     home: Path | None = None,
+    catalog: _ProjectCatalog | None = None,
 ) -> dict[str, ProjectResolution]:
     """Return the resolved project status for every stored session."""
-    catalog = _build_catalog(conn, config=config, generic=generic, home=home)
+    if catalog is None:
+        catalog = _build_catalog(conn, config=config, generic=generic, home=home)
     return dict(catalog.session_resolutions)
 
 
@@ -1154,9 +1232,11 @@ def list_unfiled_sessions(
     config: WikiBricksConfig | None = None,
     generic: Iterable[str] | None = None,
     home: Path | None = None,
+    catalog: _ProjectCatalog | None = None,
 ) -> list[dict[str, Any]]:
     """Return unknown, unfiled, and ambiguous sessions so users can inspect or route them."""
-    catalog = _build_catalog(conn, config=config, generic=generic, home=home)
+    if catalog is None:
+        catalog = _build_catalog(conn, config=config, generic=generic, home=home)
     if not _table_exists(conn, "sessions"):
         return []
     rows = conn.execute(

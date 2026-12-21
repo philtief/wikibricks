@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 from typing import Any
 
@@ -99,8 +99,13 @@ def export_to_session(
     user_id: str,
     server: str,
     list_metadata: dict[str, Any] | None = None,
+    project_names: Mapping[str, str] | None = None,
 ) -> SessionRecord | None:
-    """Convert one export, or return ``None`` for a non-capturable session."""
+    """Convert one export, or return ``None`` for a non-capturable session.
+
+    ``project_names`` maps Omnigent project IDs to names; it fills in the name only when the
+    export and list metadata do not carry one.
+    """
     metadata: dict[str, Any] | None = None
     items: list[dict[str, Any]] = []
     for line in lines:
@@ -131,6 +136,8 @@ def export_to_session(
     list_proj_id, list_proj_name = _extract_project_fields(list_metadata)
     project_id = meta_proj_id or list_proj_id
     project_name = meta_proj_name or list_proj_name
+    if project_id and not project_name and project_names:
+        project_name = project_names.get(project_id)
 
     session_metadata: dict[str, Any] = {
         "title": metadata.get("title"),

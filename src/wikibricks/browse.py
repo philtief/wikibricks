@@ -414,7 +414,7 @@ def _nav_pending_count(store: _ReadOnlyStore) -> int:
 
 def _today(store: _ReadOnlyStore, *, database_path: str | Path) -> str:
     data = today_dashboard_data(store)
-    doctor = build_doctor_report(database_path)
+    doctor = build_doctor_report(database_path, integrity=False)
     pending_groups = int(data["review"]["pending_groups"])
     pending_conflicts = int(data["review"]["pending_conflicts"])
 
@@ -951,8 +951,8 @@ def _timeline(store: _ReadOnlyStore, query: dict[str, list[str]]) -> str:
     return _layout("Timeline", body, active_nav="timeline", pending_review=pending)
 
 
-def _health(database_path: str | Path) -> str:
-    report = build_doctor_report(database_path)
+def _health(database_path: str | Path, *, check_integrity: bool = False) -> str:
+    report = build_doctor_report(database_path, integrity=check_integrity)
     pending_groups = int(report["review"]["pending_groups"])
     db = report["database"]
     clients = report["clients"]
@@ -962,11 +962,21 @@ def _health(database_path: str | Path) -> str:
     rev = report["review"]
     tools = report["optional_tools"]
 
+    if db.get("integrity") == "not_checked":
+        integrity_html = (
+            '<p class="meta">Integrity: not checked (a full scan can take seconds on a large store). '
+            '<a href="/health?integrity=1">Run integrity check</a></p>'
+        )
+    elif db.get("integrity"):
+        integrity_html = f'<p class="meta">Integrity: {escape(str(db["integrity"]))}</p>'
+    else:
+        integrity_html = ""
     db_html = (
         '<div class="card">'
         f"<p>{_status_badge(db['status'])} Backend: <strong>{escape(db['backend'])}</strong> · "
         f"Accessible: {escape(str(db['accessible']))} · "
         f"Migrations: {db['schema_migrations']}/{db['expected_migrations']}</p>"
+        + integrity_html
         + (f"<p class=\"meta\">Remedy: {escape(db['remedy'])}</p>" if db.get("remedy") else "")
         + "</div>"
     )
@@ -2125,7 +2135,7 @@ def _graph(store: _ReadOnlyStore, query: dict[str, list[str]] | None = None) -> 
 def route(database_path: str | Path, path: str, query: dict[str, list[str]]) -> tuple[int, str]:
     """Return the status and HTML for one read-only GET request."""
     if path == "/health":
-        return 200, _health(database_path)
+        return 200, _health(database_path, check_integrity="1" in query.get("integrity", []))
     store = _ReadOnlyStore(database_path)
     if path == "/":
         return 200, _today(store, database_path=database_path)

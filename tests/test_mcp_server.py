@@ -289,3 +289,86 @@ def test_call_tool_runs_in_worker_thread(tmp_path: Path, monkeypatch: pytest.Mon
         assert call_threads[0] != loop_thread
 
     asyncio.run(exercise())
+
+
+def test_tool_call_reports_an_upgrade_without_touching_database_or_config(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from wikibricks import mcp_server
+
+    now = [1000.0]
+    installed = ["0.18.0"]
+    monkeypatch.setattr(mcp_server, "_monotonic", lambda: now[0])
+    monkeypatch.setattr(mcp_server, "_installed_version", lambda: installed[0])
+    monkeypatch.setattr(mcp_server, "_GUARD", {})
+    mcp_server._start_version_guard()
+    monkeypatch.setattr(
+        mcp_server,
+        "_build_tools",
+        lambda: pytest.fail("the database must not be opened after an upgrade"),
+    )
+    monkeypatch.setattr(
+        "wikibricks.config.load_config",
+        lambda *a, **k: pytest.fail("config must not be loaded after an upgrade"),
+    )
+    tools = {"wiki_search": lambda query: ["ok"]}
+
+    installed[0] = "0.19.0"
+    now[0] += 29
+    before_interval = format_tool_response("wiki_search", {"query": "x"}, tools)
+    now[0] += 2
+    text = format_tool_response("wiki_search", {"query": "x"}, None)
+
+    assert json.loads(before_interval) == ["ok"]
+    assert text == (
+        "WikiBricks was upgraded from 0.18.0 to 0.19.0 while this MCP server was running. "
+        "Restart it: reconnect the wikibricks MCP server (for example /mcp) or restart the client."
+    )
+
+
+def test_version_guard_rereads_at_most_every_thirty_seconds(monkeypatch: pytest.MonkeyPatch):
+    from wikibricks import mcp_server
+
+    now = [0.0]
+    reads: list[str] = []
+
+    def installed() -> str:
+        reads.append("read")
+        return "0.18.0"
+
+    monkeypatch.setattr(mcp_server, "_monotonic", lambda: now[0])
+    monkeypatch.setattr(mcp_server, "_installed_version", installed)
+    monkeypatch.setattr(mcp_server, "_GUARD", {})
+    mcp_server._start_version_guard()
+    for _ in range(5):
+        now[0] += 5
+        assert mcp_server._upgrade_message() is None
+    now[0] += 6
+    assert mcp_server._upgrade_message() is None
+
+    assert len(reads) == 2
+
+
+def test_version_guard_is_silent_when_the_version_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from wikibricks import mcp_server
+
+    now = [0.0]
+    installed: list[str | None] = [None]
+    monkeypatch.setattr(mcp_server, "_monotonic", lambda: now[0])
+    monkeypatch.setattr(mcp_server, "_installed_version", lambda: installed[0])
+    monkeypatch.setattr(mcp_server, "_GUARD", {})
+    mcp_server._start_version_guard()
+    now[0] += 60
+    assert mcp_server._upgrade_message() is None
+
+    installed[0] = "0.19.0"
+    now[0] += 60
+    assert mcp_server._upgrade_message() is None
+
+    monkeypatch.setattr(mcp_server, "_GUARD", {})
+    mcp_server._start_version_guard()
+    installed[0] = None
+    now[0] += 60
+    assert mcp_server._upgrade_message() is None

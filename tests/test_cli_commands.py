@@ -423,7 +423,9 @@ def test_install_uses_selected_installer(
 
     assert len(calls) == 1
     assert calls[0] == ("default" if not install_target else "omnigent")
-    assert result == {"configured": "clients"}
+    assert result["configured"] == "clients"
+    assert "keep the old version" in result["restart_note"]
+    assert set(result) == {"configured", "restart_note"}
 
 
 def test_cli_handoff_resume_parity_warnings_and_concurrency(

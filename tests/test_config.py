@@ -169,3 +169,44 @@ def test_capture_config_defaults_disabled_and_requires_explicit_identity(tmp_pat
     assert enabled.capture_local_enabled is True
     assert enabled.capture_omnigent_server_enabled is True
     assert enabled.capture_omnigent_server_profile == "og-prof"
+
+
+def test_packaged_defaults_are_read_once_per_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import wikibricks.config as config_module
+
+    monkeypatch.setattr(config_module, "_DEFAULTS_CACHE", None, raising=False)
+    first = load_config(home=tmp_path, environ={})
+
+    class ReplacedDefaults:
+        def joinpath(self, *_names: str) -> "ReplacedDefaults":
+            return self
+
+        def read_text(self, encoding: str = "utf-8") -> str:
+            return "version: 1\nnew_top_level_key: true\n"
+
+    monkeypatch.setattr(config_module, "files", lambda _package: ReplacedDefaults())
+
+    second = load_config(home=tmp_path, environ={})
+
+    assert second == first
+
+
+def test_load_config_returns_an_independent_copy_of_the_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import wikibricks.config as config_module
+
+    monkeypatch.setattr(config_module, "_DEFAULTS_CACHE", None, raising=False)
+    home = tmp_path / "home"
+    user = home / ".wikibricks" / "config.yml"
+    user.parent.mkdir(parents=True)
+    user.write_text("curation:\n  generic_workspaces: [scratch]\nsearch:\n  default_results: 9\n")
+    load_config(home=home, environ={})
+    user.unlink()
+
+    config = load_config(home=home, environ={})
+
+    assert config.search_default_results != 9
+    assert "scratch" not in config.curation_generic_workspaces

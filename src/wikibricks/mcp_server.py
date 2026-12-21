@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from contextlib import suppress
+from importlib import metadata
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +15,47 @@ from wikibricks.resources import get_server_instructions, get_tool_schemas
 
 _LOGGER = logging.getLogger(__name__)
 _TOOL_CACHE: dict[str, dict[str, Any]] = {}
+_VERSION_RECHECK_SECONDS = 30
+# started: version at process start; current/checked_at: the latest re-read.
+_GUARD: dict[str, Any] = {}
+
+
+def _monotonic() -> float:
+    return time.monotonic()
+
+
+def _installed_version() -> str | None:
+    try:
+        return metadata.version("wikibricks")
+    except Exception:
+        return None
+
+
+def _start_version_guard() -> None:
+    version = _installed_version()
+    _GUARD.update(started=version, current=version, checked_at=_monotonic())
+
+
+def _upgrade_message() -> str | None:
+    """Return the restart notice once the installed version differs from the running one."""
+    started = _GUARD.get("started")
+    if started is None:
+        return None
+    now = _monotonic()
+    if now - _GUARD["checked_at"] >= _VERSION_RECHECK_SECONDS:
+        _GUARD["current"] = _installed_version()
+        _GUARD["checked_at"] = now
+    current = _GUARD["current"]
+    if current is None or current == started:
+        return None
+    return (
+        f"WikiBricks was upgraded from {started} to {current} while this MCP server was "
+        "running. Restart it: reconnect the wikibricks MCP server (for example /mcp) "
+        "or restart the client."
+    )
+
+
+_start_version_guard()
 
 
 def _build_tools() -> dict[str, Any]:
@@ -133,6 +176,9 @@ def format_tool_response(
     arguments: dict[str, Any],
     tools: dict[str, Any] | None = None,
 ) -> str:
+    notice = _upgrade_message()
+    if notice is not None:
+        return notice
     try:
         result = dispatch_tool(name, arguments, tools)
     except Exception as exc:

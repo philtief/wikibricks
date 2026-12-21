@@ -37,6 +37,18 @@ _CLIENT_CONFIG_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("hermes", "yaml", ".hermes/config.yaml", "mcp_servers"),
 )
 
+# Session runtimes (metadata.omnigent_harness, else sessions.harness) that count as each client.
+_CLIENT_RUNTIMES: dict[str, tuple[str, ...]] = {
+    "claude": ("claude", "claude-native", "claude-sdk", "claude-native-ui"),
+    "codex": ("codex", "codex-native", "codex-native-ui"),
+    "cursor": ("cursor", "cursor-native"),
+}
+
+
+def _observed_sessions(name: str, sessions_by_runtime: Mapping[str, Any]) -> int:
+    runtimes = _CLIENT_RUNTIMES.get(name, (name,))
+    return sum(int((sessions_by_runtime.get(r) or {}).get("session_count", 0)) for r in runtimes)
+
 
 def _installed_version() -> str:
     try:
@@ -102,8 +114,14 @@ def _read_sync_state(conn: Any, *, is_pg: bool) -> dict[str, dict[str, Any]]:
     return result
 
 
-def _inspect_database_sqlite(db_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Inspect a SQLite database strictly read-only without creating or migrating it."""
+def _inspect_database_sqlite(
+    db_path: Path, *, integrity: bool = True
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Inspect a SQLite database strictly read-only without creating or migrating it.
+
+    ``integrity=False`` skips the full-file ``PRAGMA quick_check`` (seconds on a multi-GB store)
+    and reports ``integrity: not_checked`` instead of claiming ``ok``.
+    """
     if not db_path.exists():
         return (
             {
@@ -126,8 +144,13 @@ def _inspect_database_sqlite(db_path: Path) -> tuple[dict[str, Any], dict[str, A
         conn = sqlite3.connect(uri, uri=True, timeout=0.5)
         conn.execute("PRAGMA query_only=ON")
         conn.execute("PRAGMA busy_timeout=500")
-        quick = conn.execute("PRAGMA quick_check").fetchone()
-        integrity_ok = bool(quick and quick[0] == "ok")
+        if integrity:
+            quick = conn.execute("PRAGMA quick_check").fetchone()
+            integrity_ok = bool(quick and quick[0] == "ok")
+            integrity_state = "ok" if integrity_ok else "failed"
+        else:
+            integrity_ok = True
+            integrity_state = "not_checked"
 
         migrations: list[str] = []
         if _sqlite_table_exists(conn, "schema_migrations"):
@@ -145,7 +168,7 @@ def _inspect_database_sqlite(db_path: Path) -> tuple[dict[str, Any], dict[str, A
                 "backend": "sqlite",
                 "exists": True,
                 "accessible": True,
-                "integrity": "failed",
+                "integrity": integrity_state,
                 "schema_migrations": len(migrations),
                 "expected_migrations": _EXPECTED_SQLITE_MIGRATIONS,
                 "latest_migration": migrations[-1] if migrations else None,
@@ -160,7 +183,7 @@ def _inspect_database_sqlite(db_path: Path) -> tuple[dict[str, Any], dict[str, A
                 "backend": "sqlite",
                 "exists": True,
                 "accessible": True,
-                "integrity": "ok",
+                "integrity": integrity_state,
                 "schema_migrations": len(migrations),
                 "expected_migrations": _EXPECTED_SQLITE_MIGRATIONS,
                 "latest_migration": migrations[-1] if migrations else None,
@@ -176,7 +199,7 @@ def _inspect_database_sqlite(db_path: Path) -> tuple[dict[str, Any], dict[str, A
             "backend": "sqlite",
             "exists": True,
             "accessible": True,
-            "integrity": "ok",
+            "integrity": integrity_state,
             "schema_migrations": len(migrations),
             "expected_migrations": _EXPECTED_SQLITE_MIGRATIONS,
             "latest_migration": migrations[-1] if migrations else None,
@@ -230,7 +253,9 @@ def _inspect_database_sqlite(db_path: Path) -> tuple[dict[str, Any], dict[str, A
             conn.close()
 
 
-def _inspect_database_postgres(database_url: str) -> tuple[dict[str, Any], dict[str, Any]]:
+def _inspect_database_postgres(
+    database_url: str, *, integrity: bool = True
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """Inspect a PostgreSQL store strictly read-only without running migrations."""
     try:
         import psycopg
@@ -269,7 +294,7 @@ def _inspect_database_postgres(database_url: str) -> tuple[dict[str, Any], dict[
                     "backend": "postgres",
                     "exists": True,
                     "accessible": True,
-                    "integrity": "ok",
+                    "integrity": "ok" if integrity else "not_checked",
                     "schema_migrations": len(migrations),
                     "expected_migrations": _EXPECTED_POSTGRES_MIGRATIONS,
                     "latest_migration": migrations[-1] if migrations else None,
@@ -486,13 +511,14 @@ def _inspect_client_configs(
                 if has_wb:
                     configured = True
                     any_configured = True
-                    if total_tool_events > 0 or name in sessions_by_runtime:
-                        client_status = "ok"
-                        note = "Configured in client MCP file; local WikiBricks activity has been observed."
+                    observed = _observed_sessions(name, sessions_by_runtime)
+                    client_status = "ok" if total_tool_events > 0 or observed > 0 else "unknown"
+                    if observed > 0:
+                        noun = "session" if observed == 1 else "sessions"
+                        note = f"Configured; {observed} {noun} observed."
                     else:
-                        client_status = "unknown"
                         note = (
-                            "Configured in client MCP file, no tool activity observed yet "
+                            "Configured; no sessions observed yet "
                             "(lack of recorded events does not prove non-use or live connection)."
                         )
                 else:
@@ -521,9 +547,7 @@ def _inspect_client_configs(
         clients[name] = {
             "status": client_status,
             "configured": configured,
-            "observed_sessions": int(
-                (sessions_by_runtime.get(name) or {}).get("session_count", 0)
-            ),
+            "observed_sessions": _observed_sessions(name, sessions_by_runtime),
             "note": note,
             "remedy": remedy,
         }
@@ -537,25 +561,26 @@ def _inspect_client_configs(
             clients[name] = {
                 "status": "disabled",
                 "configured": False,
-                "observed_sessions": int(
-                    (sessions_by_runtime.get(name) or {}).get("session_count", 0)
-                ),
+                "observed_sessions": _observed_sessions(name, sessions_by_runtime),
                 "note": "Optional client not installed.",
                 "remedy": None,
             }
         else:
             any_configured = True
+            observed = _observed_sessions(name, sessions_by_runtime)
+            if observed > 0:
+                noun = "session" if observed == 1 else "sessions"
+                note = f"Configured via install manifest; {observed} {noun} observed."
+            else:
+                note = (
+                    "Configured via install manifest; no sessions observed yet "
+                    "(lack of recorded events does not prove non-use)."
+                )
             clients[name] = {
-                "status": "ok" if total_tool_events > 0 else "unknown",
+                "status": "ok" if total_tool_events > 0 or observed > 0 else "unknown",
                 "configured": True,
-                "observed_sessions": int(
-                    (sessions_by_runtime.get(name) or {}).get("session_count", 0)
-                ),
-                "note": (
-                    "Recorded in install manifest; lack of recorded events does not prove non-use."
-                    if total_tool_events == 0
-                    else "Configured via install manifest; local tool activity observed."
-                ),
+                "observed_sessions": observed,
+                "note": note,
                 "remedy": None,
             }
 
@@ -699,8 +724,13 @@ def build_doctor_report(
     home: Path | None = None,
     which: Callable[[str], str | None] | None = None,
     now: float | None = None,
+    integrity: bool = True,
 ) -> dict[str, Any]:
-    """Build the shared read-only, offline health report for CLI and browser."""
+    """Build the shared read-only, offline health report for CLI and browser.
+
+    ``integrity=False`` skips the SQLite integrity scan; the database then reports
+    ``integrity: not_checked`` without affecting overall status.
+    """
     current_time = now if now is not None else datetime.now(timezone.utc).timestamp()
     generated_at = datetime.fromtimestamp(current_time, tz=timezone.utc).isoformat()
     resolved_home = (home or Path.home()).expanduser().resolve()
@@ -716,9 +746,9 @@ def build_doctor_report(
     resolved_target = target if target is not None else (active_config.database_url or active_config.database_path)
 
     if is_postgres_target(resolved_target):
-        db_section, metrics = _inspect_database_postgres(str(resolved_target))
+        db_section, metrics = _inspect_database_postgres(str(resolved_target), integrity=integrity)
     else:
-        db_section, metrics = _inspect_database_sqlite(Path(resolved_target))
+        db_section, metrics = _inspect_database_sqlite(Path(resolved_target), integrity=integrity)
 
     sync_state = metrics.get("sync_state", {})
     total_tool_events = int(metrics.get("total_tool_events", 0))

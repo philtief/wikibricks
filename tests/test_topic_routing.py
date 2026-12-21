@@ -316,6 +316,7 @@ def test_route_sessions_writes_model_routes_and_builds_backlog(tmp_path: Path):
         "to_none": 1,
         "new_topics": ["topics/unity-gateway"],
         "invalid": 0,
+        "rejected_unsupported": 0,
         "error": None,
     }
     assert calls[0][0].startswith("# Route sessions to wiki topics")
@@ -417,6 +418,7 @@ def test_route_sessions_routes_empty_session_without_chat(tmp_path: Path):
         "to_none": 1,
         "new_topics": [],
         "invalid": 0,
+        "rejected_unsupported": 0,
         "error": None,
     }
     with store.connection() as conn:
@@ -516,7 +518,7 @@ def test_run_curator_since_days_widens_the_routing_window(tmp_path: Path):
     # A backfilled meeting note is older than the default window and would never route.
     store = _store(tmp_path)
     now = datetime.now(timezone.utc)
-    old = _ingest(store, "old-meeting", "", (now - timedelta(days=12)).isoformat())
+    old = _ingest(store, "acme-old-meeting", "", (now - timedelta(days=12)).isoformat())
 
     def chat(prompt: str, request: dict[str, Any], _schema: dict[str, Any]) -> dict[str, Any]:
         if prompt.startswith("# Route sessions"):
@@ -933,3 +935,155 @@ def test_project_resolver_keeps_same_basename_repos_and_servers_distinct(
         assert res_moved.status == "resolved"
         assert res_moved.project_key != og_a.project_key
         assert res_moved.label == "Moved API"
+
+
+def _transcript_session(store: SQLiteStore, external_id: str, text: str) -> str:
+    store.ingest_session(
+        SessionRecord(
+            harness="test-harness",
+            external_id=external_id,
+            user_id="user",
+            workspace=str(HOME / "code"),
+            updated_at=_timestamp(1),
+            events=[SessionEvent("0", "user", text)],
+        )
+    )
+    with store.connection(write=True) as conn:
+        return conn.execute(
+            "SELECT session_id FROM sessions WHERE external_id = ?", (external_id,)
+        ).fetchone()[0]
+
+
+def _route_one(store: SQLiteStore, session_id: str, page_path: str | None) -> dict[str, Any]:
+    def chat(_prompt: str, _request: dict[str, Any], _schema: dict[str, Any]) -> dict[str, Any]:
+        return {"routes": [{"session_id": session_id, "page_path": page_path, "reason": "r"}]}
+
+    return route_sessions(store, chat, since=_timestamp(2))
+
+
+def _stored_routes(store: SQLiteStore) -> list[tuple[str, str | None]]:
+    with store.connection() as conn:
+        return [
+            tuple(row)
+            for row in conn.execute("SELECT session_id, page_path FROM session_topics")
+        ]
+
+
+def test_route_sessions_rejects_a_route_the_session_text_does_not_support(tmp_path: Path):
+    store = _store(tmp_path)
+    store.write_page("topics/wikibricks", "WikiBricks", {"summary": "s", "body": "b"})
+    session_id = _transcript_session(
+        store, "acme-call", "Meeting with Acme about their data platform rollout. " * 30
+    )
+
+    result = _route_one(store, session_id, "topics/wikibricks")
+
+    assert result["routed"] == 0
+    assert result["rejected_unsupported"] == 1
+    assert result["invalid"] == 0
+    assert result["new_topics"] == []
+    assert _stored_routes(store) == []
+
+
+def test_route_sessions_accepts_a_route_supported_beyond_the_excerpt(tmp_path: Path):
+    store = _store(tmp_path)
+    store.write_page("topics/acme-gbg", "Acme GBG", {"summary": "s", "body": "b"})
+    # The model sees only the first 600 characters; the check reads the full text.
+    session_id = _transcript_session(store, "gbg-call", ("filler line\n" * 100) + "the gbg rollout")
+
+    result = _route_one(store, session_id, "topics/acme-gbg")
+
+    assert result["routed"] == 1
+    assert result["rejected_unsupported"] == 0
+    assert _stored_routes(store) == [(session_id, "topics/acme-gbg")]
+
+
+def test_route_sessions_support_check_is_case_insensitive(tmp_path: Path):
+    store = _store(tmp_path)
+    store.write_page("topics/acme-gbg", "Acme GBG", {"summary": "s", "body": "b"})
+    session_id = _transcript_session(store, "shout", "STATUS OF THE GBG WORK")
+
+    result = _route_one(store, session_id, "topics/acme-gbg")
+
+    assert result["routed"] == 1
+    assert result["rejected_unsupported"] == 0
+
+
+def test_route_sessions_null_route_is_never_rejected(tmp_path: Path):
+    store = _store(tmp_path)
+    session_id = _transcript_session(store, "chat", "Unrelated small talk")
+
+    result = _route_one(store, session_id, None)
+
+    assert result["routed"] == 1
+    assert result["to_none"] == 1
+    assert result["rejected_unsupported"] == 0
+    assert _stored_routes(store) == [(session_id, None)]
+
+
+def test_route_sessions_accepts_a_target_with_only_stopword_tokens(tmp_path: Path):
+    store = _store(tmp_path)
+    store.write_page("topics/code-review", "Code Review", {"summary": "s", "body": "b"})
+    store.write_page("topics/meeting-notes", "Meeting Notes", {"summary": "s", "body": "b"})
+    first = _transcript_session(store, "first", "nothing relevant here")
+    second = _transcript_session(store, "second", "nothing relevant here either")
+
+    def chat(_prompt: str, _request: dict[str, Any], _schema: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "routes": [
+                {"session_id": first, "page_path": "topics/code-review", "reason": "r"},
+                {"session_id": second, "page_path": "topics/meeting-notes", "reason": "r"},
+            ]
+        }
+
+    result = route_sessions(store, chat, since=_timestamp(2))
+
+    assert result["routed"] == 2
+    assert result["rejected_unsupported"] == 0
+
+
+def test_route_sessions_applies_the_support_check_to_new_topics(tmp_path: Path):
+    store = _store(tmp_path)
+    unsupported = _transcript_session(store, "other", "Planning the offsite for next spring")
+    supported = _transcript_session(store, "gbg", "Kickoff for the Acme gbg migration")
+
+    def chat(_prompt: str, _request: dict[str, Any], _schema: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "routes": [
+                {"session_id": unsupported, "page_path": "topics/acme-gbg", "reason": "r"},
+                {"session_id": supported, "page_path": "topics/acme-gbg", "reason": "r"},
+            ]
+        }
+
+    result = route_sessions(store, chat, since=_timestamp(2))
+
+    assert result["routed"] == 1
+    assert result["rejected_unsupported"] == 1
+    assert result["new_topics"] == ["topics/acme-gbg"]
+    assert _stored_routes(store) == [(supported, "topics/acme-gbg")]
+
+
+def test_route_sessions_counts_the_session_title_as_support(tmp_path: Path):
+    store = _store(tmp_path)
+    store.write_page("topics/acme-gbg", "Acme GBG", {"summary": "s", "body": "b"})
+    # Meeting transcripts often name the topic only in the title, never in the spoken text.
+    store.ingest_session(
+        SessionRecord(
+            harness="test-harness",
+            external_id="titled-call",
+            user_id="user",
+            workspace=str(HOME / "code"),
+            updated_at=_timestamp(1),
+            events=[SessionEvent("0", "user", "We walked through the backlog items. " * 20)],
+            metadata={"title": "GBG backlog refinement"},
+        )
+    )
+    with store.connection() as conn:
+        session_id = conn.execute(
+            "SELECT session_id FROM sessions WHERE external_id = 'titled-call'"
+        ).fetchone()[0]
+
+    result = _route_one(store, session_id, "topics/acme-gbg")
+
+    assert result["routed"] == 1
+    assert result["rejected_unsupported"] == 0

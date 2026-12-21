@@ -10,6 +10,7 @@ from typing import Any
 
 from wikibricks.continuity import build_resume_briefing, is_checkpoint_path, parse_checkpoint_markdown
 from wikibricks.projects import (
+    build_project_catalog,
     list_projects,
     list_unfiled_sessions,
     project_membership,
@@ -211,8 +212,9 @@ def pending_review_summary(conn: sqlite3.Connection) -> dict[str, Any]:
 
 def list_projects_summary(conn: sqlite3.Connection) -> dict[str, Any]:
     """Return resolved projects with bounded counts and latest handoff metadata plus unfiled sessions."""
-    projects = list_projects(conn)
-    unfiled = list_unfiled_sessions(conn)
+    catalog = build_project_catalog(conn)
+    projects = list_projects(conn, catalog=catalog)
+    unfiled = list_unfiled_sessions(conn, catalog=catalog)
 
     # Fetch all active handoff checkpoints in ONE bounded query.
     handoff_rows = conn.execute(
@@ -241,7 +243,7 @@ def list_projects_summary(conn: sqlite3.Connection) -> dict[str, Any]:
     # Fetch project session stats in one pass via session_project_map (no transcript loading).
     from wikibricks.projects import session_project_map
 
-    sess_map = session_project_map(conn)
+    sess_map = session_project_map(conn, catalog=catalog)
     sess_rows = conn.execute(
         "SELECT session_id, harness, agent, COALESCE(source_updated_at, started_at, updated_at), metadata "
         "FROM sessions"

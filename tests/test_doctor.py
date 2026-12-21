@@ -271,3 +271,161 @@ def test_cli_doctor_exit_codes_and_check_compatibility(
     check_payload = json.loads(capsys.readouterr().out)
     assert check_payload["ok"] is True
     assert "integrity" in check_payload
+
+
+def _capture_sql(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record every SQL statement executed on sqlite connections opened from now on."""
+    statements: list[str] = []
+    real_connect = sqlite3.connect
+
+    def traced_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", traced_connect)
+    return statements
+
+
+def _integrity_statements(statements: list[str]) -> list[str]:
+    return [s for s in statements if "quick_check" in s.lower() or "integrity_check" in s.lower()]
+
+
+def test_doctor_integrity_false_skips_check_and_reports_not_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    db = tmp_path / "memory.db"
+    SQLiteStore(db).migrate()
+    home = tmp_path / "home"
+    home.mkdir()
+    cfg = load_config(home=home, environ={"WIKIBRICKS_DATABASE_PATH": str(db)})
+
+    statements = _capture_sql(monkeypatch)
+    report = build_doctor_report(db, config=cfg, home=home, which=lambda _: None, integrity=False)
+
+    assert statements, "doctor should still have queried the database"
+    assert _integrity_statements(statements) == []
+    assert report["database"]["integrity"] == "not_checked"
+    assert report["database"]["status"] == "ok"
+    assert report["usable_local"] is True
+    assert report["overall_status"] != "error"
+    assert report["exit_code"] == 0
+
+
+def test_doctor_checks_integrity_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    db = tmp_path / "memory.db"
+    SQLiteStore(db).migrate()
+    home = tmp_path / "home"
+    home.mkdir()
+    cfg = load_config(home=home, environ={"WIKIBRICKS_DATABASE_PATH": str(db)})
+
+    statements = _capture_sql(monkeypatch)
+    report = build_doctor_report(db, config=cfg, home=home, which=lambda _: None)
+
+    assert _integrity_statements(statements)
+    assert report["database"]["integrity"] == "ok"
+
+
+def test_cli_doctor_still_runs_integrity_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    db = tmp_path / "memory.db"
+    SQLiteStore(db).migrate()
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    statements = _capture_sql(monkeypatch)
+    code = cli_module.main(["--database-path", str(db), "doctor", "--json"])
+
+    assert code in (0, 1)
+    assert _integrity_statements(statements)
+    assert json.loads(capsys.readouterr().out)["database"]["integrity"] == "ok"
+
+
+def _ingest_runtime_session(store: SQLiteStore, external_id: str, *, harness: str, runtime: str | None):
+    store.ingest_session(
+        SessionRecord(
+            harness=harness,
+            external_id=external_id,
+            user_id="dev",
+            events=[SessionEvent(external_id="1", kind="user", content="Acme planning")],
+            metadata={"omnigent_harness": runtime} if runtime else {},
+        )
+    )
+
+
+def test_doctor_client_observed_sessions_map_runtimes_and_note_matches_count(tmp_path: Path):
+    db = tmp_path / "memory.db"
+    store = SQLiteStore(db)
+    store.migrate()
+    home = tmp_path / "home"
+    (home / ".cursor").mkdir(parents=True)
+    wb_entry = json.dumps({"mcpServers": {"wikibricks": {"command": "/tools/wikibricks-mcp"}}})
+    (home / ".cursor" / "mcp.json").write_text(wb_entry, encoding="utf-8")
+    (home / ".claude.json").write_text(wb_entry, encoding="utf-8")
+    (home / ".kimi").mkdir()
+    (home / ".kimi" / "mcp.json").write_text(wb_entry, encoding="utf-8")
+
+    for i, runtime in enumerate(["claude-native", "claude-native", "claude-sdk", "claude-native-ui"]):
+        _ingest_runtime_session(store, f"c{i}", harness="omnigent", runtime=runtime)
+    _ingest_runtime_session(store, "cur-a", harness="omnigent", runtime="cursor-native")
+    _ingest_runtime_session(store, "cur-b", harness="cursor", runtime=None)
+    _ingest_runtime_session(store, "x1", harness="omnigent", runtime="codex-native")
+
+    cfg = load_config(home=home, environ={"WIKIBRICKS_DATABASE_PATH": str(db)})
+    clients = build_doctor_report(db, config=cfg, home=home, which=lambda _: None)["clients"]["clients"]
+
+    assert clients["claude"]["observed_sessions"] == 4
+    assert clients["claude"]["note"] == "Configured; 4 sessions observed."
+    assert clients["cursor"]["observed_sessions"] == 2
+    assert clients["cursor"]["note"] == "Configured; 2 sessions observed."
+    # kimi has no matching runtime: count is 0 and the note says so instead of claiming activity.
+    assert clients["kimi"]["observed_sessions"] == 0
+    assert clients["kimi"]["note"].startswith("Configured; no sessions observed yet")
+    assert "activity has been observed" not in clients["kimi"]["note"]
+
+
+def test_doctor_client_note_singular_and_zero_with_global_tool_events(tmp_path: Path):
+    db = tmp_path / "memory.db"
+    store = SQLiteStore(db)
+    store.migrate()
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"wikibricks": {"command": "/tools/wikibricks-mcp"}}}),
+        encoding="utf-8",
+    )
+    WikiClient(db).search("Acme")  # tool events exist, but no client sessions
+    cfg = load_config(home=home, environ={"WIKIBRICKS_DATABASE_PATH": str(db)})
+
+    zero = build_doctor_report(db, config=cfg, home=home, which=lambda _: None)["clients"]["clients"]["claude"]
+    assert zero["observed_sessions"] == 0
+    assert zero["note"].startswith("Configured; no sessions observed yet")
+
+    _ingest_runtime_session(store, "c1", harness="omnigent", runtime="claude-native")
+    one = build_doctor_report(db, config=cfg, home=home, which=lambda _: None)["clients"]["clients"]["claude"]
+    assert one["observed_sessions"] == 1
+    assert one["note"] == "Configured; 1 session observed."
+
+
+def test_doctor_manifest_client_note_matches_count(tmp_path: Path):
+    db = tmp_path / "memory.db"
+    store = SQLiteStore(db)
+    store.migrate()
+    home = tmp_path / "home"
+    (home / ".wikibricks").mkdir(parents=True)
+    (home / ".wikibricks" / "omnigent-install.json").write_text(
+        json.dumps({"harnesses": {"codex": "configured", "pi": "configured"}}),
+        encoding="utf-8",
+    )
+    WikiClient(db).search("Acme")  # tool events exist, so the old note claimed activity
+    _ingest_runtime_session(store, "x1", harness="omnigent", runtime="codex-native")
+    _ingest_runtime_session(store, "x2", harness="omnigent", runtime="codex-native")
+    cfg = load_config(home=home, environ={"WIKIBRICKS_DATABASE_PATH": str(db)})
+
+    clients = build_doctor_report(db, config=cfg, home=home, which=lambda _: None)["clients"]["clients"]
+
+    assert clients["codex"]["observed_sessions"] == 2
+    assert clients["codex"]["note"] == "Configured via install manifest; 2 sessions observed."
+    assert clients["pi"]["observed_sessions"] == 0
+    assert clients["pi"]["note"].startswith("Configured via install manifest; no sessions observed yet")
+    assert "activity observed" not in clients["pi"]["note"]

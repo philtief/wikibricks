@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -96,6 +97,22 @@ class WikiBricksConfig:
     def __post_init__(self) -> None:
         if self.projects is None:
             object.__setattr__(self, "projects", {})
+
+
+# Read once per process: an upgrade replaces the file on disk, and a running process
+# with the old key whitelist must keep the defaults it was built for.
+_DEFAULTS_CACHE: dict[str, Any] | None = None
+
+
+def _packaged_defaults() -> dict[str, Any]:
+    global _DEFAULTS_CACHE
+    if _DEFAULTS_CACHE is None:
+        defaults = files("wikibricks.config").joinpath("defaults.yml")
+        value = yaml.safe_load(defaults.read_text(encoding="utf-8"))
+        if not isinstance(value, dict):
+            raise RuntimeError("packaged defaults.yml must contain a mapping")
+        _DEFAULTS_CACHE = value
+    return copy.deepcopy(_DEFAULTS_CACHE)
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
@@ -263,10 +280,7 @@ def load_config(
     environ: Mapping[str, str] | None = None,
 ) -> WikiBricksConfig:
     active_environment = os.environ if environ is None else environ
-    defaults = files("wikibricks.config").joinpath("defaults.yml")
-    value = yaml.safe_load(defaults.read_text(encoding="utf-8"))
-    if not isinstance(value, dict):
-        raise RuntimeError("packaged defaults.yml must contain a mapping")
+    value = _packaged_defaults()
 
     user_home = Path(home) if home is not None else Path.home()
     user_path = user_home / ".wikibricks" / "config.yml"

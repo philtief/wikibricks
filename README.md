@@ -85,6 +85,15 @@ shared memory skill, and detects supported clients on `PATH`. If Omnigent is
 absent, it configures only the clients it finds. This is enough for a machine
 that has only Codex or only Claude Code.
 
+### Upgrade
+
+To upgrade, rerun the install command with the new release URL and `--force`,
+then run `wikibricks install` again. Running MCP servers keep the old version in
+memory until they restart, so restart or reconnect your MCP clients afterwards.
+A server that detects the upgrade answers tool calls with a restart notice. Add
+new configuration keys only after the old servers have stopped, because an old
+server rejects keys it does not know.
+
 ### Claude Code without Omnigent
 
 You do not need Omnigent to use WikiBricks. If Claude Code is your only agent
@@ -306,16 +315,18 @@ to disable it again):
 
 ```yaml
 capture:
+  interval_seconds: 300
   local:
-    enabled: true
-    interval_seconds: 300
-    max_sessions_per_tick: 20
-  omnigent_server:
     enabled: false
-    interval_seconds: 300
-    max_sessions_per_tick: 20
-    max_list_pages: 5
+  omnigent_server:
+    enabled: true
+    server: https://example.cloud.databricks.com/api/2.0/omnigent
+    profile: my-profile
+    user_id: alex
 ```
+
+`enabled: true` requires `user_id`. The `omnigent_server` source also requires
+`server` and `profile`.
 
 `wikibricks backup` builds SQLite backups in a temporary file first and omits
 derived search data. A file ending in `.gz` is gzip-compressed. Restore detects

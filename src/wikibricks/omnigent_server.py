@@ -178,6 +178,42 @@ def list_sessions(
     return result.sessions
 
 
+def list_project_names(
+    server: str,
+    token: str,
+    *,
+    max_pages: int = 5,
+    limit: int = 100,
+    timeout_seconds: int = 15,
+    opener: Callable[..., Any] = urllib.request.urlopen,
+) -> dict[str, str]:
+    """Return ``{project_id: name}`` from at most ``max_pages`` pages of ``GET /v1/projects``."""
+    names: dict[str, str] = {}
+    after: str | None = None
+    for _ in range(max(1, max_pages)):
+        parameters: dict[str, str] = {"limit": str(limit)}
+        if after is not None:
+            parameters["after"] = after
+        request = urllib.request.Request(
+            f"{server.rstrip('/')}/v1/projects?{urllib.parse.urlencode(parameters)}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        with _open_request(opener, request, timeout_seconds=timeout_seconds) as response:
+            payload = json.load(response)
+        for item in payload.get("data", []):
+            if not isinstance(item, dict):
+                continue
+            project_id = str(item.get("id") or "").strip()
+            name = str(item.get("name") or "").strip()
+            if project_id and name:
+                names[project_id] = name
+        last_id = payload.get("last_id")
+        if not payload.get("has_more") or not last_id or str(last_id) == after:
+            break
+        after = str(last_id)
+    return names
+
+
 def export_session(
     server: str,
     session_id: str,
@@ -232,6 +268,7 @@ def resolve_token(profile: str, *, timeout_seconds: int = 15) -> str:
 __all__ = [
     "ListSessionsPageResult",
     "export_session",
+    "list_project_names",
     "list_sessions",
     "list_sessions_bounded",
     "resolve_token",
