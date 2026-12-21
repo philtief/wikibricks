@@ -653,9 +653,14 @@ def test_bundle_defines_one_bounded_weekly_serverless_wheel_job():
         "pause_status": "${var.schedule_pause_status}",
     }
     assert job["max_concurrent_runs"] == 1
-    assert job["timeout_seconds"] == 3600
+    assert job["timeout_seconds"] == 5400
     assert len(job["tasks"]) == 1
     task = job["tasks"][0]
+    assert task["timeout_seconds"] == 5400
+    from wikibricks_remote.resources import load_policy
+
+    policy = load_policy()
+    assert job["timeout_seconds"] - policy.max_run_seconds >= 2 * policy.model_timeout_seconds
     assert task["max_retries"] == 1
     assert "libraries" not in task
     assert task["python_wheel_task"] == {

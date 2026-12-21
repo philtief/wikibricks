@@ -4,7 +4,7 @@ resources:
       name: "[${bundle.target}] WikiBricks weekly remote maintenance"
       description: Publish reviewable curation manifests from the optional Lakebase archive.
       max_concurrent_runs: 1
-      timeout_seconds: 3600
+      timeout_seconds: 5400
       email_notifications:
         on_failure:
           - ${workspace.current_user.userName}
@@ -15,7 +15,7 @@ resources:
       tasks:
         - task_key: maintain
           environment_key: remote
-          timeout_seconds: 3600
+          timeout_seconds: 5400
           max_retries: 1
           min_retry_interval_millis: 60000
           retry_on_timeout: false
