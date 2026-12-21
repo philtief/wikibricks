@@ -19,6 +19,27 @@ from wikibricks.projects import (
 _TIMELINE_PAGE_SIZE = 30
 _TODAY_PROJECTS_LIMIT = 4
 _TODAY_CHANGES_LIMIT = 12
+MAX_FOCUSED_GRAPH_NODES = 40
+_MAX_GRAPH_CANDIDATE_SCAN = 500
+_STALE_PAGE_DAYS = 90.0
+
+_VALID_GRAPH_KINDS = frozenset(
+    {
+        "all",
+        "page",
+        "handoff",
+        "session",
+        "meeting",
+        "contradicts",
+        "cites",
+        "extends",
+        "supersedes",
+        "related",
+    }
+)
+_VALID_GRAPH_CONFIDENCE = frozenset({"all", "explicit", "inferred", "contradicts"})
+_LINK_TYPE_KINDS = frozenset({"contradicts", "cites", "extends", "supersedes", "related"})
+_NODE_TYPE_KINDS = frozenset({"page", "handoff", "session", "meeting"})
 
 
 def normalize_utc_iso(value: str | None) -> str | None:
@@ -815,7 +836,602 @@ def query_timeline(
     }
 
 
+def _clamp_depth(raw: str | int | None, *, default: int = 1) -> int:
+    if raw is None or raw == "":
+        return default
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(2, val))
+
+
+def _classify_edge_confidence(
+    link_type: str,
+    origin: str,
+    metadata: Mapping[str, Any],
+) -> tuple[str, str]:
+    """Return (confidence_bucket, display_tier) distinct from page freshness."""
+    if link_type == "contradicts":
+        return "contradicts", "CONTRADICTS"
+    origin_l = origin.lower().strip()
+    if origin_l in {"manual", "extracted", "checkpoint", "explicit_citation"}:
+        return "explicit", "EXPLICIT"
+    conf = metadata.get("confidence")
+    if isinstance(conf, (int, float)) and not isinstance(conf, bool):
+        if conf >= 0.8 and origin_l not in {"mention", "local-curator", "inferred", "curation"}:
+            return "explicit", "EXPLICIT"
+        if conf < 0.5:
+            return "inferred", "AMBIGUOUS"
+        return "inferred", "INFERRED"
+    if origin_l == "mention":
+        return "inferred", "AMBIGUOUS"
+    return "inferred", "INFERRED"
+
+
+def _honest_edge_created_at(raw_created_at: Any, metadata: Mapping[str, Any]) -> str | None:
+    """Return edge creation UTC ISO only when it reflects creation, not a rebuild or page edit."""
+    if metadata.get("rebuilt") or metadata.get("rebuilt_at") or metadata.get("migrated_from"):
+        return None
+    if not raw_created_at or not str(raw_created_at).strip():
+        return None
+    return normalize_utc_iso(str(raw_created_at))
+
+
+def _page_freshness(
+    updated_at: str | None,
+    *,
+    now: datetime,
+    changed_since_iso: str | None,
+) -> tuple[str, float | None]:
+    """Return (freshness_state, age_days) distinct from link confidence."""
+    if not updated_at:
+        return "unknown", None
+    try:
+        dt = datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        age_days = max(0.0, (now - dt).total_seconds() / 86400.0)
+    except ValueError:
+        return "unknown", None
+    if age_days > _STALE_PAGE_DAYS:
+        return "stale", round(age_days, 1)
+    if changed_since_iso and updated_at >= changed_since_iso:
+        return "updated", round(age_days, 1)
+    return "fresh", round(age_days, 1)
+
+
+def _node_kind(page_type: str, path: str, session_harness: str | None) -> str:
+    if is_checkpoint_path(path):
+        return "handoff"
+    if page_type == "session":
+        return "meeting" if session_harness == "meeting-notes" else "session"
+    return "page"
+
+
+def focused_graph_data(
+    conn: sqlite3.Connection,
+    *,
+    project: str | None = None,
+    focus: str | None = None,
+    depth: str | int | None = None,
+    kind: str | None = None,
+    harness: str | None = None,
+    since: str | None = None,
+    confidence: str | None = None,
+    changed_since: str | None = None,
+    max_nodes: int = MAX_FOCUSED_GRAPH_NODES,
+) -> dict[str, Any]:
+    """Build a bounded, scoped, deterministic project/page neighborhood graph (R08).
+
+    Scope is enforced BEFORE expansion so a dense hub cannot bypass project scope.
+    Nodes are capped at `max_nodes` (40 by default) with explicit truncation reporting.
+    Edge creation timestamps are strictly from `links.created_at` (never page edit times).
+    """
+    clamped_depth = _clamp_depth(depth, default=1)
+    norm_kind = (kind or "all").strip().lower()
+    if norm_kind not in _VALID_GRAPH_KINDS:
+        norm_kind = "all"
+    norm_conf = (confidence or "all").strip().lower()
+    if norm_conf not in _VALID_GRAPH_CONFIDENCE:
+        norm_conf = "all"
+    norm_harness = (harness or "").strip()
+    norm_project = (project or "").strip()
+    norm_focus = (focus or "").strip().strip("/")
+    since_iso = parse_date_bound(since, end_of_day=False)
+    changed_since_iso = parse_date_bound(changed_since, end_of_day=False)
+    cap = max(1, min(MAX_FOCUSED_GRAPH_NODES, int(max_nodes)))
+
+    available_projects = [p.to_dict() for p in list_projects(conn)]
+    available_harnesses = [h["runtime"] for h in harness_activity_summary(conn)]
+    filters_out = {
+        "project": norm_project,
+        "focus": norm_focus,
+        "depth": clamped_depth,
+        "kind": norm_kind,
+        "harness": norm_harness,
+        "since": since or "",
+        "confidence": norm_conf,
+        "changed_since": changed_since or "",
+    }
+
+    def _empty_result(status: str, message: str = "", candidates: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        return {
+            "status": status,
+            "message": message,
+            "candidates": candidates or [],
+            "project": None,
+            "focus_path": norm_focus or None,
+            "nodes": [],
+            "edges": [],
+            "total_candidates": 0,
+            "truncated": False,
+            "omitted_count": 0,
+            "selected_node": None,
+            "filters": filters_out,
+            "available_projects": available_projects,
+            "available_harnesses": available_harnesses,
+        }
+
+    # 1. Resolve project scope BEFORE any traversal so no hub can bypass scope.
+    allowed_page_ids: set[str] | None = None
+    allowed_session_ids: set[str] | None = None
+    project_identity: dict[str, Any] | None = None
+    project_topic_path: str | None = None
+    if norm_project:
+        res = resolve_project(conn, project=norm_project)
+        if res.status == "ambiguous":
+            return _empty_result(
+                "ambiguous",
+                f"Project {norm_project!r} is ambiguous; select a specific project key.",
+                [c.to_dict() for c in res.candidates],
+            )
+        if not res.resolved or res.project_key is None:
+            return _empty_result("not_found", f"Project {norm_project!r} was not found.")
+        project_identity = res.to_dict()
+        project_topic_path = res.topic_path
+        filters_out["project"] = res.project_key
+        membership = project_membership(conn, res.project_key)
+        allowed_page_ids = set(membership.page_ids)
+        allowed_session_ids = set(membership.session_ids)
+
+    # 2. Load session runtime metadata for evidence nodes (bounded lookup, no transcript bodies).
+    session_by_path: dict[str, dict[str, Any]] = {}
+    session_by_ref: dict[str, str] = {}
+    for srow in conn.execute(
+        "SELECT session_id, external_id, harness, page_path, title, "
+        "       COALESCE(source_updated_at, started_at, updated_at), "
+        "       (source_updated_at IS NULL AND started_at IS NULL), metadata "
+        "FROM sessions"
+    ).fetchall():
+        sid = str(srow[0])
+        if allowed_session_ids is not None and sid not in allowed_session_ids:
+            continue
+        meta = _parse_json_obj(srow[7])
+        raw_h = str(srow[2] or "").strip()
+        og_h = str(meta.get("omnigent_harness") or "").strip()
+        if og_h:
+            runtime = og_h
+        elif not raw_h or raw_h.lower() == "omnigent":
+            runtime = "unknown"
+        else:
+            runtime = raw_h
+        spath = str(srow[3])
+        session_by_path[spath] = {
+            "session_id": sid,
+            "external_id": str(srow[1] or ""),
+            "harness": raw_h,
+            "title": str(srow[4] or srow[1] or sid),
+            "runtime": runtime,
+            "timestamp": normalize_utc_iso(srow[5]),
+            "uses_import_time_fallback": bool(srow[6]),
+        }
+        session_by_ref[sid] = spath
+        session_by_ref[f"session:{sid}"] = spath
+        if srow[1]:
+            session_by_ref[str(srow[1])] = spath
+            session_by_ref[f"session:{srow[1]}"] = spath
+        session_by_ref[spath] = spath
+
+    # 3. Load scoped candidate pages + scoped session evidence nodes (no transcript bodies).
+    now = datetime.now(timezone.utc)
+    include_session_nodes = (
+        norm_kind in {"all", "session", "meeting"}
+        or bool(norm_harness)
+        or norm_focus in session_by_path
+    )
+    if allowed_page_ids is not None:
+        if allowed_page_ids:
+            ph = ",".join("?" for _ in allowed_page_ids)
+            page_rows = conn.execute(
+                "SELECT p.page_id, p.path, v.title, v.page_type, p.updated_at, v.created_at, "
+                "       v.version, v.created_by, v.source_ids, v.content "
+                "FROM pages p JOIN page_versions v ON v.version_id = p.current_version_id "
+                f"WHERE p.status = 'active' AND p.page_id IN ({ph}) "
+                "  AND p.path NOT LIKE '\\_meta/%' ESCAPE '\\' "
+                "  AND v.page_type <> 'archive' "
+                "ORDER BY p.path ASC",
+                sorted(allowed_page_ids),
+            ).fetchall()
+        else:
+            page_rows = []
+    else:
+        page_rows = conn.execute(
+            "SELECT p.page_id, p.path, v.title, v.page_type, p.updated_at, v.created_at, "
+            "       v.version, v.created_by, v.source_ids, v.content "
+            "FROM pages p JOIN page_versions v ON v.version_id = p.current_version_id "
+            "WHERE p.status = 'active' AND p.path NOT LIKE '\\_meta/%' ESCAPE '\\' "
+            "  AND v.page_type <> 'archive' "
+            "ORDER BY p.path ASC"
+        ).fetchall()
+
+    pages_by_id: dict[str, dict[str, Any]] = {}
+    pages_by_path: dict[str, dict[str, Any]] = {}
+    for row in page_rows:
+        pid, ppath, title, ptype = str(row[0]), str(row[1]), str(row[2]), str(row[3])
+        if ptype == "session" and not include_session_nodes and ppath != norm_focus:
+            continue
+        sinfo = session_by_path.get(ppath)
+        ts = (sinfo["timestamp"] if sinfo else None) or normalize_utc_iso(row[4] or row[5])
+        freshness, age_days = _page_freshness(ts, now=now, changed_since_iso=changed_since_iso)
+        content_obj = _parse_json_obj(row[9])
+        nkind = _node_kind(ptype, ppath, sinfo["harness"] if sinfo else None)
+        node = {
+            "page_id": pid,
+            "path": ppath,
+            "title": title,
+            "page_type": ptype,
+            "node_kind": nkind,
+            "runtime": sinfo["runtime"] if sinfo else None,
+            "updated_at": ts,
+            "uses_import_time_fallback": bool(sinfo["uses_import_time_fallback"]) if sinfo else False,
+            "freshness": freshness,
+            "age_days": age_days,
+            "version": int(row[6]),
+            "created_by": str(row[7] or "unknown"),
+            "summary": str(content_obj.get("summary") or ""),
+            "source_ids": _parse_json_list(row[8]),
+        }
+        pages_by_id[pid] = node
+        pages_by_path[ppath] = node
+
+    if include_session_nodes:
+        for spath, sinfo in sorted(session_by_path.items()):
+            if spath in pages_by_path:
+                continue
+            ts = sinfo["timestamp"]
+            freshness, age_days = _page_freshness(ts, now=now, changed_since_iso=changed_since_iso)
+            nkind = "meeting" if sinfo["harness"] == "meeting-notes" else "session"
+            node = {
+                "page_id": sinfo["session_id"],
+                "path": spath,
+                "title": sinfo["title"],
+                "page_type": "session",
+                "node_kind": nkind,
+                "runtime": sinfo["runtime"],
+                "updated_at": ts,
+                "uses_import_time_fallback": bool(sinfo["uses_import_time_fallback"]),
+                "freshness": freshness,
+                "age_days": age_days,
+                "version": 1,
+                "created_by": sinfo["runtime"],
+                "summary": f"Recorded {nkind} ({sinfo['runtime']})",
+                "source_ids": [],
+            }
+            pages_by_path[spath] = node
+
+    if allowed_page_ids is not None and not pages_by_path:
+        return {
+            **_empty_result("ok", "No pages recorded for this project yet."),
+            "project": project_identity,
+        }
+
+    # Validate explicit focus path against project scope!
+    if norm_focus:
+        if norm_focus not in pages_by_path:
+            if allowed_page_ids is not None:
+                exists_outside = conn.execute(
+                    "SELECT 1 FROM pages WHERE path = ? AND status = 'active'",
+                    (norm_focus,),
+                ).fetchone()
+                if exists_outside is not None:
+                    return {
+                        **_empty_result(
+                            "out_of_scope",
+                            f"Page {norm_focus!r} is outside project {filters_out['project']!r}.",
+                        ),
+                        "project": project_identity,
+                    }
+            return {
+                **_empty_result("not_found", f"Focus page {norm_focus!r} was not found."),
+                "project": project_identity,
+            }
+
+    # 4. Load scoped edges strictly between pages in pages_by_id (pre-scoped!).
+    scoped_ids = sorted(pages_by_id.keys())
+    raw_edges: list[dict[str, Any]] = []
+    seen_edge_keys: set[tuple[str, str, str]] = set()
+    if scoped_ids:
+        ph = ",".join("?" for _ in scoped_ids)
+        link_rows = conn.execute(
+            "SELECT l.source_page_id, l.target_page_id, l.link_type, l.origin, l.metadata, l.created_at "
+            "FROM links l "
+            f"WHERE l.source_page_id IN ({ph}) AND l.target_page_id IN ({ph}) "
+            "ORDER BY l.source_page_id ASC, l.target_page_id ASC, l.link_type ASC",
+            scoped_ids + scoped_ids,
+        ).fetchall()
+        for src_id, tgt_id, ltype, origin, meta_raw, created_raw in link_rows:
+            src_n = pages_by_id.get(str(src_id))
+            tgt_n = pages_by_id.get(str(tgt_id))
+            if not src_n or not tgt_n or src_n["path"] == tgt_n["path"]:
+                continue
+            ekey = (src_n["path"], tgt_n["path"], str(ltype))
+            if ekey in seen_edge_keys:
+                continue
+            seen_edge_keys.add(ekey)
+            meta = _parse_json_obj(meta_raw)
+            conf_bucket, tier_label = _classify_edge_confidence(str(ltype), str(origin), meta)
+            edge_ts = _honest_edge_created_at(created_raw, meta)
+            raw_edges.append(
+                {
+                    "source_path": src_n["path"],
+                    "target_path": tgt_n["path"],
+                    "link_type": str(ltype),
+                    "origin": str(origin),
+                    "confidence_bucket": conf_bucket,
+                    "confidence_tier": tier_label,
+                    "created_at": edge_ts,
+                    "date_known": edge_ts is not None,
+                    "is_new": bool(changed_since_iso and edge_ts and edge_ts >= changed_since_iso),
+                }
+            )
+
+    # Also add explicit citation edges from curated page source_ids -> scoped session/meeting pages.
+    if include_session_nodes:
+        for node in pages_by_path.values():
+            if node["page_type"] == "session":
+                continue
+            for sid in node["source_ids"]:
+                target_path = session_by_ref.get(str(sid).strip())
+                if not target_path or target_path not in pages_by_path or target_path == node["path"]:
+                    continue
+                ekey = (node["path"], target_path, "cites")
+                if ekey in seen_edge_keys:
+                    continue
+                seen_edge_keys.add(ekey)
+                raw_edges.append(
+                    {
+                        "source_path": node["path"],
+                        "target_path": target_path,
+                        "link_type": "cites",
+                        "origin": "explicit_citation",
+                        "confidence_bucket": "explicit",
+                        "confidence_tier": "EXPLICIT",
+                        "created_at": None,
+                        "date_known": False,
+                        "is_new": False,
+                    }
+                )
+
+    # 5. Apply edge & node filters.
+    def _edge_matches(edge: dict[str, Any]) -> bool:
+        if norm_kind in _LINK_TYPE_KINDS and edge["link_type"] != norm_kind:
+            return False
+        if norm_conf == "explicit" and edge["confidence_bucket"] != "explicit":
+            return False
+        if norm_conf == "inferred" and edge["confidence_bucket"] != "inferred":
+            return False
+        if norm_conf == "contradicts" and edge["confidence_bucket"] != "contradicts":
+            return False
+        if since_iso and edge["date_known"] and edge["created_at"] < since_iso:
+            return False
+        return True
+
+    def _node_matches(node: dict[str, Any], *, is_root: bool = False) -> bool:
+        if is_root:
+            return True
+        if norm_kind in _NODE_TYPE_KINDS and node["node_kind"] != norm_kind:
+            return False
+        if norm_harness:
+            # Keep curated/handoff nodes connected to matching harness sessions, or matching session nodes.
+            if node["page_type"] == "session" and node["runtime"] != norm_harness:
+                return False
+        if since_iso and node["updated_at"] and node["updated_at"] < since_iso:
+            return False
+        return True
+
+    filtered_edges = [e for e in raw_edges if _edge_matches(e)]
+
+    # Build undirected adjacency for neighborhood traversal (cycle-safe, deterministic).
+    adj: dict[str, list[tuple[str, dict[str, Any]]]] = {p: [] for p in pages_by_path}
+    for edge in filtered_edges:
+        adj[edge["source_path"]].append((edge["target_path"], edge))
+        adj[edge["target_path"]].append((edge["source_path"], edge))
+
+    # 6. Determine traversal seeds deterministically.
+    seeds: list[str] = []
+    if norm_focus:
+        seeds = [norm_focus]
+    else:
+        if project_topic_path and project_topic_path in pages_by_path:
+            seeds.append(project_topic_path)
+        # Prefer latest handoff checkpoint as secondary root when project-scoped.
+        checkpoints = sorted(
+            (n for n in pages_by_path.values() if n["node_kind"] == "handoff"),
+            key=lambda n: (n["updated_at"] or "", n["path"]),
+            reverse=True,
+        )
+        for cp in checkpoints[:1]:
+            if cp["path"] not in seeds:
+                seeds.append(cp["path"])
+        # Fill remaining roots from matching project/filtered pages ordered by (degree DESC, path ASC).
+        candidates_seed = [
+            n
+            for n in pages_by_path.values()
+            if n["path"] not in seeds and _node_matches(n)
+        ]
+        if norm_harness:
+            # When harness filter is active without explicit focus, prioritize matching sessions & their neighbors.
+            matching_sessions = [
+                n for n in candidates_seed if n["page_type"] == "session" and n["runtime"] == norm_harness
+            ]
+            if matching_sessions:
+                candidates_seed = matching_sessions + [
+                    n for n in candidates_seed if n["page_type"] != "session"
+                ]
+        candidates_seed.sort(key=lambda n: (-len(adj.get(n["path"], ())), n["path"]))
+        for n in candidates_seed:
+            if len(seeds) >= _MAX_GRAPH_CANDIDATE_SCAN:
+                break
+            seeds.append(n["path"])
+
+    # 7. Deterministic BFS bounded to `clamped_depth` hops and `cap` nodes (max 40).
+    discovered_dist: dict[str, int] = {}
+    discovered_priority: dict[str, tuple[int, int, int, str]] = {}
+    frontier: list[str] = []
+    if norm_focus:
+        discovered_dist[norm_focus] = 0
+        discovered_priority[norm_focus] = (0, 0, 0, norm_focus)
+        frontier = [norm_focus]
+        for hop in range(1, clamped_depth + 1):
+            next_frontier: list[str] = []
+            # Process current frontier in deterministic path order.
+            for cur_path in sorted(frontier):
+                neighbors = sorted(
+                    adj.get(cur_path, ()),
+                    key=lambda item: (
+                        0 if item[1]["confidence_bucket"] == "contradicts" else 1,
+                        0 if item[1]["confidence_bucket"] == "explicit" else 1,
+                        item[0],
+                    ),
+                )
+                for nb_path, edge in neighbors:
+                    nb_node = pages_by_path.get(nb_path)
+                    if not nb_node or not _node_matches(nb_node):
+                        continue
+                    prio = (
+                        hop,
+                        0 if edge["confidence_bucket"] == "contradicts" else 1,
+                        0 if edge["confidence_bucket"] == "explicit" else 1,
+                        nb_path,
+                    )
+                    if nb_path not in discovered_dist:
+                        if len(discovered_dist) >= _MAX_GRAPH_CANDIDATE_SCAN:
+                            continue
+                        discovered_dist[nb_path] = hop
+                        discovered_priority[nb_path] = prio
+                        next_frontier.append(nb_path)
+                    elif prio < discovered_priority[nb_path]:
+                        discovered_priority[nb_path] = prio
+            frontier = next_frontier
+            if not frontier:
+                break
+    else:
+        # Project-scoped or filter-scoped view without a single focus:
+        # Include deterministic seeds + 1..depth scoped neighbors up to candidate cap.
+        for idx, sp in enumerate(seeds[:_MAX_GRAPH_CANDIDATE_SCAN]):
+            discovered_dist[sp] = 0 if idx < 2 else 1
+            has_conflict = any(e["confidence_bucket"] == "contradicts" for _, e in adj.get(sp, ()))
+            discovered_priority[sp] = (
+                0 if sp == project_topic_path else (1 if idx == 0 else 2),
+                0 if has_conflict else 1,
+                -len(adj.get(sp, ())),
+                sp,
+            )
+
+    # When harness filter is active, prune non-session nodes that have no edge to a matching session
+    # unless they are the explicit focus node.
+    if norm_harness:
+        matching_sess_paths = {
+            p
+            for p in discovered_dist
+            if pages_by_path[p]["page_type"] == "session"
+            and pages_by_path[p]["runtime"] == norm_harness
+        }
+        connected_to_harness = set(matching_sess_paths)
+        for edge in filtered_edges:
+            if edge["source_path"] in matching_sess_paths:
+                connected_to_harness.add(edge["target_path"])
+            if edge["target_path"] in matching_sess_paths:
+                connected_to_harness.add(edge["source_path"])
+        if norm_focus:
+            connected_to_harness.add(norm_focus)
+        discovered_dist = {p: d for p, d in discovered_dist.items() if p in connected_to_harness}
+        discovered_priority = {p: pr for p, pr in discovered_priority.items() if p in connected_to_harness}
+
+    ordered_candidates = sorted(discovered_priority.keys(), key=lambda p: discovered_priority[p])
+    total_candidates = len(ordered_candidates)
+    selected_paths = ordered_candidates[:cap]
+    selected_set = set(selected_paths)
+    truncated = total_candidates > cap
+    omitted_count = max(0, total_candidates - len(selected_paths))
+
+    selected_nodes: list[dict[str, Any]] = []
+    for p in selected_paths:
+        n = dict(pages_by_path[p])
+        n["distance"] = discovered_dist.get(p, 0)
+        n["is_focus"] = p == (norm_focus or (selected_paths[0] if selected_paths else ""))
+        n["degree"] = sum(
+            1
+            for e in filtered_edges
+            if (e["source_path"] == p and e["target_path"] in selected_set)
+            or (e["target_path"] == p and e["source_path"] in selected_set)
+        )
+        selected_nodes.append(n)
+
+    selected_edges = [
+        e
+        for e in filtered_edges
+        if e["source_path"] in selected_set and e["target_path"] in selected_set
+    ]
+    selected_edges.sort(
+        key=lambda e: (
+            0 if e["confidence_bucket"] == "contradicts" else 1,
+            0 if e["is_new"] else 1,
+            e["source_path"],
+            e["target_path"],
+            e["link_type"],
+        )
+    )
+
+    # 8. Build Selected-Node Evidence Panel for the focused node (or primary root).
+    active_focus = norm_focus or (selected_paths[0] if selected_paths else None)
+    selected_node_detail: dict[str, Any] | None = None
+    if active_focus and active_focus in pages_by_path:
+        fnode = pages_by_path[active_focus]
+        evidence = page_evidence_data(conn, fnode)
+        incident = [
+            e
+            for e in selected_edges
+            if e["source_path"] == active_focus or e["target_path"] == active_focus
+        ]
+        selected_node_detail = {
+            **fnode,
+            "evidence": evidence,
+            "incident_edges": incident,
+        }
+
+    return {
+        "status": "ok",
+        "message": "",
+        "candidates": [],
+        "project": project_identity,
+        "focus_path": active_focus,
+        "nodes": selected_nodes,
+        "edges": selected_edges,
+        "total_candidates": total_candidates,
+        "truncated": truncated,
+        "omitted_count": omitted_count,
+        "selected_node": selected_node_detail,
+        "filters": filters_out,
+        "available_projects": available_projects,
+        "available_harnesses": available_harnesses,
+    }
+
+
 __all__ = [
+    "MAX_FOCUSED_GRAPH_NODES",
+    "focused_graph_data",
     "harness_activity_summary",
     "list_projects_summary",
     "normalize_utc_iso",

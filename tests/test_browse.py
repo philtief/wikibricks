@@ -447,3 +447,209 @@ def test_timeline_equal_timestamp_pagination_filters_and_evidence_attribution(tm
     assert "Work item 00" not in page_html  # Raw transcript hidden by default!
 
 
+def test_focused_graph_bounds_40_nodes_blocks_cross_project_hub_and_preserves_scope(tmp_path: Path):
+    from wikibricks.browse import route
+    from wikibricks.projects import register_project
+    from wikibricks.web_queries import MAX_FOCUSED_GRAPH_NODES, focused_graph_data
+
+    db = tmp_path / "dense_graph.db"
+    store = SQLiteStore(db)
+    store.migrate()
+    register_project(store, project_key="proj-a", label="Project A", topic_path="topics/proj-a")
+    register_project(store, project_key="proj-b", label="Project B", topic_path="topics/proj-b")
+
+    store.write_page("topics/proj-a", "Proj A Root", {"summary": "Root A", "body": "Root A"})
+    store.write_page("topics/proj-b", "Proj B Dense Hub", {"summary": "Hub B", "body": "Hub B"})
+
+    # 55 pages inside Project A + 10 pages inside Project B
+    edges = [
+        {
+            "source_path": "topics/proj-a",
+            "target_path": "topics/proj-b",
+            "link_type": "related",
+            "origin": "manual",
+        }
+    ]
+    for idx in range(55):
+        p = f"topics/proj-a/node-{idx:02d}"
+        store.write_page(p, f"Proj A Node {idx:02d}", {"summary": f"A{idx}", "body": f"A{idx}"})
+        edges.append({"source_path": "topics/proj-a", "target_path": p, "link_type": "extends", "origin": "manual"})
+    for idx in range(10):
+        p = f"topics/proj-b/secret-{idx:02d}"
+        store.write_page(p, f"Proj B Secret {idx:02d}", {"summary": f"B{idx}", "body": f"B{idx}"})
+        edges.append({"source_path": "topics/proj-b", "target_path": p, "link_type": "extends", "origin": "manual"})
+    store.commit_edges(edges)
+
+    with store.connection() as conn:
+        data = focused_graph_data(conn, project="proj-a", focus="topics/proj-a", depth=99)
+
+    assert data["filters"]["depth"] == 2  # Clamped to 1..2
+    assert len(data["nodes"]) == MAX_FOCUSED_GRAPH_NODES == 40
+    assert data["truncated"] is True
+    assert data["omitted_count"] > 0
+    # Dense hub in Project B NEVER bypasses project scope!
+    returned_paths = {n["path"] for n in data["nodes"]}
+    assert "topics/proj-b" not in returned_paths
+    assert not any(p.startswith("topics/proj-b/") for p in returned_paths)
+
+    st, html = route(db, "/graph", {"project": ["proj-a"], "focus": ["topics/proj-a"], "depth": ["2"]})
+    assert st == 200
+    assert "Graph truncated at 40 nodes" in html
+    graph_body = html.rsplit("</form>", 1)[1]
+    assert "Proj B Dense Hub" not in graph_body
+    assert "Proj B Secret" not in graph_body
+
+    # Attempting to focus a page outside the selected project returns clean out-of-scope notice.
+    st_oos, html_oos = route(db, "/graph", {"project": ["proj-a"], "focus": ["topics/proj-b"]})
+    assert st_oos == 200
+    assert "outside project" in html_oos
+    assert "Proj B Secret" not in html_oos.rsplit("</form>", 1)[1]
+
+
+def test_focused_graph_edge_dates_freshness_renderers_parity_and_cycles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from wikibricks import browse
+    from wikibricks.projects import register_project
+    from wikibricks.web_queries import focused_graph_data
+
+    db = tmp_path / "dates_graph.db"
+    store = SQLiteStore(db)
+    store.migrate()
+    register_project(
+        store,
+        project_key="proj-x",
+        label="Project X",
+        topic_path="topics/proj-x",
+        workspace_root="/work/proj-x",
+    )
+
+    store.ingest_session(
+        SessionRecord(
+            harness="omnigent",
+            external_id="gx-1",
+            user_id="dev",
+            workspace="/work/proj-x",
+            started_at="2026-12-18T10:00:00+00:00",
+            updated_at="2026-12-18T10:00:00+00:00",
+            metadata={"title": "Cursor Native Session", "omnigent_harness": "cursor-native"},
+            events=[SessionEvent("1", "user", "Check graph")],
+        )
+    )
+    store.write_page(
+        "topics/proj-x",
+        "Center Decision",
+        {"summary": "Main center node", "body": "Center body"},
+        source_ids=["session:gx-1"],
+    )
+    store.write_page("topics/proj-x/old-peer", "Old Peer", {"summary": "Old", "body": "Old"})
+    store.write_page("topics/proj-x/new-peer", "New Peer", {"summary": "New", "body": "New"})
+    store.write_page("topics/proj-x/stale-peer", "Stale Peer", {"summary": "Stale", "body": "Stale"})
+    store.write_page("topics/proj-x/conflict-peer", "Conflict Peer", {"summary": "Conflict", "body": "Conflict"})
+
+    raw_edges = [
+        ("topics/proj-x", "topics/proj-x/old-peer", "extends", "manual"),
+        ("topics/proj-x", "topics/proj-x/new-peer", "cites", "manual"),
+        ("topics/proj-x", "topics/proj-x/stale-peer", "related", "local-curator"),
+        ("topics/proj-x", "topics/proj-x/conflict-peer", "contradicts", "local-curator"),
+        # Add a cycle: old-peer -> new-peer -> topics/proj-x
+        ("topics/proj-x/old-peer", "topics/proj-x/new-peer", "related", "manual"),
+        ("topics/proj-x/new-peer", "topics/proj-x", "related", "manual"),
+    ]
+    store.commit_edges(
+        [
+            {"source_path": src, "target_path": tgt, "link_type": lt, "origin": orig}
+            for src, tgt, lt, orig in raw_edges
+        ]
+    )
+
+    # Set deterministic timestamps:
+    # - old-peer edge is OLD (2026-01-10), then old-peer page is EDITED recently (2026-12-20)!
+    # - new-peer edge is genuinely NEW (2026-12-19).
+    # - stale-peer page is >90 days old (2025-01-01) and its edge date is absent (empty -> unknown).
+    with store.connection(write=True) as conn:
+        conn.execute(
+            "UPDATE links SET created_at = '2026-01-10T00:00:00+00:00' "
+            "WHERE target_page_id = (SELECT page_id FROM pages WHERE path = 'topics/proj-x/old-peer')"
+        )
+        conn.execute(
+            "UPDATE links SET created_at = '2026-12-19T10:00:00+00:00' "
+            "WHERE source_page_id = (SELECT page_id FROM pages WHERE path = 'topics/proj-x') "
+            "AND target_page_id = (SELECT page_id FROM pages WHERE path = 'topics/proj-x/new-peer')"
+        )
+        conn.execute(
+            "UPDATE links SET created_at = '' "
+            "WHERE target_page_id = (SELECT page_id FROM pages WHERE path = 'topics/proj-x/stale-peer')"
+        )
+        conn.execute(
+            "UPDATE pages SET updated_at = '2025-01-01T00:00:00+00:00' "
+            "WHERE path = 'topics/proj-x/stale-peer'"
+        )
+        conn.execute(
+            "UPDATE page_versions SET created_at = '2025-01-01T00:00:00+00:00' "
+            "WHERE page_id = (SELECT page_id FROM pages WHERE path = 'topics/proj-x/stale-peer')"
+        )
+    # Edit old-peer AFTER changed_since: must NOT turn its old edge into [NEW]!
+    store.write_page("topics/proj-x/old-peer", "Old Peer", {"summary": "Edited recently", "body": "Edited"})
+
+    with store.connection() as conn:
+        data = focused_graph_data(
+            conn,
+            project="proj-x",
+            focus="topics/proj-x",
+            depth=2,
+            changed_since="2026-12-15",
+        )
+
+    edge_map = {(e["source_path"], e["target_path"], e["link_type"]): e for e in data["edges"]}
+    old_edge = edge_map[("topics/proj-x", "topics/proj-x/old-peer", "extends")]
+    new_edge = edge_map[("topics/proj-x", "topics/proj-x/new-peer", "cites")]
+    unk_edge = edge_map[("topics/proj-x", "topics/proj-x/stale-peer", "related")]
+    conf_edge = edge_map[("topics/proj-x", "topics/proj-x/conflict-peer", "contradicts")]
+
+    assert old_edge["is_new"] is False and old_edge["date_known"] is True
+    assert new_edge["is_new"] is True and new_edge["date_known"] is True
+    assert unk_edge["is_new"] is False and unk_edge["date_known"] is False
+    assert conf_edge["confidence_tier"] == "CONTRADICTS"
+
+    node_map = {n["path"]: n for n in data["nodes"]}
+    assert node_map["topics/proj-x/stale-peer"]["freshness"] == "stale"
+    assert node_map["topics/proj-x/old-peer"]["freshness"] == "updated"
+
+    # Verify BOTH Graphviz (if installed) and fallback SVG renderers expose the exact same scoped recentering links!
+    query_params = {
+        "project": ["proj-x"],
+        "focus": ["topics/proj-x"],
+        "depth": ["2"],
+        "changed_since": ["2026-12-15"],
+    }
+    st_default, html_default = browse.route(db, "/graph", query_params)
+    monkeypatch.setattr(browse, "_find_dot", lambda: None)
+    st_fallback, html_fallback = browse.route(db, "/graph", query_params)
+
+    for st_val, html_val in ((st_default, html_default), (st_fallback, html_fallback)):
+        assert st_val == 200
+        assert "<svg" in html_val and "</svg>" in html_val
+        assert "[EXPLICIT]" in html_val
+        assert "[INFERRED]" in html_val
+        assert "[CONTRADICTS]" in html_val
+        assert "[NEW]" in html_val
+        assert "edge date unknown" in html_val
+        assert "[STALE" in html_val
+        # Recentering links preserve filters for Back/Forward navigation
+        assert "project=proj-x" in html_val
+        assert "depth=2" in html_val
+        assert "changed_since=2026-12-15" in html_val
+        assert "focus=topics%2Fproj-x%2Fold-peer" in html_val
+        # Selected-node evidence panel and accessible list present
+        assert "How did we learn this?" in html_val
+        assert "Accessible graph list" in html_val
+        assert "Cursor Native Session" in html_val
+
+    # Harness filter narrows to cursor-native evidence
+    st_h, html_h = browse.route(db, "/graph", {"project": ["proj-x"], "harness": ["cursor-native"]})
+    assert st_h == 200
+    assert "Cursor Native Session" in html_h
+
+
+
