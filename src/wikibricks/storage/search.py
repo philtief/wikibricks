@@ -41,6 +41,7 @@ class SearchRepository:
         num_results: int = 5,
         freshness: str | None = "annotate",
         as_of: str | None = None,
+        project: str | None = None,
     ) -> list[dict[str, Any]]:
         validate_freshness(freshness)
         as_of_dt = (
@@ -49,10 +50,31 @@ class SearchRepository:
             else datetime.now(timezone.utc)
         )
         if not query.strip():
+            if project is not None:
+                from wikibricks.projects import project_membership
+
+                with self.store.connection() as conn:
+                    project_membership(conn, project)
             return []
         pattern = f"%{query}%"
         candidate_limit = num_results * 3 if freshness == "rerank" else num_results
-        statement = """
+        with self.store.connection() as conn:
+            allowed_page_ids: list[str] | None = None
+            allowed_session_ids: list[str] | None = None
+            if project is not None:
+                from wikibricks.projects import project_membership
+
+                membership = project_membership(conn, project)
+                if not membership.page_ids and not membership.session_ids:
+                    return []
+                allowed_page_ids = sorted(membership.page_ids)
+                allowed_session_ids = sorted(membership.session_ids)
+            page_scope = "AND p.page_id = ANY(%s::uuid[])" if allowed_page_ids is not None else ""
+            session_scope = (
+                "AND s.session_id = ANY(%s::uuid[])" if allowed_session_ids is not None else ""
+            )
+            archive_scope = "AND false" if project is not None else ""
+            statement = f"""
             WITH q AS (SELECT websearch_to_tsquery('simple', %s) AS value),
             page_hits AS (
                 SELECT p.page_id AS id, p.path, v.title, v.page_type,
@@ -70,6 +92,7 @@ class SearchRepository:
                 LEFT JOIN page_search_chunks c ON c.version_id = v.version_id
                 CROSS JOIN q
                 WHERE p.status = 'active'
+                  {page_scope}
                   AND (
                     p.path ILIKE %s
                     OR v.title ILIKE %s
@@ -100,9 +123,12 @@ class SearchRepository:
                 LEFT JOIN session_search_chunks c
                   ON c.version_id = v.version_id
                 CROSS JOIN q
-                WHERE s.page_path ILIKE %s
-                   OR s.title ILIKE %s
-                   OR c.search_vector @@ q.value
+                WHERE (
+                    s.page_path ILIKE %s
+                    OR s.title ILIKE %s
+                    OR c.search_vector @@ q.value
+                )
+                  {session_scope}
                 GROUP BY s.session_id, s.page_path, s.title, s.harness
             ),
             archive_hits AS (
@@ -125,9 +151,12 @@ class SearchRepository:
                        a.content,
                        a.imported_at AS fallback_ts
                 FROM archive_pages a CROSS JOIN q
-                WHERE a.path ILIKE %s
-                   OR a.title ILIKE %s
-                   OR to_tsvector('simple', a.content_text) @@ q.value
+                WHERE (
+                    a.path ILIKE %s
+                    OR a.title ILIKE %s
+                    OR to_tsvector('simple', a.content_text) @@ q.value
+                )
+                  {archive_scope}
             )
             SELECT id, path, title, page_type, content_text, tags, version, score,
                    content, fallback_ts
@@ -145,27 +174,14 @@ class SearchRepository:
             WHERE kind_rank <= %s
             ORDER BY score DESC, path
         """
-        params = (
-            query,
-            query,
-            query,
-            query,
-            pattern,
-            pattern,
-            query,
-            query,
-            query,
-            pattern,
-            pattern,
-            query,
-            query,
-            query,
-            pattern,
-            pattern,
-            candidate_limit,
-        )
-        with self.store.connection() as conn:
-            rows = conn.execute(statement, params).fetchall()
+            params_list: list[Any] = [query, query, query, query]
+            if allowed_page_ids is not None:
+                params_list.append(allowed_page_ids)
+            params_list.extend([pattern, pattern, query, query, query, pattern, pattern])
+            if allowed_session_ids is not None:
+                params_list.append(allowed_session_ids)
+            params_list.extend([query, query, query, pattern, pattern, candidate_limit])
+            rows = conn.execute(statement, tuple(params_list)).fetchall()
         tokens = re.findall(r"[\w-]+", query, flags=re.UNICODE)
         hits: list[dict[str, Any]] = []
         for row in rows:

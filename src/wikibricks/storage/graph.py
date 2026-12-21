@@ -134,10 +134,27 @@ class GraphRepository:
         *,
         depth: int = 1,
         link_types: list[str] | None = None,
+        project: str | None = None,
     ) -> list[dict[str, Any]]:
         if depth != 1:
             raise ValueError("local graph traversal currently supports depth=1")
         with self.store.connection() as conn:
+            allowed_page_ids: list[str] | None = None
+            if project is not None:
+                from wikibricks.projects import project_membership
+
+                membership = project_membership(conn, project)
+                if not membership.page_ids:
+                    return []
+                allowed_page_ids = sorted(membership.page_ids)
+            scope_sql = (
+                "AND source.page_id = ANY(%s::uuid[]) AND target.page_id = ANY(%s::uuid[]) "
+                if allowed_page_ids is not None
+                else ""
+            )
+            params: list[Any] = [path, link_types, link_types]
+            if allowed_page_ids is not None:
+                params.extend([allowed_page_ids, allowed_page_ids])
             rows = conn.execute(
                 "SELECT target.path, target_version.title, l.link_type, "
                 "l.origin, l.metadata FROM pages source "
@@ -147,8 +164,9 @@ class GraphRepository:
                 "ON target_version.version_id = target.current_version_id "
                 "WHERE source.path = %s "
                 "AND (%s::text[] IS NULL OR l.link_type = ANY(%s)) "
-                "ORDER BY target.path",
-                (path, link_types, link_types),
+                + scope_sql
+                + "ORDER BY target.path",
+                tuple(params),
             ).fetchall()
         return [
             {

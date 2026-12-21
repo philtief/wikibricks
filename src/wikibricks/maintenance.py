@@ -52,6 +52,8 @@ _FINGERPRINT_TABLES = (
     "archive_batch_events",
     "curated_pages",
     "session_topics",
+    "projects",
+    "session_projects",
 )
 
 

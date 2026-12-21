@@ -275,8 +275,17 @@ class PageRepository:
         path: str,
         *,
         as_of: str | None = None,
+        project: str | None = None,
     ) -> dict[str, Any] | None:
         with self.store.connection() as conn:
+            allowed_page_ids: frozenset[str] | None = None
+            allowed_session_ids: frozenset[str] | None = None
+            if project is not None:
+                from wikibricks.projects import project_membership
+
+                membership = project_membership(conn, project)
+                allowed_page_ids = membership.page_ids
+                allowed_session_ids = membership.session_ids
             row = conn.execute(
                 "SELECT p.page_id, p.path, v.title, v.page_type, v.content, "
                 "v.content_text, v.tags, v.created_by, p.created_at, p.updated_at, "
@@ -296,6 +305,8 @@ class PageRepository:
                     (path,),
                 ).fetchone()
             if row:
+                if allowed_page_ids is not None and str(row[0]) not in allowed_page_ids:
+                    return None
                 page = self._page_row(row)
                 page.update(
                     compute_page_trust(
@@ -306,7 +317,7 @@ class PageRepository:
                     )
                 )
                 outgoing_rows = conn.execute(
-                    "SELECT target.path, v.title, l.link_type, l.origin, l.metadata "
+                    "SELECT target.page_id, target.path, v.title, l.link_type, l.origin, l.metadata "
                     "FROM links l "
                     "JOIN pages target ON target.page_id = l.target_page_id "
                     "JOIN page_versions v ON v.version_id = target.current_version_id "
@@ -315,7 +326,7 @@ class PageRepository:
                     (row[0],),
                 ).fetchall()
                 incoming_rows = conn.execute(
-                    "SELECT source.path, v.title, l.link_type, l.origin, l.metadata "
+                    "SELECT source.page_id, source.path, v.title, l.link_type, l.origin, l.metadata "
                     "FROM links l "
                     "JOIN pages source ON source.page_id = l.source_page_id "
                     "JOIN page_versions v ON v.version_id = source.current_version_id "
@@ -323,23 +334,30 @@ class PageRepository:
                     "ORDER BY source.path, l.link_type",
                     (row[0],),
                 ).fetchall()
+                if allowed_page_ids is not None:
+                    outgoing_rows = [
+                        link for link in outgoing_rows if str(link[0]) in allowed_page_ids
+                    ]
+                    incoming_rows = [
+                        link for link in incoming_rows if str(link[0]) in allowed_page_ids
+                    ]
                 page["outgoing_links"] = [
                     {
-                        "path": link[0],
-                        "title": link[1],
-                        "link_type": link[2],
-                        "origin": link[3],
-                        "metadata": dict(link[4] or {}),
+                        "path": link[1],
+                        "title": link[2],
+                        "link_type": link[3],
+                        "origin": link[4],
+                        "metadata": dict(link[5] or {}),
                     }
                     for link in outgoing_rows
                 ]
                 page["incoming_links"] = [
                     {
-                        "path": link[0],
-                        "title": link[1],
-                        "link_type": link[2],
-                        "origin": link[3],
-                        "metadata": dict(link[4] or {}),
+                        "path": link[1],
+                        "title": link[2],
+                        "link_type": link[3],
+                        "origin": link[4],
+                        "metadata": dict(link[5] or {}),
                     }
                     for link in incoming_rows
                 ]
@@ -350,8 +368,15 @@ class PageRepository:
                 (path,),
             ).fetchone()
             if session:
+                if (
+                    allowed_session_ids is not None
+                    and str(session[0]) not in allowed_session_ids
+                ):
+                    return None
                 event_rows = self.store.sessions.read_event_rows(conn, session[0])
             else:
+                if project is not None:
+                    return None
                 archive = conn.execute(
                     "SELECT path, title, content, content_text, tags, "
                     "snapshot_version, imported_at FROM archive_pages WHERE path = %s",

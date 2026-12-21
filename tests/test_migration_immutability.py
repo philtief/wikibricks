@@ -23,6 +23,9 @@ RELEASED_MIGRATIONS = {
     f"{LOCAL_MIGRATIONS}/0007_session_topics.sql": (
         "b24e80325ed2b46b2a472b790da84755da3dc0a2feb4f5feb4d836139fb4e6f6"
     ),
+    f"{LOCAL_MIGRATIONS}/0008_projects.sql": (
+        "5d12f62a252f3f23956e25d9206f3c9d0786d8057989fea94d100c5b2aba18e3"
+    ),
     f"{SQLITE_MIGRATIONS}/0001_core.sql": "622f8257f4a8dd9d5db3419ae30f3484f77566094dd416f33f13974d3ca18e8e",
     f"{SQLITE_MIGRATIONS}/0002_sync.sql": "70e60dd7f65b11df52feb20e1a411cd88485a1d2a45de6daae74cb6781eb17cc",
     f"{SQLITE_MIGRATIONS}/0003_backfill_late_tables.sql": (
@@ -30,6 +33,9 @@ RELEASED_MIGRATIONS = {
     ),
     f"{SQLITE_MIGRATIONS}/0004_session_topics.sql": (
         "8fad04bb0f94813aea4817acb82d10f465cc8b35a481121a1c9e9de912f8df6e"
+    ),
+    f"{SQLITE_MIGRATIONS}/0005_projects.sql": (
+        "79b6c25abfac5a4ee59599732c26126735394f2c569e18f1ef473bb0eeb0dce0"
     ),
     f"{REMOTE_MIGRATIONS}/0001_lakebase_search.sql": "b9b2da1ebcf902ed6a10e48dd7bdb4f3d3a9adcb28752bf8dc2e4a1120b17144",
 }

@@ -32,6 +32,7 @@ _ALLOWED = {
         "endpoint": None,
         "database": None,
     },
+    "projects": None,
 }
 
 
@@ -54,6 +55,11 @@ class WikiBricksConfig:
     sync_branch: str
     sync_endpoint: str
     sync_database: str
+    projects: Mapping[str, Mapping[str, Any]] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.projects is None:
+            object.__setattr__(self, "projects", {})
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
@@ -275,6 +281,7 @@ def load_config(
     assert sync_branch is not None
     assert sync_endpoint is not None
     assert sync_database is not None
+    validated_projects = _validate_projects(value.get("projects"))
     return WikiBricksConfig(
         database_path=resolved_database_path,
         database_url=database_url,
@@ -293,7 +300,65 @@ def load_config(
         sync_branch=sync_branch,
         sync_endpoint=sync_endpoint,
         sync_database=sync_database,
+        projects=validated_projects,
     )
+
+
+def _validate_projects(raw: Any) -> dict[str, dict[str, Any]]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise ValueError("projects must be a mapping")
+    allowed_fields = {
+        "label",
+        "workspaces",
+        "topic_path",
+        "omnigent_server",
+        "omnigent_project_id",
+    }
+    validated: dict[str, dict[str, Any]] = {}
+    for key, entry in raw.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("projects keys must be non-empty strings")
+        clean_key = key.strip()
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"projects.{clean_key} must be a mapping")
+        for field_name in entry:
+            if field_name not in allowed_fields:
+                raise ValueError(f"unknown configuration key: projects.{clean_key}.{field_name}")
+        label = _string(entry.get("label"), f"projects.{clean_key}.label", optional=True) or clean_key
+        workspaces = (
+            _string_list(entry["workspaces"], f"projects.{clean_key}.workspaces")
+            if entry.get("workspaces") is not None
+            else []
+        )
+        topic_path = _string(
+            entry.get("topic_path"),
+            f"projects.{clean_key}.topic_path",
+            optional=True,
+        )
+        og_server = _string(
+            entry.get("omnigent_server"),
+            f"projects.{clean_key}.omnigent_server",
+            optional=True,
+        )
+        og_id = _string(
+            entry.get("omnigent_project_id"),
+            f"projects.{clean_key}.omnigent_project_id",
+            optional=True,
+        )
+        if bool(og_server) != bool(og_id):
+            raise ValueError(
+                f"projects.{clean_key} must specify both omnigent_server and omnigent_project_id"
+            )
+        validated[clean_key] = {
+            "label": label,
+            "workspaces": tuple(workspaces),
+            "topic_path": topic_path,
+            "omnigent_server": og_server,
+            "omnigent_project_id": og_id,
+        }
+    return validated
 
 
 __all__ = ["WikiBricksConfig", "load_config"]

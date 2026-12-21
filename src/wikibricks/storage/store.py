@@ -76,8 +76,8 @@ class PostgresStore:
 
     def clear_all(self) -> None:
         tables = (
-            "session_topics, remote_maintenance_runs, curation_conflicts, "
-            "curation_receipts, page_aliases, curation_patches, "
+            "session_projects, projects, session_topics, remote_maintenance_runs, "
+            "curation_conflicts, curation_receipts, page_aliases, curation_patches, "
             "curation_runs, sync_replicas, archive_batch_events, archive_events, "
             "archive_batches, curated_pages, archive_pages, sync_state, sync_outbox, "
             "session_search_chunks, session_event_versions, session_events, sessions, "
@@ -127,8 +127,9 @@ class PostgresStore:
         path: str,
         *,
         as_of: str | None = None,
+        project: str | None = None,
     ) -> dict[str, Any] | None:
-        return self.pages.read(path, as_of=as_of)
+        return self.pages.read(path, as_of=as_of, project=project)
 
     def list_pages(self, path_prefix: str | None = None) -> list[dict[str, Any]]:
         return self.pages.list(path_prefix)
@@ -143,12 +144,14 @@ class PostgresStore:
         num_results: int = 5,
         freshness: str | None = "annotate",
         as_of: str | None = None,
+        project: str | None = None,
     ) -> list[dict[str, Any]]:
         return self.search_index.query(
             query,
             num_results=num_results,
             freshness=freshness,
             as_of=as_of,
+            project=project,
         )
 
     def ingest_session(self, record: SessionRecord) -> IngestResult:
@@ -225,9 +228,11 @@ class PostgresStore:
         *,
         depth: int = 1,
         link_types: list[str] | None = None,
+        project: str | None = None,
     ) -> list[dict[str, Any]]:
         return self.graph.neighbors(
             path,
             depth=depth,
             link_types=link_types,
+            project=project,
         )

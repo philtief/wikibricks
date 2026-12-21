@@ -86,8 +86,9 @@ class WikiClient:
         path: str,
         *,
         as_of: str | None = None,
+        project: str | None = None,
     ) -> dict[str, Any] | None:
-        page = self.store.read_page(path, as_of=as_of)
+        page = self.store.read_page(path, as_of=as_of, project=project)
         if page:
             self._log("read", path=path)
         return page
@@ -113,12 +114,14 @@ class WikiClient:
         *,
         freshness: str | None = "annotate",
         as_of: str | None = None,
+        project: str | None = None,
     ) -> list[dict[str, Any]]:
         hits = self.store.search(
             query,
             num_results=num_results,
             freshness=freshness,
             as_of=as_of,
+            project=project,
         )
         self._log("search", query=query)
         return hits
@@ -246,8 +249,15 @@ class WikiClient:
         path: str,
         depth: int = 1,
         link_types: list[str] | None = None,
+        *,
+        project: str | None = None,
     ) -> list[dict[str, Any]]:
-        return self.store.graph_neighbors(path, depth=depth, link_types=link_types)
+        return self.store.graph_neighbors(
+            path,
+            depth=depth,
+            link_types=link_types,
+            project=project,
+        )
 
     def materialize_index(self) -> str:
         from wikibricks.curation.graph_analysis import analyze_wiki_graph

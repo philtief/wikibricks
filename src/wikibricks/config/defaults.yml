@@ -32,3 +32,5 @@ sync:
   branch: production
   endpoint: primary
   database: wikibricks
+projects: {}
+

@@ -192,6 +192,7 @@ def import_omnigent_server(
                 export_session(server, session_id),
                 user_id=user_id,
                 server=server,
+                list_metadata=session,
             )
             if record is None:
                 result["skipped"] += 1
