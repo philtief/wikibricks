@@ -223,6 +223,13 @@ def build_parser(config: "WikiBricksConfig | None" = None) -> argparse.ArgumentP
     check = commands.add_parser("check", help="Validate local database invariants")
     check.set_defaults(handler=_command_check)
 
+    doctor = commands.add_parser(
+        "doctor",
+        help="Run a read-only, offline health check across database, clients, capture, sync, and review",
+    )
+    doctor.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output")
+    doctor.set_defaults(handler=_command_doctor)
+
     curate = commands.add_parser("curate", help="Run deterministic local curation")
     curate.add_argument(
         "--prune-archived-sessions-after-days",
@@ -515,6 +522,17 @@ def _command_check(args: argparse.Namespace) -> int:
     result = check_database(_target(args))
     _print_json(result)
     return 0 if result["ok"] else 1
+
+
+def _command_doctor(args: argparse.Namespace) -> int:
+    from wikibricks.doctor import build_doctor_report, render_doctor_text
+
+    report = build_doctor_report(_target(args))
+    if args.as_json:
+        _print_json(report)
+    else:
+        print(render_doctor_text(report))
+    return int(report["exit_code"])
 
 
 def _command_curate(args: argparse.Namespace) -> int:
