@@ -33,6 +33,7 @@ _MCP_NAME = "wikibricks"
 _OWNED_SETTINGS = {
     "debby": "Claude mcpServers.wikibricks",
     "polly": "Claude mcpServers.wikibricks",
+    "cursor": "Cursor mcpServers.wikibricks",
     "goose": "extensions.wikibricks",
     "hermes": "mcp_servers.wikibricks",
     "opencode": "mcp.wikibricks",
@@ -110,7 +111,14 @@ def _selected(prepare_all: bool, executable: str | None) -> bool:
     return prepare_all or executable is not None
 
 
-def _skill_paths(home: Path, *, codex: bool, claude: bool, pi: bool) -> list[Path]:
+def _skill_paths(
+    home: Path,
+    *,
+    codex: bool,
+    claude: bool,
+    pi: bool,
+    cursor: bool = False,
+) -> list[Path]:
     targets = [home / ".agents" / "skills" / "wikibricks-memory" / "SKILL.md"]
     if codex:
         targets.append(home / ".codex" / "skills" / "wikibricks-memory" / "SKILL.md")
@@ -118,7 +126,49 @@ def _skill_paths(home: Path, *, codex: bool, claude: bool, pi: bool) -> list[Pat
         targets.append(home / ".claude" / "skills" / "wikibricks-memory" / "SKILL.md")
     if pi:
         targets.append(home / ".pi" / "agent" / "skills" / "wikibricks-memory" / "SKILL.md")
+    if cursor:
+        targets.append(home / ".cursor" / "skills" / "wikibricks-memory" / "SKILL.md")
     return targets
+
+
+def cursor_manual_instructions(mcp_command: str, *, reason: str) -> dict[str, Any]:
+    """Return explicit manual configuration steps for standalone Cursor."""
+    return {
+        "client": "cursor",
+        "reason": reason,
+        "config_path": "~/.cursor/mcp.json",
+        "snippet": {
+            "mcpServers": {
+                _MCP_NAME: {
+                    "command": mcp_command,
+                }
+            }
+        },
+        "note": (
+            "Add the wikibricks server entry to ~/.cursor/mcp.json (or update your "
+            "existing entry manually) and restart Cursor. Standalone Cursor is distinct "
+            "from Omnigent cursor-native sessions."
+        ),
+    }
+
+
+def _find_existing_wikibricks_server(
+    servers: Mapping[str, Any],
+    *,
+    mcp_command: str,
+) -> str | None:
+    """Return another mcpServers key that already launches wikibricks-mcp, if any."""
+    resolved_target = os.path.abspath(Path(mcp_command).expanduser())
+    for key, entry in servers.items():
+        if key == _MCP_NAME or not isinstance(entry, Mapping):
+            continue
+        raw_cmd = entry.get("command")
+        if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+            continue
+        expanded = os.path.abspath(Path(raw_cmd).expanduser())
+        if expanded == resolved_target or Path(raw_cmd).name == "wikibricks-mcp":
+            return str(key)
+    return None
 
 
 def _install_skills(paths: list[Path]) -> None:
@@ -244,6 +294,9 @@ def install_integrations(
         "claude": which("claude"),
         **{name: which(binary) for name, binary in _FILE_HARNESSES.items()},
     }
+    cursor_cli = which("cursor") or which("cursor-agent")
+    cursor_dir = resolved_home / ".cursor"
+    cursor_detected = cursor_cli is not None or cursor_dir.is_dir()
     selected = {
         name: _selected(prepare_all, executables[name]) for name in _FILE_HARNESSES
     }
@@ -253,6 +306,7 @@ def install_integrations(
     if not explicit_home and env.get("KIMI_SHARE_DIR"):
         kimi_home = Path(env["KIMI_SHARE_DIR"]).expanduser().resolve()
     paths = {
+        "cursor": cursor_dir / "mcp.json",
         "goose": config_root / "goose" / "config.yaml",
         "hermes": resolved_home / ".hermes" / "config.yaml",
         "kimi": kimi_home / "mcp.json",
@@ -287,6 +341,20 @@ def install_integrations(
     previous_harness_commands = dict(previous_harness_commands)
 
     configs: dict[str, dict[str, Any]] = {}
+    manual_instructions: dict[str, Any] = {}
+    cursor_owned = False
+    cursor_write_needed = False
+    cursor_skill_allowed = False
+    if cursor_detected:
+        if cursor_dir.exists() and not cursor_dir.is_dir():
+            manual_instructions["cursor"] = cursor_manual_instructions(
+                mcp_command,
+                reason="~/.cursor exists and is not a directory",
+            )
+        else:
+            configs["cursor"] = load_json_object(paths["cursor"], parent="mcpServers")
+            cursor_skill_allowed = True
+
     for name in ("kimi", "kiro", "qwen", "opencode"):
         if selected.get(name):
             parent = "mcp" if name == "opencode" else "mcpServers"
@@ -410,11 +478,63 @@ def install_integrations(
                 "configured" if executables[name] is not None else "prepared (binary not installed)"
             )
 
+    if cursor_detected:
+        if "cursor" not in configs:
+            statuses["cursor"] = "manual setup required (~/.cursor is not a directory)"
+        else:
+            cursor_servers = configs["cursor"].get("mcpServers")
+            if cursor_servers is None:
+                cursor_servers = {}
+                configs["cursor"]["mcpServers"] = cursor_servers
+            existing_cursor_entry = cursor_servers.get(_MCP_NAME)
+            if existing_cursor_entry is not None:
+                if existing_cursor_entry == {"command": mcp_command}:
+                    cursor_owned = True
+                    cursor_write_needed = False
+                    statuses["cursor"] = (
+                        "configured"
+                        if cursor_cli is not None
+                        else "configured (CLI not on PATH)"
+                    )
+                else:
+                    cursor_owned = False
+                    cursor_write_needed = False
+                    statuses["cursor"] = "conflict (existing mcpServers.wikibricks preserved)"
+                    manual_instructions["cursor"] = cursor_manual_instructions(
+                        mcp_command,
+                        reason="existing mcpServers.wikibricks uses a different configuration",
+                    )
+            else:
+                duplicate_key = _find_existing_wikibricks_server(
+                    cursor_servers,
+                    mcp_command=mcp_command,
+                )
+                if duplicate_key is not None:
+                    cursor_owned = False
+                    cursor_write_needed = False
+                    statuses["cursor"] = f"configured (existing server '{duplicate_key}' preserved)"
+                else:
+                    cursor_servers[_MCP_NAME] = {"command": mcp_command}
+                    cursor_owned = True
+                    cursor_write_needed = True
+                    statuses["cursor"] = (
+                        "configured"
+                        if cursor_cli is not None
+                        else "configured (CLI not on PATH)"
+                    )
+
+    if not statuses and "cursor" not in manual_instructions:
+        manual_instructions["cursor"] = cursor_manual_instructions(
+            mcp_command,
+            reason="no supported client detected automatically",
+        )
+
     skill_paths = _skill_paths(
         resolved_home,
         codex=prepare_all or codex is not None,
         claude=prepare_all or claude is not None,
         pi=selected["pi"],
+        cursor=cursor_skill_allowed,
     )
     _install_skills(skill_paths)
 
@@ -422,6 +542,8 @@ def install_integrations(
         write_json_atomic(paths["pi_config"], pi_config)
         write_text_atomic(paths["pi_extension"], pi_extension)
 
+    if cursor_write_needed and "cursor" in configs:
+        write_json_atomic(paths["cursor"], configs["cursor"])
     for name in ("kimi", "kiro", "qwen", "opencode"):
         if name in configs:
             write_json_atomic(paths[name], configs[name])
@@ -444,12 +566,24 @@ def install_integrations(
     owned_files.extend(str(resolved_home / ".wikibricks" / "bin" / name) for name in launchers)
     owned_files.append(str(paths["manifest"]))
     owned_settings = {
-        name: [_OWNED_SETTINGS[name]] for name in statuses if name in _OWNED_SETTINGS
+        name: [_OWNED_SETTINGS[name]]
+        for name in statuses
+        if name in _OWNED_SETTINGS and (name != "cursor" or cursor_owned)
     }
     if wrapper_paths:
         owned_settings["omnigent"] = [
             *(f"harness.{name}.command" for name in sorted(wrapper_paths)),
         ]
+
+    clients_meta: dict[str, Any] = {}
+    if cursor_detected:
+        clients_meta["cursor"] = {
+            "kind": "standalone",
+            "cli_detected": cursor_cli is not None,
+            "config_path": str(paths["cursor"]),
+            "status": statuses["cursor"],
+            "owned": cursor_owned,
+        }
 
     manifest = {
         "schema_version": 1,
@@ -457,6 +591,7 @@ def install_integrations(
         "mode": mode,
         "mcp_command": mcp_command,
         "harnesses": statuses,
+        "clients": clients_meta,
         "owned_files": sorted(owned_files),
         "owned_settings": owned_settings,
         "launchers": launchers,
@@ -470,6 +605,7 @@ def install_integrations(
         "skill_path": str(skill_paths[0]),
         "mcp_command": mcp_command,
         "harnesses": statuses,
+        "manual_instructions": manual_instructions,
         "legacy_agent_removed": bool(legacy_agents),
         "legacy_default_unset": default_was_legacy,
     }
@@ -492,4 +628,4 @@ def install_omnigent(
     )
 
 
-__all__ = ["install_integrations", "install_omnigent"]
+__all__ = ["cursor_manual_instructions", "install_integrations", "install_omnigent"]

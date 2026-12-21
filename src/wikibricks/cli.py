@@ -249,6 +249,39 @@ def build_parser(config: "WikiBricksConfig | None" = None) -> argparse.ArgumentP
     resume.add_argument("--project", required=True, help="Explicit project key or unambiguous label")
     resume.add_argument("--query", default=None, help="Optional focus query within the project")
     resume.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output")
+    resume_actions = resume.add_mutually_exclusive_group()
+    resume_actions.add_argument(
+        "--continue-with",
+        default=None,
+        metavar="AGENT",
+        help="Preview (or with --confirm, start) a new Omnigent session in another harness",
+    )
+    resume_actions.add_argument(
+        "--reopen",
+        default=None,
+        metavar="SESSION_ID",
+        help="Preview (or with --confirm, reopen) a compatible original Omnigent session",
+    )
+    resume.add_argument(
+        "--workspace",
+        default=None,
+        help="Explicit workspace root when starting a session without an Omnigent project ID",
+    )
+    resume.add_argument(
+        "--server",
+        default=None,
+        help="Explicit Omnigent server URL validated against known configuration",
+    )
+    resume.add_argument(
+        "--confirm",
+        action="store_true",
+        help="Prompt for interactive confirmation after previewing and then launch once",
+    )
+    resume.add_argument(
+        "--offline",
+        action="store_true",
+        help="Stay offline and return a copyable brief without probing external commands",
+    )
     resume.set_defaults(handler=_command_resume)
 
     handoff = commands.add_parser("handoff", help="Save a guarded structured project checkpoint")
@@ -429,20 +462,86 @@ def _command_search(args: argparse.Namespace) -> int:
 
 
 def _command_resume(args: argparse.Namespace) -> int:
+    from wikibricks.continuation import (
+        execute_continuation,
+        interactive_confirm,
+        preview_continue_with,
+        preview_reopen_session,
+        render_continuation_preview,
+    )
     from wikibricks.continuity import build_resume_briefing
+
+    continue_with = getattr(args, "continue_with", None)
+    reopen = getattr(args, "reopen", None)
+    confirm = bool(getattr(args, "confirm", False))
+    offline = bool(getattr(args, "offline", False))
+
+    if confirm and not (continue_with or reopen):
+        print("--confirm requires --continue-with AGENT or --reopen SESSION_ID", file=sys.stderr)
+        return 2
+    if confirm and args.as_json:
+        print("--confirm cannot be combined with --json; JSON mode never launches sessions", file=sys.stderr)
+        return 2
 
     store = _store(_target(args))
     store.migrate()
-    briefing = build_resume_briefing(
-        store,
-        project=args.project,
-        query=args.query,
-    )
-    if args.as_json:
-        _print_json(briefing)
+
+    if not continue_with and not reopen:
+        briefing = build_resume_briefing(
+            store,
+            project=args.project,
+            query=args.query,
+        )
+        if args.as_json:
+            _print_json(briefing)
+        else:
+            print(briefing["briefing"])
+        return 1 if briefing["status"] == "ambiguous" else 0
+
+    if continue_with:
+        preview = preview_continue_with(
+            store,
+            project=args.project,
+            agent=continue_with,
+            query=args.query,
+            workspace=getattr(args, "workspace", None),
+            server=getattr(args, "server", None),
+            offline=offline,
+        )
     else:
-        print(briefing["briefing"])
-    return 1 if briefing["status"] == "ambiguous" else 0
+        preview = preview_reopen_session(
+            store,
+            project=args.project,
+            session_id=reopen,
+            query=args.query,
+            server=getattr(args, "server", None),
+            offline=offline,
+        )
+
+    if args.as_json:
+        _print_json(preview)
+        return 1 if preview["status"] == "ambiguous" else 0
+
+    print(render_continuation_preview(preview))
+    if not confirm:
+        if preview["can_launch"]:
+            print("\nPreview only (nothing sent). Re-run with --confirm to launch interactively.")
+        return 1 if preview["status"] == "ambiguous" else 0
+
+    if not preview["can_launch"]:
+        print(
+            f"\nCannot launch ({preview.get('reason')}): {preview.get('message')}",
+            file=sys.stderr,
+        )
+        return 1
+
+    if not interactive_confirm():
+        print("Canceled. Nothing was sent.")
+        return 1
+
+    outcome = execute_continuation(preview)
+    print(f"\nLaunch status: {outcome['status']}: {outcome['message']}")
+    return 0 if outcome["launched"] else 1
 
 
 def _command_handoff(args: argparse.Namespace) -> int:
