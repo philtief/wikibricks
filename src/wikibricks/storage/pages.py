@@ -13,6 +13,7 @@ from psycopg.types.json import Jsonb
 from wikibricks.models import SessionRecord
 from wikibricks.session_ingest import session_tags
 from wikibricks.storage.content import (
+    VersionConflictError,
     apply_page_trust,
     compute_page_trust,
     escape_like,
@@ -48,6 +49,7 @@ class PageRepository:
         confidence: float | None = None,
         verified_at: str | None = None,
         half_life_days: float | None = None,
+        expected_version: int | None = None,
     ) -> str:
         validate_trust_metadata(
             confidence=confidence,
@@ -70,6 +72,7 @@ class PageRepository:
                 confidence=confidence,
                 verified_at=verified_at,
                 half_life_days=half_life_days,
+                expected_version=expected_version,
             )
             self.store._failpoint("before_commit")
         return message
@@ -94,8 +97,15 @@ class PageRepository:
         confidence: float | None = None,
         verified_at: str | None = None,
         half_life_days: float | None = None,
+        expected_version: int | None = None,
     ) -> tuple[str, UUID | None]:
         validate_page_path(path)
+        if expected_version is not None and (
+            isinstance(expected_version, bool)
+            or not isinstance(expected_version, int)
+            or expected_version < 0
+        ):
+            raise ValueError("expected_version must be a non-negative integer")
         raw_content = (
             json.loads(content_json)
             if isinstance(content_json, str)
@@ -108,6 +118,11 @@ class PageRepository:
             verified_at=verified_at,
             half_life_days=half_life_days,
         )
+        if expected_version is not None:
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                (f"wikibricks:page:{path}",),
+            )
         existing = conn.execute(
             "SELECT p.page_id, v.version, v.content_hash, v.tags, p.status, v.content "
             "FROM pages p LEFT JOIN page_versions v "
@@ -148,6 +163,16 @@ class PageRepository:
             chunk_index=chunk_index,
         )
         if existing and existing[2] == page_hash:
+            actual_version = int(existing[1])
+            if expected_version is not None and expected_version not in (
+                actual_version,
+                actual_version - 1,
+            ):
+                raise VersionConflictError(
+                    path,
+                    expected_version=expected_version,
+                    actual_version=actual_version,
+                )
             current_id = conn.execute(
                 "SELECT current_version_id FROM pages WHERE page_id = %s",
                 (existing[0],),
@@ -155,7 +180,14 @@ class PageRepository:
             return f"Wiki page unchanged: {path}", current_id
         if existing:
             page_id, current_version, _old_hash, old_tags, _status, _old_content = existing
-            version = int(current_version) + 1
+            actual_version = int(current_version)
+            if expected_version is not None and expected_version != actual_version:
+                raise VersionConflictError(
+                    path,
+                    expected_version=expected_version,
+                    actual_version=actual_version,
+                )
+            version = actual_version + 1
             preserved = (
                 [tag for tag in (old_tags or []) if tag.startswith("llm:")]
                 if preserve_llm_tags
@@ -163,6 +195,12 @@ class PageRepository:
             )
             final_tags = list(dict.fromkeys([*(tags or []), *preserved]))
         else:
+            if expected_version is not None and expected_version != 0:
+                raise VersionConflictError(
+                    path,
+                    expected_version=expected_version,
+                    actual_version=0,
+                )
             page_id = uuid4()
             version = 1
             final_tags = tags or []

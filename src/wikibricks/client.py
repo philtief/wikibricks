@@ -126,6 +126,41 @@ class WikiClient:
         self._log("search", query=query)
         return hits
 
+    def resume(
+        self,
+        project: str,
+        *,
+        query: str | None = None,
+        max_chars: int = 2000,
+        max_references: int = 5,
+        as_of: str | None = None,
+    ) -> dict[str, Any]:
+        from wikibricks.continuity import build_resume_briefing
+
+        result = build_resume_briefing(
+            self.store,
+            project=project,
+            query=query,
+            max_chars=max_chars,
+            max_references=max_references,
+            as_of=as_of,
+        )
+        self._log("resume", path=f"projects/{result.get('project_key') or project}", query=query)
+        return result
+
+    def handoff(
+        self,
+        project: str,
+        payload: dict[str, Any],
+        *,
+        created_by: str = "agent",
+    ) -> dict[str, Any]:
+        from wikibricks.continuity import save_handoff
+
+        result = save_handoff(self, project=project, payload=payload, created_by=created_by)
+        self._log("handoff", path=result["path"])
+        return result
+
     def ingest_session(self, record: SessionRecord):
         return self.store.ingest_session(record)
 

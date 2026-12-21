@@ -102,6 +102,7 @@ class PostgresStore:
         confidence: float | None = None,
         verified_at: str | None = None,
         half_life_days: float | None = None,
+        expected_version: int | None = None,
     ) -> str:
         return self.pages.write(
             path,
@@ -117,6 +118,7 @@ class PostgresStore:
             confidence=confidence,
             verified_at=verified_at,
             half_life_days=half_life_days,
+            expected_version=expected_version,
         )
 
     def current_page_state(self, path: str) -> dict[str, Any] | None:

@@ -21,6 +21,7 @@ from wikibricks.session_ingest import (
     session_title,
 )
 from wikibricks.storage.content import (
+    VersionConflictError,
     apply_page_trust,
     canonical_hash,
     compute_page_trust,
@@ -166,8 +167,15 @@ class SQLiteStore:
         confidence: float | None = None,
         verified_at: str | None = None,
         half_life_days: float | None = None,
+        expected_version: int | None = None,
     ) -> str:
         validate_page_path(path)
+        if expected_version is not None and (
+            isinstance(expected_version, bool)
+            or not isinstance(expected_version, int)
+            or expected_version < 0
+        ):
+            raise ValueError("expected_version must be a non-negative integer")
         content = json.loads(content_json) if isinstance(content_json, str) else content_json
         if not isinstance(content, dict):
             raise TypeError("page content must be a JSON object")
@@ -202,6 +210,7 @@ class SQLiteStore:
                 confidence=confidence,
                 verified_at=verified_at,
                 half_life_days=half_life_days,
+                expected_version=expected_version,
             )
             self._failpoint("before_commit")
         return message
@@ -225,9 +234,16 @@ class SQLiteStore:
         confidence: float | None = None,
         verified_at: str | None = None,
         half_life_days: float | None = None,
+        expected_version: int | None = None,
     ) -> tuple[str, str]:
         """Write one curated page version inside an existing transaction."""
         validate_page_path(path)
+        if expected_version is not None and (
+            isinstance(expected_version, bool)
+            or not isinstance(expected_version, int)
+            or expected_version < 0
+        ):
+            raise ValueError("expected_version must be a non-negative integer")
         existing = conn.execute(
             "SELECT p.page_id, p.status, v.version, v.content_hash, v.content "
             "FROM pages p LEFT JOIN page_versions v "
@@ -268,15 +284,37 @@ class SQLiteStore:
         if existing:
             if existing["status"] != "active":
                 raise RuntimeError(f"curation target is not active: {path}")
+            actual_version = int(existing["version"])
             if existing["content_hash"] == page_hash:
+                if expected_version is not None and expected_version not in (
+                    actual_version,
+                    actual_version - 1,
+                ):
+                    raise VersionConflictError(
+                        path,
+                        expected_version=expected_version,
+                        actual_version=actual_version,
+                    )
                 current = conn.execute(
                     "SELECT current_version_id FROM pages WHERE page_id = ?",
                     (existing["page_id"],),
                 ).fetchone()[0]
                 return f"Wiki page unchanged: {path}", str(current)
+            if expected_version is not None and expected_version != actual_version:
+                raise VersionConflictError(
+                    path,
+                    expected_version=expected_version,
+                    actual_version=actual_version,
+                )
             page_id = existing["page_id"]
-            version = int(existing["version"]) + 1
+            version = actual_version + 1
         else:
+            if expected_version is not None and expected_version != 0:
+                raise VersionConflictError(
+                    path,
+                    expected_version=expected_version,
+                    actual_version=0,
+                )
             page_id = str(uuid4())
             version = 1
             conn.execute(

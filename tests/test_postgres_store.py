@@ -405,3 +405,46 @@ def test_postgres_search_annotates_and_reranks_by_freshness(store: PostgresStore
     raw = store.search("pgtrustmarker", num_results=5, freshness=None, as_of=as_of)
     assert [hit["path"] for hit in raw[:2]] == ["topics/pg-stale", "topics/pg-fresh"]
 
+
+def test_postgres_guarded_expected_version_and_scoped_search(store: PostgresStore):
+    from wikibricks.projects import register_project
+    from wikibricks.storage.content import VersionConflictError
+
+    register_project(store, project_key="pg-a", label="PG A", topic_path="topics/pg-a")
+    register_project(store, project_key="pg-b", label="PG B", topic_path="topics/pg-b")
+
+    msg1 = store.write_page(
+        "projects/pg-a/handoff",
+        "PG A handoff",
+        {"summary": "done", "body": "## Next action\nVerify"},
+        tags=["handoff", "project:pg-a"],
+        expected_version=0,
+    )
+    assert msg1.startswith("Wrote wiki page:")
+    replay = store.write_page(
+        "projects/pg-a/handoff",
+        "PG A handoff",
+        {"summary": "done", "body": "## Next action\nVerify"},
+        tags=["handoff", "project:pg-a"],
+        expected_version=0,
+    )
+    assert replay.startswith("Wiki page unchanged:")
+    with pytest.raises(VersionConflictError):
+        store.write_page(
+            "projects/pg-a/handoff",
+            "PG A handoff",
+            {"summary": "divergent", "body": "## Next action\nOther"},
+            tags=["handoff", "project:pg-a"],
+            expected_version=0,
+        )
+
+    store.write_page(
+        "topics/pg-b",
+        "PG B",
+        {"summary": "done", "body": "Verify foreign"},
+        tags=["project:pg-b"],
+    )
+    scoped = store.search("Verify", num_results=5, project="pg-a")
+    assert [hit["path"] for hit in scoped] == ["projects/pg-a/handoff"]
+
+

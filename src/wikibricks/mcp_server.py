@@ -87,8 +87,22 @@ def _build_tools() -> dict[str, Any]:
             )
         return pages
 
+    def wiki_search(
+        query: str,
+        k: int = 5,
+        project: str | None = None,
+        mode: str = "search",
+    ):
+        if mode == "search":
+            return client.search(query, num_results=k, project=project)
+        if mode == "resume":
+            if not project or not str(project).strip():
+                raise ValueError("project is required when mode='resume'")
+            return client.resume(project=project, query=query or None)
+        raise ValueError(f"unsupported wiki_search mode: {mode!r}; expected 'search' or 'resume'")
+
     tools = {
-        "wiki_search": lambda query, k=5: client.search(query, num_results=k),
+        "wiki_search": wiki_search,
         "wiki_read_full": client.read_page,
         "wiki_index": wiki_index,
         "wiki_write_page": write_tools["wiki_write_page"],

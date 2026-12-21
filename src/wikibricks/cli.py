@@ -242,7 +242,25 @@ def build_parser(config: "WikiBricksConfig | None" = None) -> argparse.ArgumentP
     search = commands.add_parser("search", help="Search local memory")
     search.add_argument("query")
     search.add_argument("-k", type=int, default=config.search_default_results)
+    search.add_argument("--project", default=None, help="Optional project key to scope search")
     search.set_defaults(handler=_command_search)
+
+    resume = commands.add_parser("resume", help="Build a bounded resume briefing for a project")
+    resume.add_argument("--project", required=True, help="Explicit project key or unambiguous label")
+    resume.add_argument("--query", default=None, help="Optional focus query within the project")
+    resume.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output")
+    resume.set_defaults(handler=_command_resume)
+
+    handoff = commands.add_parser("handoff", help="Save a guarded structured project checkpoint")
+    handoff.add_argument("--project", required=True, help="Project key for the checkpoint")
+    handoff.add_argument(
+        "--stdin",
+        action="store_true",
+        required=True,
+        help="Read the structured checkpoint JSON object from stdin",
+    )
+    handoff.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output")
+    handoff.set_defaults(handler=_command_handoff)
 
     check = commands.add_parser("check", help="Validate local database invariants")
     check.set_defaults(handler=_command_check)
@@ -406,7 +424,64 @@ def _command_install(args: argparse.Namespace) -> int:
 def _command_search(args: argparse.Namespace) -> int:
     store = _store(_target(args))
     store.migrate()
-    _print_json(store.search(args.query, num_results=args.k))
+    _print_json(store.search(args.query, num_results=args.k, project=args.project))
+    return 0
+
+
+def _command_resume(args: argparse.Namespace) -> int:
+    from wikibricks.continuity import build_resume_briefing
+
+    store = _store(_target(args))
+    store.migrate()
+    briefing = build_resume_briefing(
+        store,
+        project=args.project,
+        query=args.query,
+    )
+    if args.as_json:
+        _print_json(briefing)
+    else:
+        print(briefing["briefing"])
+    return 1 if briefing["status"] == "ambiguous" else 0
+
+
+def _command_handoff(args: argparse.Namespace) -> int:
+    from wikibricks.client import WikiClient
+    from wikibricks.continuity import VersionConflictError, save_handoff
+    from wikibricks.projects import AmbiguousProjectError
+
+    raw = sys.stdin.read()
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        print(f"Invalid handoff JSON: {exc}", file=sys.stderr)
+        return 2
+
+    client = WikiClient(_target(args))
+    try:
+        result = save_handoff(
+            client,
+            project=args.project,
+            payload=payload,
+            created_by="cli",
+        )
+    except (VersionConflictError, AmbiguousProjectError) as exc:
+        if args.as_json:
+            _print_json({"status": "conflict", "error": str(exc)})
+        else:
+            print(str(exc), file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    if args.as_json:
+        _print_json(result)
+    else:
+        print(
+            f"Saved checkpoint {result['path']} (version {result['version']}, "
+            f"status: {result['status']}). {result['sync_note']}"
+        )
     return 0
 
 
