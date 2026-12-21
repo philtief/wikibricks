@@ -108,6 +108,18 @@ def _parse_json_list(raw: Any) -> list[Any]:
     return []
 
 
+def _resolve_runtime(harness: str | None, agent: str | None, meta: dict[str, Any]) -> str:
+    """Resolve the actual runtime name without collapsing omnigent runtimes or hiding unknowns."""
+    og_h = str(meta.get("omnigent_harness") or "").strip()
+    if og_h:
+        return og_h
+    raw_h = str(harness or "").strip()
+    raw_a = str(agent or "").strip()
+    if raw_h.lower() == "omnigent":
+        return raw_a or "unknown"
+    return raw_h or "unknown"
+
+
 def harness_activity_summary(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """Count distinct sessions by actual runtime with explicit unknown category and UTC dates."""
     rows = conn.execute(
@@ -115,6 +127,8 @@ def harness_activity_summary(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         "  CASE "
         "    WHEN NULLIF(TRIM(json_extract(metadata, '$.omnigent_harness')), '') IS NOT NULL "
         "      THEN TRIM(json_extract(metadata, '$.omnigent_harness')) "
+        "    WHEN LOWER(TRIM(COALESCE(harness, ''))) = 'omnigent' AND NULLIF(TRIM(agent), '') IS NOT NULL "
+        "      THEN TRIM(agent) "
         "    WHEN NULLIF(TRIM(harness), '') IS NULL OR LOWER(TRIM(harness)) = 'omnigent' "
         "      THEN 'unknown' "
         "    ELSE TRIM(harness) "
@@ -229,11 +243,11 @@ def list_projects_summary(conn: sqlite3.Connection) -> dict[str, Any]:
 
     sess_map = session_project_map(conn)
     sess_rows = conn.execute(
-        "SELECT session_id, harness, COALESCE(source_updated_at, started_at, updated_at), metadata "
+        "SELECT session_id, harness, agent, COALESCE(source_updated_at, started_at, updated_at), metadata "
         "FROM sessions"
     ).fetchall()
     stats: dict[str, dict[str, Any]] = {}
-    for sid, harness, ts, raw_meta in sess_rows:
+    for sid, harness, agent, ts, raw_meta in sess_rows:
         res = sess_map.get(str(sid))
         if not res or not res.resolved or not res.project_key:
             continue
@@ -244,7 +258,7 @@ def list_projects_summary(conn: sqlite3.Connection) -> dict[str, Any]:
         if iso_ts and (st["last_activity_at"] is None or iso_ts > st["last_activity_at"]):
             st["last_activity_at"] = iso_ts
             meta = _parse_json_obj(raw_meta)
-            st["last_harness"] = str(meta.get("omnigent_harness") or harness or "unknown")
+            st["last_harness"] = _resolve_runtime(harness, agent, meta)
 
     items: list[dict[str, Any]] = []
     for info in projects:
@@ -394,14 +408,14 @@ def project_detail_data(store: Any, project_key: str) -> dict[str, Any]:
             sess_rows = conn.execute(
                 "SELECT session_id, external_id, harness, page_path, title, workspace, "
                 "       COALESCE(source_updated_at, started_at, updated_at), "
-                "       (source_updated_at IS NULL AND started_at IS NULL) AS is_fallback, metadata "
+                "       (source_updated_at IS NULL AND started_at IS NULL) AS is_fallback, metadata, agent "
                 f"FROM sessions WHERE session_id IN ({placeholders}) "
                 "ORDER BY 7 DESC, session_id ASC LIMIT 50",
                 sorted(membership.session_ids),
             ).fetchall()
             for row in sess_rows:
                 meta = _parse_json_obj(row[8])
-                runtime = str(meta.get("omnigent_harness") or row[2] or "unknown")
+                runtime = _resolve_runtime(row[2], row[9], meta)
                 item = {
                     "session_id": str(row[0]),
                     "external_id": str(row[1] or ""),
@@ -470,7 +484,7 @@ def page_evidence_data(conn: sqlite3.Connection, page: Mapping[str, Any]) -> dic
         for row in conn.execute(
             "SELECT session_id, external_id, harness, page_path, title, "
             "       COALESCE(source_updated_at, started_at, updated_at), "
-            "       (source_updated_at IS NULL AND started_at IS NULL) AS is_fallback, metadata "
+            "       (source_updated_at IS NULL AND started_at IS NULL) AS is_fallback, metadata, agent "
             f"FROM sessions WHERE session_id IN ({placeholders}) "
             f"   OR external_id IN ({placeholders}) OR page_path IN ({placeholders})",
             all_candidates + all_candidates + all_candidates,
@@ -480,7 +494,7 @@ def page_evidence_data(conn: sqlite3.Connection, page: Mapping[str, Any]) -> dic
                 "kind": "meeting" if row[2] == "meeting-notes" else "session",
                 "path": str(row[3]),
                 "title": str(row[4] or row[1] or row[0]),
-                "runtime": str(meta.get("omnigent_harness") or row[2] or "unknown"),
+                "runtime": _resolve_runtime(row[2], row[8], meta),
                 "timestamp": normalize_utc_iso(row[5]),
                 "uses_import_time_fallback": bool(row[6]),
                 "available": True,
@@ -588,7 +602,7 @@ def page_evidence_data(conn: sqlite3.Connection, page: Mapping[str, Any]) -> dic
         topic_sess_rows = conn.execute(
             "SELECT s.session_id, s.page_path, s.title, s.harness, "
             "       COALESCE(s.source_updated_at, s.started_at, s.updated_at), "
-            "       (s.source_updated_at IS NULL AND s.started_at IS NULL), s.metadata "
+            "       (s.source_updated_at IS NULL AND s.started_at IS NULL), s.metadata, s.agent "
             "FROM session_topics st JOIN sessions s ON s.session_id = st.session_id "
             "WHERE st.page_path = ? ORDER BY 5 DESC, s.session_id ASC LIMIT 10",
             (page_path,),
@@ -605,7 +619,7 @@ def page_evidence_data(conn: sqlite3.Connection, page: Mapping[str, Any]) -> dic
                     "kind": "meeting" if row[3] == "meeting-notes" else "session",
                     "path": spath,
                     "title": str(row[2] or spath),
-                    "runtime": str(meta.get("omnigent_harness") or row[3] or "unknown"),
+                    "runtime": _resolve_runtime(row[3], row[7], meta),
                     "timestamp": normalize_utc_iso(row[4]),
                     "uses_import_time_fallback": bool(row[5]),
                     "available": True,
@@ -704,7 +718,7 @@ def query_timeline(
         sess_rows = conn.execute(
             "SELECT session_id, harness, page_path, title, "
             "       COALESCE(source_updated_at, started_at, updated_at), "
-            "       (source_updated_at IS NULL AND started_at IS NULL) AS is_fallback, metadata "
+            "       (source_updated_at IS NULL AND started_at IS NULL) AS is_fallback, metadata, agent "
             "FROM sessions"
         ).fetchall()
         for row in sess_rows:
@@ -716,7 +730,7 @@ def query_timeline(
             if filter_type and filter_type != etype:
                 continue
             meta = _parse_json_obj(row[6])
-            runtime = str(meta.get("omnigent_harness") or raw_harness or "unknown")
+            runtime = _resolve_runtime(raw_harness, row[7], meta)
             if filter_harness and runtime != filter_harness:
                 continue
             ts = normalize_utc_iso(row[4])
@@ -1001,7 +1015,7 @@ def focused_graph_data(
     for srow in conn.execute(
         "SELECT session_id, external_id, harness, page_path, title, "
         "       COALESCE(source_updated_at, started_at, updated_at), "
-        "       (source_updated_at IS NULL AND started_at IS NULL), metadata "
+        "       (source_updated_at IS NULL AND started_at IS NULL), metadata, agent "
         "FROM sessions"
     ).fetchall():
         sid = str(srow[0])
@@ -1009,13 +1023,7 @@ def focused_graph_data(
             continue
         meta = _parse_json_obj(srow[7])
         raw_h = str(srow[2] or "").strip()
-        og_h = str(meta.get("omnigent_harness") or "").strip()
-        if og_h:
-            runtime = og_h
-        elif not raw_h or raw_h.lower() == "omnigent":
-            runtime = "unknown"
-        else:
-            runtime = raw_h
+        runtime = _resolve_runtime(raw_h, srow[8], meta)
         spath = str(srow[3])
         session_by_path[spath] = {
             "session_id": sid,
@@ -1400,6 +1408,23 @@ def focused_graph_data(
     if active_focus and active_focus in pages_by_path:
         fnode = pages_by_path[active_focus]
         evidence = page_evidence_data(conn, fnode)
+        if allowed_page_ids is not None:
+            scoped_paths = set(pages_by_path.keys()) | set(session_by_path.keys())
+            evidence = {
+                **evidence,
+                "explicit": [
+                    item
+                    for item in evidence.get("explicit") or []
+                    if not item.get("available")
+                    or not item.get("path")
+                    or str(item.get("path")) in scoped_paths
+                ],
+                "inferred": [
+                    item
+                    for item in evidence.get("inferred") or []
+                    if str(item.get("path") or "") in scoped_paths
+                ],
+            }
         incident = [
             e
             for e in selected_edges

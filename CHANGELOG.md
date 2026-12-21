@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.19.0 - 2026-12-21
+
+- Project identity and scoped recall: added immutable schema migrations
+  (`0005_projects.sql` for SQLite and `0008_projects.sql` for PostgreSQL) with a
+  shared project resolver across workspace roots, Omnigent project metadata,
+  explicit project keys, and unfiled session tracking. Search, page reads, and
+  graph neighbors accept optional project scoping while preserving existing
+  unscoped workflows.
+- Cross-harness handoffs and guarded resume briefings: added
+  `wikibricks handoff --stdin` and `wikibricks resume` for offline project
+  checkpoints and briefings. Guarded transactional writes support
+  `expected_version` optimistic locking and idempotent replay across both SQLite
+  and PostgreSQL. Kept the exact five MCP tool names (`wiki_search`,
+  `wiki_read_full`, `wiki_index`, `wiki_write_page`, `wiki_promote_answer`),
+  extending `wiki_search` with optional `project` and `mode="resume"` and
+  `wiki_write_page` with `expected_version`, `source_paths`, and `harness`.
+- Standalone Cursor support and preview-first continuation: `wikibricks install`
+  detects standalone Cursor (`~/.cursor/mcp.json` and
+  `~/.cursor/skills/wikibricks-memory/SKILL.md`), preserves unrelated or
+  malformed entries, and distinguishes standalone `cursor` from Omnigent's
+  `cursor-native`. Added `wikibricks resume --continue-with` and `--reopen`
+  with mandatory preview before any launch, interactive confirmation or
+  `--confirm`, stdin briefing delivery, and copyable offline fallbacks.
+- Opt-in bounded incremental capture: added disabled-by-default `capture.local`
+  and `capture.omnigent_server` configuration with per-source SQLite leases,
+  bounded list pagination, overlap deduplication, cursor preservation, backoff
+  retry state, and independent archive sync retries.
+- Shared offline diagnostics (`wikibricks doctor` and `/health`): added a
+  read-only SQLite diagnostic report covering database access, schema
+  migrations, configured clients, incremental capture state, remote sync
+  backlog, and optional tools, with secret and path redaction and exit codes
+  `0` (ok), `1` (warning), and `2` (error).
+- Personal browser views and evidence attribution: upgraded `wikibricks browse`
+  with a read-only Today dashboard (`/`), `/digest`, `/projects`,
+  `/project/<key>`, keyset-paginated `/timeline`, `/health`, and "How did we
+  learn this?" evidence panels on `/page/<path>` that separate explicit
+  citations from inferred associations and preserve pruned or absent source
+  references without exposing raw transcripts by default.
+- Focused interactive project graph: upgraded `/graph` with project scoping,
+  depth/kind/confidence/harness/date filters, a 40-node bound with explicit
+  truncation reporting, honest edge-creation dates, a selected-node evidence
+  panel, link-driven recentering with browser history support, parity between
+  Graphviz and pure-Python SVG renderers, and an accessible list view.
+- Safe single-group review decisions: added deterministic group `preview_id`
+  fingerprints, bounded escaped unified diffs, and transactional
+  `wikibricks sync review RUN_ID GROUP_ID` (`approve`, `keep-local`, `defer`)
+  with interactive confirmation and concurrent-edit conflict protection.
+  Updated `/review` and `_meta/curation-review` to separate ready proposals from
+  stale or conflicting groups and emit single-group CLI commands only.
+
 ## 0.18.0 - 2026-12-01
 
 - Graphify-inspired recall and maintenance
