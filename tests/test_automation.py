@@ -246,3 +246,89 @@ def test_background_cycle_does_not_scrape_omnigent_database(tmp_path: Path):
 
     assert "omnigent" not in result
     assert store.read_page(f"omnigent-sessions/u/2026/08/30/{conversation_id}") is None
+
+
+def test_failed_archive_sync_retries_independently_without_rerunning_maintenance(
+    postgres_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    store = PostgresStore(postgres_url)
+    store.migrate()
+    store.clear_all()
+    config = replace(
+        load_config(home=tmp_path, environ={"WIKIBRICKS_DATABASE_URL": postgres_url}),
+        sync_profile="test-prof",
+        sync_project="wikibricks",
+    )
+    remote_calls = 0
+    maint_calls = 0
+
+    def flaky_remote(*_args, **_kwargs):
+        nonlocal remote_calls
+        remote_calls += 1
+        if remote_calls == 1:
+            raise RuntimeError("remote temporarily down")
+        return {"status": "complete"}
+
+    def count_maint(target):
+        nonlocal maint_calls
+        maint_calls += 1
+        return {"ok": True}
+
+    monkeypatch.setattr("wikibricks.automation.run_remote_cycle", flaky_remote)
+    monkeypatch.setattr("wikibricks.maintenance.curate_database", count_maint)
+
+    first = run_background_cycle(config, now=800_000)
+    assert first["remote_error"] == "remote temporarily down"
+    assert first["maintenance"]["ok"] is True
+    assert remote_calls == 1
+    assert maint_calls == 1
+
+    # Before backoff (60s later): neither remote nor maintenance runs.
+    too_soon = run_background_cycle(config, now=800_060)
+    assert "remote" not in too_soon
+    assert "maintenance" not in too_soon
+    assert remote_calls == 1
+    assert maint_calls == 1
+
+    # After 300s backoff (on wake): remote retries and succeeds WITHOUT rerunning completed maintenance!
+    recovered = run_background_cycle(config, now=800_305)
+    assert recovered["remote"] == {"status": "complete"}
+    assert "maintenance" not in recovered
+    assert remote_calls == 2
+    assert maint_calls == 1
+
+
+def test_busy_remote_sync_does_not_block_opt_in_local_capture(tmp_path: Path):
+    from wikibricks.automation import _REMOTE_LOCK_NAME
+
+    database_path = tmp_path / "wikibricks.db"
+    store = SQLiteStore(database_path)
+    store.migrate()
+    chat_db = tmp_path / "chat.db"
+    conversation_id, writer = _omnigent_db(chat_db)
+    config = replace(
+        load_config(
+            home=tmp_path,
+            environ={"WIKIBRICKS_DATABASE_PATH": str(database_path)},
+        ),
+        sync_profile="test-prof",
+        sync_project="wikibricks",
+        capture_local_enabled=True,
+        capture_local_db_path=chat_db,
+        capture_local_user_id="dev",
+    )
+    try:
+        # Hold the remote archive sync lease to simulate a slow remote sync in another worker.
+        assert store.acquire_lease(_REMOTE_LOCK_NAME, "slow-sync-worker", 600, now=900_000)
+        result = run_background_cycle(config, now=900_001)
+    finally:
+        store.release_lease(_REMOTE_LOCK_NAME, "slow-sync-worker")
+        writer.close()
+
+    assert result["remote_status"] == "busy"
+    assert result["capture_local"]["status"] == "ok"
+    assert result["capture_local"]["imported"] == 1
+    assert store.read_page(f"omnigent-sessions/dev/2026/08/30/{conversation_id}") is not None
+

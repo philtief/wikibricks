@@ -103,3 +103,73 @@ def test_jsonl_import_reports_bad_records_without_aborting_batch(
 
     assert result == {"scanned": 2, "imported": 1, "errors": 1}
     assert PostgresStore(postgres_url).read_page("other-sessions/u/1970/01/01/ok") is not None
+
+
+def test_local_capture_tick_handles_equal_timestamp_overlap_and_shared_lease(tmp_path: Path):
+    from dataclasses import replace
+
+    from wikibricks.capture import (
+        CAPTURE_STATE_LOCAL,
+        LEASE_CAPTURE_LOCAL,
+        capture_local_tick,
+    )
+    from wikibricks.config import load_config
+    from wikibricks.storage.sqlite_store import SQLiteStore
+
+    chat_db = tmp_path / "chat.db"
+    first_id = _omnigent_db(chat_db)  # id = "aa"*16, updated_at = 1788087600
+    target_db = tmp_path / "memory.db"
+    store = SQLiteStore(target_db)
+    store.migrate()
+
+    cfg = replace(
+        load_config(home=tmp_path, environ={"WIKIBRICKS_DATABASE_PATH": str(target_db)}),
+        capture_local_enabled=True,
+        capture_local_db_path=chat_db,
+        capture_local_user_id="dev",
+        capture_interval_seconds=300,
+        capture_max_exports_per_tick=10,
+    )
+
+    first = capture_local_tick(store, cfg, now=1000.0)
+    assert first["status"] == "ok"
+    assert first["imported"] == 1
+
+    # Insert a new conversation with the EXACT SAME updated_at but lexicographically smaller ID ("00"*16 < "aa"*16)!
+    smaller_id = bytes.fromhex("00" * 16)
+    with sqlite3.connect(chat_db) as conn:
+        agent_id = bytes.fromhex("bb" * 16)
+        conn.execute(
+            "INSERT INTO conversations VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (smaller_id, 1788084000, 1788087600, "Same second session", 0, agent_id, 0),
+        )
+        conn.execute(
+            "INSERT INTO conversation_items VALUES (?, ?, ?, ?, ?)",
+            (smaller_id, 0, 0, 1, json.dumps({"role": "user", "content": "same second note"})),
+        )
+        conn.commit()
+
+    second = capture_local_tick(store, cfg, now=1400.0)
+    assert second["status"] == "ok"
+    assert second["imported"] == 1
+    assert store.read_page(f"omnigent-sessions/dev/2026/08/30/{first_id}") is not None
+    assert store.read_page(f"omnigent-sessions/dev/2026/08/30/{'00' * 16}") is not None
+
+    # Repeated delivery imports nothing new.
+    third = capture_local_tick(store, cfg, now=1800.0)
+    assert third["status"] == "ok"
+    assert third["imported"] == 0
+
+    # Shared lease prevents concurrent worker overlap.
+    assert store.acquire_lease(LEASE_CAPTURE_LOCAL, "mcp-worker-1", 300, now=2200.0)
+    try:
+        busy = capture_local_tick(store, cfg, now=2200.0)
+        assert busy == {"status": "busy"}
+    finally:
+        assert store.release_lease(LEASE_CAPTURE_LOCAL, "mcp-worker-1")
+
+    state = store.get_sync_cursor(CAPTURE_STATE_LOCAL)
+    assert state["last_success_at"] == 1800.0
+    assert state["last_session_updated_at"] == 1788087600
+    assert str(chat_db) not in json.dumps(state)
+

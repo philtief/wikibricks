@@ -32,6 +32,27 @@ _ALLOWED = {
         "endpoint": None,
         "database": None,
     },
+    "capture": {
+        "interval_seconds": None,
+        "max_exports_per_tick": None,
+        "max_list_pages_per_tick": None,
+        "max_tick_seconds": None,
+        "request_timeout_seconds": None,
+        "export_timeout_seconds": None,
+        "local": {
+            "enabled": None,
+            "db_path": None,
+            "user_id": None,
+            "since_days": None,
+        },
+        "omnigent_server": {
+            "enabled": None,
+            "server": None,
+            "profile": None,
+            "user_id": None,
+            "since_days": None,
+        },
+    },
     "projects": None,
 }
 
@@ -56,6 +77,21 @@ class WikiBricksConfig:
     sync_endpoint: str
     sync_database: str
     projects: Mapping[str, Mapping[str, Any]] = None  # type: ignore[assignment]
+    capture_interval_seconds: int = 300
+    capture_max_exports_per_tick: int = 20
+    capture_max_list_pages_per_tick: int = 5
+    capture_max_tick_seconds: int = 120
+    capture_request_timeout_seconds: int = 15
+    capture_export_timeout_seconds: int = 60
+    capture_local_enabled: bool = False
+    capture_local_db_path: Path | None = None
+    capture_local_user_id: str | None = None
+    capture_local_since_days: int = 0
+    capture_omnigent_server_enabled: bool = False
+    capture_omnigent_server: str | None = None
+    capture_omnigent_server_profile: str | None = None
+    capture_omnigent_server_user_id: str | None = None
+    capture_omnigent_server_since_days: int = 0
 
     def __post_init__(self) -> None:
         if self.projects is None:
@@ -166,6 +202,36 @@ def _environment_overlay(environ: Mapping[str, str]) -> dict[str, Any]:
         "WIKIBRICKS_SYNC_ENDPOINT": ("sync", "endpoint", str),
         "WIKIBRICKS_SYNC_DATABASE": ("sync", "database", str),
     }
+    nested_mappings: dict[str, tuple[tuple[str, ...], Any]] = {
+        "WIKIBRICKS_CAPTURE_INTERVAL_SECONDS": (("capture", "interval_seconds"), int),
+        "WIKIBRICKS_CAPTURE_MAX_EXPORTS_PER_TICK": (("capture", "max_exports_per_tick"), int),
+        "WIKIBRICKS_CAPTURE_MAX_LIST_PAGES_PER_TICK": (("capture", "max_list_pages_per_tick"), int),
+        "WIKIBRICKS_CAPTURE_MAX_TICK_SECONDS": (("capture", "max_tick_seconds"), int),
+        "WIKIBRICKS_CAPTURE_LOCAL_ENABLED": (("capture", "local", "enabled"), str),
+        "WIKIBRICKS_CAPTURE_LOCAL_DB_PATH": (("capture", "local", "db_path"), str),
+        "WIKIBRICKS_CAPTURE_LOCAL_USER_ID": (("capture", "local", "user_id"), str),
+        "WIKIBRICKS_CAPTURE_LOCAL_SINCE_DAYS": (("capture", "local", "since_days"), int),
+        "WIKIBRICKS_CAPTURE_OMNIGENT_SERVER_ENABLED": (
+            ("capture", "omnigent_server", "enabled"),
+            str,
+        ),
+        "WIKIBRICKS_CAPTURE_OMNIGENT_SERVER": (
+            ("capture", "omnigent_server", "server"),
+            str,
+        ),
+        "WIKIBRICKS_CAPTURE_OMNIGENT_PROFILE": (
+            ("capture", "omnigent_server", "profile"),
+            str,
+        ),
+        "WIKIBRICKS_CAPTURE_OMNIGENT_USER_ID": (
+            ("capture", "omnigent_server", "user_id"),
+            str,
+        ),
+        "WIKIBRICKS_CAPTURE_OMNIGENT_SINCE_DAYS": (
+            ("capture", "omnigent_server", "since_days"),
+            int,
+        ),
+    }
     for name, (section, key, convert) in mappings.items():
         if name not in environ:
             continue
@@ -175,6 +241,18 @@ def _environment_overlay(environ: Mapping[str, str]) -> dict[str, Any]:
         except ValueError as exc:
             raise ValueError(f"{name} has an invalid value") from exc
         result.setdefault(section, {})[key] = value
+    for name, (path_keys, convert) in nested_mappings.items():
+        if name not in environ:
+            continue
+        raw = environ[name]
+        try:
+            value = convert(raw)
+        except ValueError as exc:
+            raise ValueError(f"{name} has an invalid value") from exc
+        cursor = result
+        for part in path_keys[:-1]:
+            cursor = cursor.setdefault(part, {})
+        cursor[path_keys[-1]] = value
     return result
 
 
@@ -282,6 +360,90 @@ def load_config(
     assert sync_endpoint is not None
     assert sync_database is not None
     validated_projects = _validate_projects(value.get("projects"))
+    capture = value["capture"]
+    capture_interval_seconds = _integer(
+        capture["interval_seconds"],
+        "capture.interval_seconds",
+        minimum=1,
+        maximum=86400,
+    )
+    capture_max_exports_per_tick = _integer(
+        capture["max_exports_per_tick"],
+        "capture.max_exports_per_tick",
+        minimum=1,
+        maximum=1000,
+    )
+    capture_max_list_pages_per_tick = _integer(
+        capture["max_list_pages_per_tick"],
+        "capture.max_list_pages_per_tick",
+        minimum=1,
+        maximum=100,
+    )
+    capture_max_tick_seconds = _integer(
+        capture["max_tick_seconds"],
+        "capture.max_tick_seconds",
+        minimum=1,
+        maximum=3600,
+    )
+    capture_request_timeout_seconds = _integer(
+        capture["request_timeout_seconds"],
+        "capture.request_timeout_seconds",
+        minimum=1,
+        maximum=300,
+    )
+    capture_export_timeout_seconds = _integer(
+        capture["export_timeout_seconds"],
+        "capture.export_timeout_seconds",
+        minimum=1,
+        maximum=600,
+    )
+    capture_local = capture["local"]
+    capture_local_enabled = _boolean(capture_local["enabled"], "capture.local.enabled")
+    raw_local_db = _string(capture_local["db_path"], "capture.local.db_path", optional=True)
+    if raw_local_db is None:
+        capture_local_db_path = None
+    elif raw_local_db.startswith("~/"):
+        capture_local_db_path = user_home / raw_local_db[2:]
+    else:
+        capture_local_db_path = Path(raw_local_db).expanduser()
+    capture_local_user_id = _string(
+        capture_local["user_id"], "capture.local.user_id", optional=True
+    )
+    capture_local_since_days = _integer(
+        capture_local["since_days"],
+        "capture.local.since_days",
+        minimum=0,
+        maximum=3650,
+    )
+    if capture_local_enabled and not capture_local_user_id:
+        raise ValueError("capture.local.user_id is required when capture.local.enabled is true")
+
+    capture_server = capture["omnigent_server"]
+    capture_server_enabled = _boolean(
+        capture_server["enabled"], "capture.omnigent_server.enabled"
+    )
+    capture_server_url = _string(
+        capture_server["server"], "capture.omnigent_server.server", optional=True
+    )
+    capture_server_profile = _string(
+        capture_server["profile"], "capture.omnigent_server.profile", optional=True
+    )
+    capture_server_user_id = _string(
+        capture_server["user_id"], "capture.omnigent_server.user_id", optional=True
+    )
+    capture_server_since_days = _integer(
+        capture_server["since_days"],
+        "capture.omnigent_server.since_days",
+        minimum=0,
+        maximum=3650,
+    )
+    if capture_server_enabled and not (
+        capture_server_url and capture_server_profile and capture_server_user_id
+    ):
+        raise ValueError(
+            "capture.omnigent_server requires explicit server, profile, and user_id when enabled"
+        )
+
     return WikiBricksConfig(
         database_path=resolved_database_path,
         database_url=database_url,
@@ -301,6 +463,21 @@ def load_config(
         sync_endpoint=sync_endpoint,
         sync_database=sync_database,
         projects=validated_projects,
+        capture_interval_seconds=capture_interval_seconds,
+        capture_max_exports_per_tick=capture_max_exports_per_tick,
+        capture_max_list_pages_per_tick=capture_max_list_pages_per_tick,
+        capture_max_tick_seconds=capture_max_tick_seconds,
+        capture_request_timeout_seconds=capture_request_timeout_seconds,
+        capture_export_timeout_seconds=capture_export_timeout_seconds,
+        capture_local_enabled=capture_local_enabled,
+        capture_local_db_path=capture_local_db_path,
+        capture_local_user_id=capture_local_user_id,
+        capture_local_since_days=capture_local_since_days,
+        capture_omnigent_server_enabled=capture_server_enabled,
+        capture_omnigent_server=capture_server_url,
+        capture_omnigent_server_profile=capture_server_profile,
+        capture_omnigent_server_user_id=capture_server_user_id,
+        capture_omnigent_server_since_days=capture_server_since_days,
     )
 
 

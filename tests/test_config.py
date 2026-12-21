@@ -127,3 +127,46 @@ def test_cli_build_parser_uses_config_database_url_and_sync_defaults(tmp_path: P
     assert parsed_sync.branch == "staging"
     assert parsed_sync.endpoint == "secondary"
     assert parsed_sync.database == "custom_db"
+
+
+def test_capture_config_defaults_disabled_and_requires_explicit_identity(tmp_path: Path):
+    defaults = load_config(home=tmp_path, environ={})
+    assert defaults.capture_local_enabled is False
+    assert defaults.capture_omnigent_server_enabled is False
+    assert defaults.capture_interval_seconds == 300
+    assert defaults.capture_max_exports_per_tick == 20
+    assert defaults.capture_max_list_pages_per_tick == 5
+    assert defaults.capture_max_tick_seconds == 120
+
+    # Sync profile never implies permission for Omnigent server capture.
+    with pytest.raises(ValueError, match="explicit server, profile, and user_id"):
+        load_config(
+            home=tmp_path,
+            environ={
+                "WIKIBRICKS_SYNC_PROFILE": "lakebase-prof",
+                "WIKIBRICKS_CAPTURE_OMNIGENT_SERVER_ENABLED": "true",
+                "WIKIBRICKS_CAPTURE_OMNIGENT_SERVER": "https://og.example.test",
+            },
+        )
+
+    with pytest.raises(ValueError, match="capture.local.user_id"):
+        load_config(
+            home=tmp_path,
+            environ={"WIKIBRICKS_CAPTURE_LOCAL_ENABLED": "true"},
+        )
+
+    enabled = load_config(
+        home=tmp_path,
+        environ={
+            "WIKIBRICKS_CAPTURE_LOCAL_ENABLED": "true",
+            "WIKIBRICKS_CAPTURE_LOCAL_USER_ID": "dev",
+            "WIKIBRICKS_CAPTURE_OMNIGENT_SERVER_ENABLED": "true",
+            "WIKIBRICKS_CAPTURE_OMNIGENT_SERVER": "https://og.example.test",
+            "WIKIBRICKS_CAPTURE_OMNIGENT_PROFILE": "og-prof",
+            "WIKIBRICKS_CAPTURE_OMNIGENT_USER_ID": "dev",
+        },
+    )
+    assert enabled.capture_local_enabled is True
+    assert enabled.capture_omnigent_server_enabled is True
+    assert enabled.capture_omnigent_server_profile == "og-prof"
+

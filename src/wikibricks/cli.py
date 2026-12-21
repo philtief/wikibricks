@@ -5,19 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.error import HTTPError
 from uuid import UUID
 
 from wikibricks.adapters.jsonl import iter_jsonl_sessions
 from wikibricks.adapters.meeting_notes import iter_note_files, note_to_session
-from wikibricks.adapters.omnigent import (
-    conversation_to_session,
-    is_syncable_conversation,
-    load_conversations,
-)
 from wikibricks.adapters.omnigent_export import export_to_session
 from wikibricks.omnigent_server import export_session, list_sessions, resolve_token
 from wikibricks.storage.sqlite_store import SQLiteStore
@@ -49,49 +42,26 @@ def import_omnigent(
     since_days: int = 0,
     limit: int = 0,
 ) -> dict[str, int]:
-    if not db_path.exists():
-        raise FileNotFoundError(f"Omnigent store not found: {db_path}")
+    from wikibricks.capture import import_local_omnigent_db
+
     store = _store(database_url)
     store.migrate()
-    target = f"omnigent:{db_path.resolve()}"
-    saved = store.get_sync_cursor(target)
-    cursor = None
-    if "updated_at" in saved and "conversation_id" in saved:
-        cursor = (int(saved["updated_at"]), str(saved["conversation_id"]))
-    since_epoch = int(time.time() - since_days * 86400) if since_days else None
-    conversations = load_conversations(
-        db_path,
-        cursor=cursor,
-        since_epoch=since_epoch,
+    outcome = import_local_omnigent_db(
+        store,
+        db_path=db_path,
+        user_id=user_id,
+        since_days=since_days,
         limit=limit,
+        use_lease=True,
     )
-    result = {"scanned": len(conversations), "imported": 0, "skipped": 0, "errors": 0}
-    last_cursor = cursor
-    for conversation in conversations:
-        try:
-            if is_syncable_conversation(conversation):
-                record = conversation_to_session(conversation, user_id=user_id)
-                store.ingest_session(record)
-                result["imported"] += 1
-            else:
-                result["skipped"] += 1
-            last_cursor = (
-                int(conversation.get("updated_at") or 0),
-                str(conversation["conversation_id"]),
-            )
-        except Exception as exc:
-            result["errors"] += 1
-            print(
-                f"conversation {conversation.get('conversation_id', '?')}: {exc}",
-                file=sys.stderr,
-            )
-            break
-    if last_cursor is not None:
-        store.set_sync_cursor(
-            target,
-            {"updated_at": last_cursor[0], "conversation_id": last_cursor[1]},
-        )
-    return result
+    if outcome.get("status") == "busy":
+        raise RuntimeError("Local Omnigent capture is currently busy in another worker")
+    return {
+        "scanned": int(outcome["scanned"]),
+        "imported": int(outcome["imported"]),
+        "skipped": int(outcome["skipped"]),
+        "errors": int(outcome["errors"]),
+    }
 
 
 def import_jsonl(
@@ -146,67 +116,22 @@ def import_omnigent_server(
     since_days: int = 0,
     limit: int = 0,
 ) -> dict[str, int]:
+    from wikibricks.capture import import_omnigent_server_manual
+
     store = _store(database_url)
     store.migrate()
-    target = f"omnigent-server:{server}"
-    saved = store.get_sync_cursor(target)
-    token = resolve_token(profile)
-    try:
-        listed_sessions = list_sessions(server, token)
-    except HTTPError as error:
-        if error.code not in (401, 403):
-            raise
-        token = resolve_token(profile)
-        listed_sessions = list_sessions(server, token)
-    since_epoch = int(time.time() - since_days * 86400) if since_days else None
-
-    def source_updated_at(session: dict[str, Any]) -> int:
-        try:
-            return int(session.get("updated_at") or 0)
-        except (TypeError, ValueError):
-            return 0
-
-    cursor = (int(saved.get("updated_at") or 0), str(saved.get("id") or ""))
-
-    def key(session: dict[str, Any]) -> tuple[int, str]:
-        return (source_updated_at(session), str(session.get("id") or ""))
-
-    selected = [
-        session
-        for session in listed_sessions
-        if source_updated_at(session) > 0
-        and (
-            key(session) > cursor
-            or (since_epoch is not None and source_updated_at(session) >= since_epoch)
-        )
-    ]
-    selected.sort(key=key)
-    if limit:
-        selected = selected[:limit]
-
-    result = {"scanned": len(selected), "imported": 0, "skipped": 0, "errors": 0}
-    for session in selected:
-        updated_at, session_id = key(session)
-        try:
-            record = export_to_session(
-                export_session(server, session_id),
-                user_id=user_id,
-                server=server,
-                list_metadata=session,
-            )
-            if record is None:
-                result["skipped"] += 1
-            else:
-                store.ingest_session(record)
-                result["imported"] += 1
-        except Exception as exc:
-            result["errors"] += 1
-            print(f"session {session_id or '?'}: {exc}", file=sys.stderr)
-            break
-        if key(session) > cursor:
-            cursor = key(session)
-            store.set_sync_cursor(target, {"updated_at": updated_at, "id": session_id})
-    return result
+    return import_omnigent_server_manual(
+        store,
+        server=server,
+        profile=profile,
+        user_id=user_id,
+        since_days=since_days,
+        limit=limit,
+        list_fn=list_sessions,
+        export_fn=export_session,
+        token_fn=resolve_token,
+        convert_fn=export_to_session,
+    )
 
 
 def _print_json(value: Any) -> None:
