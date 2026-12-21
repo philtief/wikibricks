@@ -172,4 +172,3 @@ def test_local_capture_tick_handles_equal_timestamp_overlap_and_shared_lease(tmp
     assert state["last_success_at"] == 1800.0
     assert state["last_session_updated_at"] == 1788087600
     assert str(chat_db) not in json.dumps(state)
-

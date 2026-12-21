@@ -881,6 +881,3 @@ def test_incremental_server_capture_expired_continuation_and_partial_export_fail
         "updated_at": 200,
         "id": "b",
     }
-
-
-

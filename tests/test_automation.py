@@ -331,4 +331,3 @@ def test_busy_remote_sync_does_not_block_opt_in_local_capture(tmp_path: Path):
     assert result["capture_local"]["status"] == "ok"
     assert result["capture_local"]["imported"] == 1
     assert store.read_page(f"omnigent-sessions/dev/2026/08/30/{conversation_id}") is not None
-

@@ -243,14 +243,15 @@ wikibricks resume --project my-project --offline
 wikibricks resume --project my-project --continue-with codex-native --offline
 ```
 
-`wikibricks resume --continue-with` and `--reopen` always print a preview first
-and require interactive confirmation or `--confirm` before launching an
-optional Omnigent session.
+`wikibricks resume --continue-with` and `--reopen` always print a preview first.
+Launching an optional Omnigent session requires both `--confirm` and an
+interactive confirmation at the prompt; `--json` mode never launches sessions.
 
 Run `wikibricks doctor` (or `wikibricks doctor --json`) for a read-only offline
 health check across the database, migrations, configured clients, capture
-state, remote backlog, and optional tools. It exits `0` when healthy, `1` on
-warnings, and `2` on errors.
+state, remote backlog, and optional tools. It exits `0` when the local store is
+usable without actionable errors (including warnings for optional tools or
+pending review), `1` on actionable errors, and `2` on invalid CLI usage.
 
 ### Knowledge graph and confidence (Graphify)
 

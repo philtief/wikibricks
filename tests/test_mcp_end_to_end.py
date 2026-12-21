@@ -345,4 +345,3 @@ def test_two_independent_stdio_clients_exchange_checkpoint_offline_with_guards(t
                 assert "Run the restore test" not in beta_brief["briefing"]
 
     asyncio.run(exercise())
-

@@ -21,8 +21,9 @@
   `~/.cursor/skills/wikibricks-memory/SKILL.md`), preserves unrelated or
   malformed entries, and distinguishes standalone `cursor` from Omnigent's
   `cursor-native`. Added `wikibricks resume --continue-with` and `--reopen`
-  with mandatory preview before any launch, interactive confirmation or
-  `--confirm`, stdin briefing delivery, and copyable offline fallbacks.
+  with mandatory preview before any launch, requiring both `--confirm` and an
+  interactive confirmation to launch (with `--json` mode never launching),
+  stdin briefing delivery, and copyable offline fallbacks.
 - Opt-in bounded incremental capture: added disabled-by-default `capture.local`
   and `capture.omnigent_server` configuration with per-source SQLite leases,
   bounded list pagination, overlap deduplication, cursor preservation, backoff
@@ -31,7 +32,8 @@
   read-only SQLite diagnostic report covering database access, schema
   migrations, configured clients, incremental capture state, remote sync
   backlog, and optional tools, with secret and path redaction and exit codes
-  `0` (ok), `1` (warning), and `2` (error).
+  `0` (usable without actionable errors, including optional warnings), `1`
+  (actionable errors), and `2` (invalid CLI usage).
 - Personal browser views and evidence attribution: upgraded `wikibricks browse`
   with a read-only Today dashboard (`/`), `/digest`, `/projects`,
   `/project/<key>`, keyset-paginated `/timeline`, `/health`, and "How did we

@@ -446,5 +446,3 @@ def test_postgres_guarded_expected_version_and_scoped_search(store: PostgresStor
     )
     scoped = store.search("Verify", num_results=5, project="pg-a")
     assert [hit["path"] for hit in scoped] == ["projects/pg-a/handoff"]
-
-

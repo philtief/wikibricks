@@ -650,6 +650,3 @@ def test_focused_graph_edge_dates_freshness_renderers_parity_and_cycles(
     st_h, html_h = browse.route(db, "/graph", {"project": ["proj-x"], "harness": ["cursor-native"]})
     assert st_h == 200
     assert "Cursor Native Session" in html_h
-
-
-

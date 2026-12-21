@@ -290,4 +290,3 @@ def test_config_project_mappings_and_omnigent_list_metadata_fallback(tmp_path: P
         assert og_res.resolved
         assert og_res.label == "Remote Service"
         assert og_res.reason == "omnigent_project_id"
-

@@ -1328,4 +1328,3 @@ def test_single_group_review_partial_receipts_resolved_conflict_and_cli_confirma
     out = json.loads(capsys.readouterr().out)
     assert out["status"] == "applied"
     assert local.read_page("topics/a")["version"] == 2
-

@@ -655,5 +655,3 @@ def test_checkpoint_validation_rejects_dumps_oversize_and_links_only_pages(
     assert brief["status"] == "ok"
     assert brief["summary"] == "Clean handoff with session source"
     assert brief["next_action"] is None
-
-

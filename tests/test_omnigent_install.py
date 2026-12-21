@@ -525,4 +525,3 @@ def test_install_integrations_mixed_clients_and_no_clients_manual_fallback(tmp_p
     assert empty["harnesses"] == {}
     assert "cursor" in empty["manual_instructions"]
     assert not (empty_home / ".cursor").exists()
-

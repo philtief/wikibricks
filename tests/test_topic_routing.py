@@ -933,5 +933,3 @@ def test_project_resolver_keeps_same_basename_repos_and_servers_distinct(
         assert res_moved.status == "resolved"
         assert res_moved.project_key != og_a.project_key
         assert res_moved.label == "Moved API"
-
-

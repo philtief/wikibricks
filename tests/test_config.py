@@ -169,4 +169,3 @@ def test_capture_config_defaults_disabled_and_requires_explicit_identity(tmp_pat
     assert enabled.capture_local_enabled is True
     assert enabled.capture_omnigent_server_enabled is True
     assert enabled.capture_omnigent_server_profile == "og-prof"
-
