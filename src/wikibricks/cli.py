@@ -361,6 +361,26 @@ def build_parser(config: "WikiBricksConfig | None" = None) -> argparse.ArgumentP
         choices=("keep_local", "accept_remote", "merged", "defer"),
     )
     resolve.set_defaults(handler=_command_sync_resolve)
+
+    review = sync_targets.add_parser(
+        "review",
+        help="Preview or safely decide one curation patch group",
+    )
+    review.add_argument("run_id", type=UUID)
+    review.add_argument("group_id", type=UUID)
+    review.add_argument(
+        "--action",
+        choices=("approve", "keep-local", "defer"),
+        default=None,
+        help="Single-group decision (omit for read-only preview)",
+    )
+    review.add_argument(
+        "--preview-id",
+        default=None,
+        help="Deterministic preview ID from preview output (required with --action)",
+    )
+    review.add_argument("--json", action="store_true", dest="as_json")
+    review.set_defaults(handler=_command_sync_review)
     return parser
 
 
@@ -720,6 +740,86 @@ def _command_sync_resolve(args: argparse.Namespace) -> int:
             action=args.action,
         )
     )
+    return 0
+
+
+def _command_sync_review(args: argparse.Namespace) -> int:
+    from wikibricks.continuation import interactive_confirm
+    from wikibricks.curation_sync import (
+        ReviewPreviewError,
+        preview_group,
+        render_group_preview_text,
+        review_group,
+    )
+
+    if args.action is not None and not (args.preview_id and str(args.preview_id).strip()):
+        print("--preview-id is required when --action is specified", file=sys.stderr)
+        return 2
+    if args.action is None and args.preview_id:
+        print("--preview-id requires --action approve|keep-local|defer", file=sys.stderr)
+        return 2
+
+    store = _store(_target(args))
+    try:
+        if args.action is None:
+            preview = preview_group(store, args.run_id, args.group_id)
+            if args.as_json:
+                _print_json(preview)
+            else:
+                print(render_group_preview_text(preview))
+            return 0
+
+        if args.action == "defer":
+            result = review_group(
+                store,
+                args.run_id,
+                args.group_id,
+                action="defer",
+                preview_id=args.preview_id,
+            )
+            if args.as_json:
+                _print_json(result)
+            else:
+                print(f"Deferred group {args.group_id} (no changes written).")
+            return 0
+
+        # Mutating decision (approve or keep-local): verify preview first, then require interactive confirmation.
+        preview = preview_group(store, args.run_id, args.group_id)
+        if preview["state"] != "already_processed" and args.preview_id != preview["preview_id"]:
+            print(
+                "Error (preview_changed): preview_id does not match current local state; "
+                f"re-run `wikibricks sync review {args.run_id} {args.group_id}` first.",
+                file=sys.stderr,
+            )
+            return 1
+
+        prompt = (
+            f"Confirm {args.action} for run {args.run_id} group {args.group_id} "
+            f"(preview {args.preview_id})? [y/N]: "
+        )
+        if not interactive_confirm(prompt):
+            print("Canceled. No changes written.", file=sys.stderr)
+            return 1
+
+        result = review_group(
+            store,
+            args.run_id,
+            args.group_id,
+            action=args.action,
+            preview_id=args.preview_id,
+        )
+    except KeyError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except ReviewPreviewError as exc:
+        print(f"Error ({exc.code}): {exc}", file=sys.stderr)
+        return 1
+
+    if args.as_json:
+        _print_json(result)
+    else:
+        suffix = " (already processed; no duplicate writes)" if result.get("replayed") else ""
+        print(f"Group {args.group_id}: {result['status']}{suffix}")
     return 0
 
 

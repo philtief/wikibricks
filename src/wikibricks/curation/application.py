@@ -11,8 +11,16 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
-from wikibricks.curation.planning import grouped, preflight_group
+from wikibricks.curation.planning import (
+    grouped,
+    preflight_group,
+    preview_curation_group,
+    preview_group,
+)
 from wikibricks.curation.repository import (
+    conflict_for_group,
+    group_patches,
+    group_receipts,
     insert_receipt,
     mark_run_applied,
     page_state,
@@ -558,3 +566,180 @@ def resolve_conflict(
         "group_id": str(group_id),
         "resolution": action,
     }
+
+
+class ReviewPreviewError(RuntimeError):
+    """Raised when a single-group review decision cannot proceed safely."""
+
+    def __init__(self, code: str, message: str, *, current_preview_id: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.current_preview_id = current_preview_id
+
+
+def review_group(
+    store: PostgresStore | SQLiteStore,
+    run_id: UUID,
+    group_id: UUID,
+    *,
+    action: str | None = None,
+    preview_id: str | None = None,
+    failpoint: Callable[[str], None] | None = None,
+    created_by: str = "reviewed-curator",
+) -> dict[str, Any]:
+    """Preview or execute a guarded single-group curation decision (R09).
+
+    - `action=None`: strictly read-only preview (no DB writes or migrations).
+    - `action='defer'`: verifies `preview_id` and makes zero DB writes.
+    - `action='approve'`: rechecks `preview_id` and preflight inside the write
+      transaction and reuses `_apply_group(force=False)` for ONLY this group.
+    - `action='keep-local'`: rechecks `preview_id` inside the write transaction
+      and records `kept_local` receipts for ONLY this group.
+    """
+    if action is None:
+        return preview_group(store, run_id, group_id)
+
+    if action not in {"approve", "keep-local", "defer"}:
+        raise ValueError("review action must be approve, keep-local, or defer")
+    clean_preview_id = str(preview_id or "").strip()
+    if not clean_preview_id:
+        raise ReviewPreviewError(
+            "missing_preview_id",
+            "--preview-id is required for approve, keep-local, or defer",
+        )
+
+    if action == "defer":
+        current = preview_group(store, run_id, group_id)
+        if clean_preview_id != current["preview_id"]:
+            raise ReviewPreviewError(
+                "preview_changed",
+                "preview_id does not match the current group state; re-run preview first",
+                current_preview_id=current["preview_id"],
+            )
+        return {
+            "run_id": str(run_id),
+            "group_id": str(group_id),
+            "action": "defer",
+            "status": "deferred",
+            "preview_id": clean_preview_id,
+            "replayed": False,
+        }
+
+    trigger = failpoint or (lambda _stage: None)
+    with _write_connection(store) as conn:
+        patches = group_patches(conn, run_id, group_id)
+        receipts = group_receipts(conn, patches)
+        processed = len(receipts)
+        if processed == len(patches):
+            statuses = {rec["status"] for rec in receipts.values()}
+            if action == "approve" and statuses <= {"applied", "already_applied"}:
+                return {
+                    "run_id": str(run_id),
+                    "group_id": str(group_id),
+                    "action": action,
+                    "status": "already_processed",
+                    "preview_id": clean_preview_id,
+                    "replayed": True,
+                }
+            if action == "keep-local" and statuses == {"kept_local"}:
+                return {
+                    "run_id": str(run_id),
+                    "group_id": str(group_id),
+                    "action": action,
+                    "status": "already_processed",
+                    "preview_id": clean_preview_id,
+                    "replayed": True,
+                }
+            raise ReviewPreviewError(
+                "already_decided",
+                f"group already has terminal receipts ({', '.join(sorted(statuses))})",
+            )
+        if processed > 0:
+            raise ReviewPreviewError(
+                "partial_receipts",
+                f"curation group has partial receipts: {group_id}",
+            )
+
+        conflict_rec = conflict_for_group(conn, run_id, group_id)
+        if conflict_rec and conflict_rec["status"] == "resolved":
+            raise ReviewPreviewError(
+                "already_resolved",
+                f"curation conflict is already resolved ({conflict_rec['resolution']}): {run_id}/{group_id}",
+            )
+
+        current = preview_curation_group(conn, run_id, group_id)
+        if clean_preview_id != current["preview_id"]:
+            raise ReviewPreviewError(
+                "preview_changed",
+                "local page state changed after preview (or preview_id is mismatched); re-run preview",
+                current_preview_id=current["preview_id"],
+            )
+
+        if action == "approve":
+            if conflict_rec and conflict_rec["status"] == "pending":
+                raise ReviewPreviewError(
+                    "conflict_requires_resolve",
+                    "group has a pending conflict; resolve with wikibricks sync resolve or keep-local",
+                    current_preview_id=current["preview_id"],
+                )
+            status, details = _apply_group(
+                store,
+                conn,
+                run_id,
+                group_id,
+                patches,
+                force=False,
+                failpoint=trigger,
+                created_by=created_by,
+            )
+            if status == "conflict":
+                reasons = "; ".join(str(item.get("reason") or "conflict") for item in details)
+                raise ReviewPreviewError(
+                    "conflict",
+                    f"group cannot be approved safely: {reasons}",
+                    current_preview_id=current["preview_id"],
+                )
+            mark_run_applied(conn, run_id)
+            return {
+                "run_id": str(run_id),
+                "group_id": str(group_id),
+                "action": "approve",
+                "status": status,
+                "preview_id": clean_preview_id,
+                "replayed": False,
+            }
+
+        # action == "keep-local": record kept_local receipts for ONLY this group.
+        for patch in patches:
+            state = page_state(conn, patch["path"], lock=True)
+            result_id = UUID(state["version_id"]) if state else None
+            insert_receipt(
+                conn,
+                run_id,
+                patch,
+                status="kept_local",
+                result_version_id=result_id,
+            )
+        if conflict_rec and conflict_rec["status"] == "pending":
+            if isinstance(conn, sqlite3.Connection):
+                conn.execute(
+                    "UPDATE curation_conflicts SET status = 'resolved', "
+                    "resolution = 'keep_local', resolved_at = ? WHERE conflict_id = ?",
+                    (datetime.now(timezone.utc).isoformat(), conflict_rec["conflict_id"]),
+                )
+            else:
+                conn.execute(
+                    "UPDATE curation_conflicts SET status = 'resolved', "
+                    "resolution = 'keep_local', resolved_at = now() WHERE conflict_id = %s",
+                    (UUID(conflict_rec["conflict_id"]),),
+                )
+        trigger("before_group_commit")
+        mark_run_applied(conn, run_id)
+        return {
+            "run_id": str(run_id),
+            "group_id": str(group_id),
+            "action": "keep-local",
+            "status": "kept_local",
+            "preview_id": clean_preview_id,
+            "replayed": False,
+        }

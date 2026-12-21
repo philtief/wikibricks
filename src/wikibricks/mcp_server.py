@@ -77,10 +77,9 @@ def _build_tools() -> dict[str, Any]:
                     "page_type": "review",
                     "title": f"Curation review: {pending} proposed changes wait for review",
                     "summary": (
-                        f"Tell the user about these proposed changes, or for example run "
-                        f"`wikibricks sync plan {pending_runs[0]['run_id']}` and "
-                        f"`wikibricks sync apply {pending_runs[0]['run_id']} --policy all` "
-                        "after checking."
+                        f"Tell the user about these proposed changes. Inspect pending groups with "
+                        f"`wikibricks sync plan {pending_runs[0]['run_id']}` and review one group at a time with "
+                        f"`wikibricks sync review {pending_runs[0]['run_id']} <group_id>` or in /review."
                     ),
                     "items": pending_runs,
                 }

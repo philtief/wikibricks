@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 from wikibricks.continuation import safe_cli_command
 from wikibricks.curation.digest import undigested_pages
 from wikibricks.curation.graph_analysis import analyze_wiki_graph
+from wikibricks.curation.planning import list_pending_group_previews
 from wikibricks.doctor import build_doctor_report
 from wikibricks.projects import list_projects
 from wikibricks.storage.sqlite_store import SQLiteStore
@@ -304,6 +305,8 @@ font-size:.8rem;color:var(--muted)}
 .box-sample.stale{border-style:dashed;border-color:#b45309;background:#fef3c7}
 .box-sample.focus{border:3px double #c4361d;background:#fff5f2}
 .box-sample.updated{border-color:#0f766e;background:#ecfeff}
+pre.diff{background:var(--code);border:1px solid var(--line);border-radius:8px;padding:.7rem;
+overflow-x:auto;font-size:.82rem;line-height:1.45;margin:.5rem 0}
 @media(max-width:860px){.graph-split{grid-template-columns:1fr}}
 """
 
@@ -1045,43 +1048,120 @@ def _health(database_path: str | Path) -> str:
     return _layout("Health", body, active_nav="health", pending_review=pending_groups)
 
 
+def _review_group_card(group: dict[str, Any]) -> str:
+    state = str(group["state"])
+    state_map = {
+        "review_ready": ("ok", "READY"),
+        "already_applied": ("ok", "ALREADY APPLIED"),
+        "stale": ("warn", "STALE"),
+        "conflict": ("err", "CONFLICT"),
+        "partial_receipts": ("err", "PARTIAL RECEIPTS"),
+    }
+    cls, state_label = state_map.get(state, ("", state.upper()))
+    risk = str(group["risk_class"])
+    risk_cls = "chip warn" if risk == "high" else ("chip inferred" if risk == "medium" else "chip")
+    ops_chips = "".join(f'<span class="chip">{escape(op)}</span>' for op in group["operations"])
+    paths_html = ", ".join(_page_link(p, p) for p in group["affected_paths"])
+    evidence_html = (
+        f'<p class="meta">Evidence: {", ".join(f"<code>{escape(e)}</code>" for e in group["evidence_ids"])}</p>'
+        if group["evidence_ids"]
+        else ""
+    )
+    reasons_html = (
+        f"<p><strong>Reason:</strong> {escape('; '.join(group['reasons']))}</p>"
+        if group["reasons"]
+        else ""
+    )
+    conflict_html = ""
+    if group["conflict_reasons"]:
+        citems = "".join(f"<li>{escape(r)}</li>" for r in group["conflict_reasons"])
+        conflict_html = (
+            '<div class="callout">'
+            f'<span class="chip err">[{escape(state_label)}]</span> '
+            "<strong>Requires attention before applying:</strong>"
+            f'<ul class="plain-list">{citems}</ul></div>'
+        )
+
+    patch_blocks: list[str] = []
+    for patch in group["patches"]:
+        base_ver = f"base v{patch['base_version']}" if patch["base_version"] is not None else "new page"
+        p_head = (
+            f'<p class="meta"><span class="chip">{escape(patch["operation"])}</span> '
+            f"{_page_link(patch['path'], patch['path'])} · {escape(base_ver)} · "
+            f"preflight: <code>{escape(patch['preflight_status'])}</code></p>"
+        )
+        if patch["structural_change"]:
+            sc = patch["structural_change"]
+            patch_blocks.append(
+                p_head
+                + '<p><span class="chip inferred">[STRUCTURAL CHANGE]</span> '
+                + f"{escape(sc['summary'])}</p>"
+            )
+        elif patch["diff"] and patch["diff"]["text"]:
+            trunc = '<p class="meta">Diff truncated for readability.</p>' if patch["diff"]["truncated"] else ""
+            patch_blocks.append(
+                p_head
+                + f'<pre class="diff"><code>{escape(patch["diff"]["text"])}</code></pre>'
+                + trunc
+            )
+        else:
+            patch_blocks.append(p_head + '<p class="meta">No text diff.</p>')
+
+    cmd_blocks: list[str] = []
+    for label, cmd in group["cli_commands"].items():
+        pretty = label.replace("_", " ")
+        cmd_blocks.append(
+            f'<p class="meta"><strong>{escape(pretty)}:</strong></p>'
+            f'<pre class="command">{escape(cmd)}</pre>'
+        )
+
+    return (
+        '<article class="card">'
+        f'<h3><span class="chip {cls}">[{escape(state_label)}]</span> '
+        f'Group <code>{escape(group["group_id"])}</code> '
+        f'<span class="{risk_cls}">risk: {escape(risk)}</span> {ops_chips}</h3>'
+        f'<p class="meta">Run <code>{escape(group["run_id"])}</code> · '
+        f'Preview ID <code>{escape(group["preview_id"])}</code> · '
+        f'Published {_datetime_short(group.get("published_at"))}</p>'
+        f'<p class="meta">Affected paths: {paths_html}</p>'
+        + reasons_html
+        + evidence_html
+        + conflict_html
+        + "".join(patch_blocks)
+        + '<details><summary>Single-group CLI decision commands (read-only browser never writes)</summary>'
+        + "".join(cmd_blocks)
+        + "</details>"
+        "</article>"
+    )
+
+
 def _review(store: _ReadOnlyStore) -> str:
     with store.connection() as conn:
-        review_data = pending_review_summary(conn)
-    groups = review_data["groups"]
-    if groups:
-        cards = []
-        for group in groups:
-            patches_html = "".join(
-                f"<li><span class=\"chip\">{escape(p['operation'])}</span> "
-                f"{_page_link(p['path'], p['path'])}</li>"
-                for p in group["patches"]
-            )
-            cmd = f"wikibricks sync review {group['run_id']} {group['group_id']}"
-            cards.append(
-                '<article class="card">'
-                f"<h3>Group <code>{escape(group['group_id'])}</code> "
-                f'<span class="chip">{escape(group["risk_class"])}</span></h3>'
-                f'<p class="meta">Run <code>{escape(group["run_id"])}</code> · '
-                f'Published {_datetime_short(group.get("published_at"))}</p>'
-                f"<p>{escape(group['reason'])}</p>"
-                f"<ul class=\"plain-list\">{patches_html}</ul>"
-                '<p class="meta">Preview this single group safely in the CLI (read-only browser never writes):</p>'
-                f'<pre class="command">{escape(cmd)}</pre>'
-                "</article>"
-            )
-        content = f'<div class="cards">{"".join(cards)}</div>'
-    else:
-        content = '<article class="card"><p class="meta">No pending curation groups awaiting review.</p></article>'
+        previews = list_pending_group_previews(conn)
+    ready = previews["ready"]
+    stale = previews["stale_or_conflicting"]
+    total = previews["total_pending"]
+
+    ready_html = (
+        f'<div class="cards">{"".join(_review_group_card(g) for g in ready)}</div>'
+        if ready
+        else '<article class="card"><p class="meta">No clean curation groups awaiting approval.</p></article>'
+    )
+    stale_html = (
+        f'<div class="cards">{"".join(_review_group_card(g) for g in stale)}</div>'
+        if stale
+        else '<article class="card"><p class="meta">No stale or conflicting proposals.</p></article>'
+    )
 
     body = (
         "<h1>Review inbox</h1>"
-        f'<p class="meta">{review_data["pending_groups"]} pending group(s), '
-        f'{review_data["pending_conflicts"]} pending conflict(s). '
-        "Review and apply one group at a time via CLI.</p>"
-        + _section("Pending groups", review_data["pending_groups"], content)
+        f'<p class="meta">{len(ready)} ready for review, '
+        f"{len(stale)} stale or conflicting. "
+        "Every command reviews and applies one group at a time via CLI with preview verification.</p>"
+        + _section("Ready for review", len(ready), ready_html, section_id="ready")
+        + _section("Stale & conflicting proposals", len(stale), stale_html, section_id="conflicts")
     )
-    return _layout("Review", body, active_nav="review", pending_review=review_data["pending_groups"])
+    return _layout("Review", body, active_nav="review", pending_review=total)
 
 
 def _search(store: _ReadOnlyStore, query: dict[str, list[str]]) -> str:

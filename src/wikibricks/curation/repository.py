@@ -443,3 +443,104 @@ def pending_review_runs(
         {"run_id": str(row[0]), "pending_patches": int(row[1])}
         for row in rows
     ]
+
+
+def run_metadata(conn: Connection, run_id: UUID) -> dict[str, Any]:
+    """Return read-only metadata for a curation run, raising KeyError if unknown."""
+    sqlite = isinstance(conn, sqlite3.Connection)
+    placeholder = "?" if sqlite else "%s"
+    row = conn.execute(
+        "SELECT run_id, manifest_hash, published_at, received_at, applied_at "
+        f"FROM curation_runs WHERE run_id = {placeholder}",
+        (str(run_id) if sqlite else run_id,),
+    ).fetchone()
+    if not row:
+        raise KeyError(f"unknown curation run: {run_id}")
+    return {
+        "run_id": str(row[0]),
+        "manifest_hash": str(row[1]),
+        "published_at": str(row[2]) if row[2] is not None else None,
+        "received_at": str(row[3]) if row[3] is not None else None,
+        "applied_at": str(row[4]) if row[4] is not None else None,
+    }
+
+
+def group_patches(
+    conn: Connection,
+    run_id: UUID,
+    group_id: UUID,
+) -> list[dict[str, Any]]:
+    """Return ordered patches belonging to one (run_id, group_id), raising KeyError if missing."""
+    all_patches = patches_for_run(conn, run_id)
+    selected = [
+        patch
+        for patch in all_patches
+        if UUID(patch["group_id"]) == group_id
+    ]
+    if not selected:
+        raise KeyError(f"unknown curation group: {run_id}/{group_id}")
+    selected.sort(key=lambda item: item["position"])
+    return selected
+
+
+def group_receipts(
+    conn: Connection,
+    patches: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Return existing curation receipts keyed by patch_id."""
+    if not patches:
+        return {}
+    if isinstance(conn, sqlite3.Connection):
+        ids = [patch["patch_id"] for patch in patches]
+        placeholders = ",".join("?" for _ in ids)
+        rows = conn.execute(
+            "SELECT patch_id, status, result_version_id, local_content_hash, applied_at "
+            f"FROM curation_receipts WHERE patch_id IN ({placeholders})",
+            ids,
+        ).fetchall()
+    else:
+        ids = [UUID(patch["patch_id"]) for patch in patches]
+        rows = conn.execute(
+            "SELECT patch_id, status, result_version_id, local_content_hash, applied_at "
+            "FROM curation_receipts WHERE patch_id = ANY(%s)",
+            (ids,),
+        ).fetchall()
+    return {
+        str(row[0]): {
+            "patch_id": str(row[0]),
+            "status": str(row[1]),
+            "result_version_id": str(row[2]) if row[2] is not None else None,
+            "local_content_hash": str(row[3]) if row[3] is not None else None,
+            "applied_at": str(row[4]) if row[4] is not None else None,
+        }
+        for row in rows
+    }
+
+
+def conflict_for_group(
+    conn: Connection,
+    run_id: UUID,
+    group_id: UUID,
+) -> dict[str, Any] | None:
+    """Return any recorded conflict row for (run_id, group_id), or None."""
+    sqlite = isinstance(conn, sqlite3.Connection)
+    placeholder = "?" if sqlite else "%s"
+    row = conn.execute(
+        "SELECT conflict_id, status, resolution, details, created_at, resolved_at "
+        f"FROM curation_conflicts WHERE run_id = {placeholder} AND group_id = {placeholder}",
+        (
+            str(run_id) if sqlite else run_id,
+            str(group_id) if sqlite else group_id,
+        ),
+    ).fetchone()
+    if not row:
+        return None
+    details = json.loads(row[3]) if isinstance(row[3], str) else list(row[3] or [])
+    return {
+        "conflict_id": str(row[0]),
+        "status": str(row[1]),
+        "resolution": str(row[2]) if row[2] is not None else None,
+        "details": details,
+        "created_at": str(row[4]) if row[4] is not None else None,
+        "resolved_at": str(row[5]) if row[5] is not None else None,
+    }

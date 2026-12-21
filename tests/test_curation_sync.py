@@ -966,3 +966,366 @@ def test_preflight_rejects_forced_update_on_superseded_page_and_allows_intragrou
     assert statuses == ["conflict"]
     assert len(conflicts) == 1
     assert conflicts[0]["reason"] == "target page is not active"
+
+
+def test_single_group_review_safety_concurrent_edit_replay_defer_and_run_completion(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    from wikibricks import mcp_server
+    from wikibricks.browse import route
+    from wikibricks.curation import (
+        ReviewPreviewError,
+        preview_group,
+        review_group,
+        store_manifest,
+    )
+
+    local = SQLiteStore(tmp_path / "review.db")
+    local.migrate()
+    local.write_page("topics/one", "Topic One", {"summary": "v1 one", "body": "Initial body one."})
+    local.write_page("topics/two", "Topic Two", {"summary": "v1 two", "body": "Initial body two."})
+    s1 = local.current_page_state("topics/one")
+    s2 = local.current_page_state("topics/two")
+    assert s1 and s2
+
+    g1 = uuid4()
+    g2 = uuid4()
+    g3_dep = uuid4()
+    replica_id = get_or_create_replica_id(local)
+    manifest = build_manifest(
+        replica_id=replica_id,
+        input_watermark=1,
+        patches=[
+            create_patch(
+                operation="update_page",
+                path="topics/one",
+                proposal=_proposal("Topic One", "Updated body one <script>x</script>."),
+                base_version_id=s1["version_id"],
+                base_content_hash=s1["content_hash"],
+                group_id=g1,
+                position=0,
+                evidence_ids=["session:ev-1"],
+                reason="Refine topic one",
+                risk_class="medium",
+            ),
+            create_patch(
+                operation="add_link",
+                path="topics/one",
+                proposal={"target_path": "topics/two", "link_type": "supports"},
+                base_version_id=s1["version_id"],
+                base_content_hash=s1["content_hash"],
+                group_id=g1,
+                position=1,
+                evidence_ids=["session:ev-1"],
+                reason="Link one to two",
+                risk_class="medium",
+            ),
+            create_patch(
+                operation="update_page",
+                path="topics/two",
+                proposal=_proposal("Topic Two", "Updated body two."),
+                base_version_id=s2["version_id"],
+                base_content_hash=s2["content_hash"],
+                group_id=g2,
+                position=0,
+                evidence_ids=["session:ev-2"],
+                reason="Refine topic two",
+                risk_class="high",
+            ),
+            # Incomplete dependency: links to missing target page
+            create_patch(
+                operation="add_link",
+                path="topics/two",
+                proposal={"target_path": "topics/missing-target", "link_type": "related"},
+                base_version_id=s2["version_id"],
+                base_content_hash=s2["content_hash"],
+                group_id=g3_dep,
+                position=0,
+                evidence_ids=["session:ev-3"],
+                reason="Dependent link with missing target",
+                risk_class="medium",
+            ),
+        ],
+    )
+    store_manifest(local, manifest)
+    run_id = UUID(manifest["run_id"])
+
+    # 1. Read-only preview matches browser /review (escaped diff + structural change + separate stale section)
+    p1 = preview_group(local, run_id, g1)
+    p2 = preview_group(local, run_id, g2)
+    p3 = preview_group(local, run_id, g3_dep)
+    assert p1["state"] == "review_ready" and p1["can_approve"] is True
+    assert p2["state"] == "review_ready"
+    assert p3["state"] == "stale" and p3["is_stale_or_conflicting"] is True
+    assert "canonical target is missing or inactive" in p3["conflict_reasons"]
+
+    st_rev, html_rev = route(local.database_path, "/review", {})
+    assert st_rev == 200
+    assert p1["preview_id"] in html_rev
+    assert p2["preview_id"] in html_rev
+    assert p3["preview_id"] in html_rev
+    assert "&lt;script&gt;x&lt;/script&gt;" in html_rev and "<script>x</script>" not in html_rev
+    assert "[STRUCTURAL CHANGE]" in html_rev
+    assert "Add link [supports]: topics/one -&gt; topics/two" in html_rev
+    assert "Ready for review" in html_rev
+    assert "Stale &amp; conflicting proposals" in html_rev
+    assert "--policy all" not in html_rev
+    assert "--force" not in html_rev
+
+    # MCP _meta/curation-review recommends single-group review, NOT whole-run apply --policy all
+    monkeypatch.setenv("WIKIBRICKS_DATABASE_PATH", str(local.database_path))
+    tools = mcp_server._build_tools()
+    idx_pages = mcp_server.dispatch_tool("wiki_index", {}, tools=tools)
+    rev_meta = [p for p in idx_pages if p["path"] == "_meta/curation-review"][0]
+    assert "wikibricks sync review" in rev_meta["summary"]
+    assert "--policy all" not in rev_meta["summary"]
+
+    # 2. Mismatched preview_id is rejected on defer & approve; valid defer writes nothing
+    with pytest.raises(ReviewPreviewError) as bad_defer:
+        review_group(local, run_id, g1, action="defer", preview_id="deadbeef" * 3)
+    assert bad_defer.value.code == "preview_changed"
+
+    outbox_before = local.outbox_count()
+    deferred = review_group(local, run_id, g1, action="defer", preview_id=p1["preview_id"])
+    assert deferred["status"] == "deferred"
+    assert local.outbox_count() == outbox_before
+    assert local.read_page("topics/one")["version"] == 1
+
+    # 3. Rollback before commit leaves ZERO partial receipts or outbox events
+    with pytest.raises(RuntimeError, match="boom"):
+        review_group(
+            local,
+            run_id,
+            g1,
+            action="approve",
+            preview_id=p1["preview_id"],
+            failpoint=lambda _s: (_ for _ in ()).throw(RuntimeError("boom")),
+        )
+    assert local.read_page("topics/one")["version"] == 1
+    assert local.outbox_count() == outbox_before
+
+    # 4. Approving group 1 applies ONLY group 1; sibling group 2 stays pending; run applied_at stays NULL
+    approved = review_group(local, run_id, g1, action="approve", preview_id=p1["preview_id"])
+    assert approved["status"] == "applied" and approved["replayed"] is False
+    assert local.read_page("topics/one")["version"] == 2
+    assert local.read_page("topics/two")["version"] == 1  # Sibling untouched!
+    with local.connection() as conn:
+        applied_at = conn.execute(
+            "SELECT applied_at FROM curation_runs WHERE run_id = ?", (str(run_id),)
+        ).fetchone()[0]
+    assert applied_at is None
+
+    # 5. Repeated approval of group 1 is an idempotent replay (NO duplicate receipts or outbox events!)
+    outbox_after_g1 = local.outbox_count()
+    replayed = review_group(local, run_id, g1, action="approve", preview_id=p1["preview_id"])
+    assert replayed["status"] == "already_processed" and replayed["replayed"] is True
+    assert local.outbox_count() == outbox_after_g1
+
+    # 6. Incomplete dependency group 3 cannot be approved even with valid preview_id
+    with pytest.raises(ReviewPreviewError) as dep_err:
+        review_group(local, run_id, g3_dep, action="approve", preview_id=p3["preview_id"])
+    assert dep_err.value.code == "conflict"
+
+    # 7. Concurrent local edit to topics/two invalidates group 2's preview_id!
+    local.write_page("topics/two", "Topic Two", {"summary": "Local concurrent edit", "body": "User edit!"})
+    with pytest.raises(ReviewPreviewError) as stale_err:
+        review_group(local, run_id, g2, action="approve", preview_id=p2["preview_id"])
+    assert stale_err.value.code == "preview_changed"
+
+    # Fresh preview reflects stale state and new preview_id; approve still blocked, keep-local succeeds!
+    p2_fresh = preview_group(local, run_id, g2)
+    assert p2_fresh["preview_id"] != p2["preview_id"]
+    assert p2_fresh["state"] == "stale"
+    with pytest.raises(ReviewPreviewError) as still_conflict:
+        review_group(local, run_id, g2, action="approve", preview_id=p2_fresh["preview_id"])
+    assert still_conflict.value.code == "conflict"
+
+    kept = review_group(local, run_id, g2, action="keep-local", preview_id=p2_fresh["preview_id"])
+    assert kept["status"] == "kept_local" and kept["replayed"] is False
+    assert local.read_page("topics/two")["content"]["body"] == "User edit!"
+    # Replaying keep-local is idempotent
+    outbox_after_g2 = local.outbox_count()
+    assert review_group(local, run_id, g2, action="keep-local", preview_id=p2_fresh["preview_id"])["replayed"] is True
+    assert local.outbox_count() == outbox_after_g2
+
+    # Keep-local on group 3 finishes the run -> applied_at is now set!
+    p3_fresh = preview_group(local, run_id, g3_dep)
+    review_group(local, run_id, g3_dep, action="keep-local", preview_id=p3_fresh["preview_id"])
+    with local.connection() as conn:
+        applied_at_done = conn.execute(
+            "SELECT applied_at FROM curation_runs WHERE run_id = ?", (str(run_id),)
+        ).fetchone()[0]
+    assert applied_at_done is not None
+
+
+def test_single_group_review_partial_receipts_resolved_conflict_and_cli_confirmation(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    import json
+
+    from wikibricks import continuation
+    from wikibricks.curation import ReviewPreviewError, preview_group, review_group, store_manifest
+
+    local = SQLiteStore(tmp_path / "cli_review.db")
+    local.migrate()
+    local.write_page("topics/a", "A", {"summary": "v1", "body": "v1"})
+    local.write_page("topics/b", "B", {"summary": "v1", "body": "v1"})
+    sa = local.current_page_state("topics/a")
+    sb = local.current_page_state("topics/b")
+    assert sa and sb
+
+    g_cli = uuid4()
+    g_partial = uuid4()
+    g_resolved = uuid4()
+    manifest = build_manifest(
+        replica_id=get_or_create_replica_id(local),
+        input_watermark=2,
+        patches=[
+            create_patch(
+                operation="update_page",
+                path="topics/a",
+                proposal=_proposal("A", "CLI approved body"),
+                base_version_id=sa["version_id"],
+                base_content_hash=sa["content_hash"],
+                group_id=g_cli,
+                position=0,
+                evidence_ids=["session:c1"],
+                reason="Update A",
+                risk_class="medium",
+            ),
+            create_patch(
+                operation="update_page",
+                path="topics/b",
+                proposal=_proposal("B", "Partial 1"),
+                base_version_id=sb["version_id"],
+                base_content_hash=sb["content_hash"],
+                group_id=g_partial,
+                position=0,
+                evidence_ids=["session:c2"],
+                reason="Partial group p1",
+                risk_class="medium",
+            ),
+            create_patch(
+                operation="add_link",
+                path="topics/b",
+                proposal={"target_path": "topics/a", "link_type": "related"},
+                base_version_id=sb["version_id"],
+                base_content_hash=sb["content_hash"],
+                group_id=g_partial,
+                position=1,
+                evidence_ids=["session:c2"],
+                reason="Partial group p2",
+                risk_class="medium",
+            ),
+            create_patch(
+                operation="update_page",
+                path="topics/b",
+                proposal=_proposal("B", "Already resolved conflict"),
+                base_version_id=sb["version_id"],
+                base_content_hash=sb["content_hash"],
+                group_id=g_resolved,
+                position=0,
+                evidence_ids=["session:c3"],
+                reason="Resolved conflict group",
+                risk_class="medium",
+            ),
+        ],
+    )
+    store_manifest(local, manifest)
+    run_id = UUID(manifest["run_id"])
+
+    # Simulate partial receipt on g_partial + already-resolved conflict row on g_resolved
+    first_partial_patch_id = [p["patch_id"] for p in manifest["patches"] if p["group_id"] == str(g_partial)][0]
+    with local.connection(write=True) as conn:
+        conn.execute(
+            "INSERT INTO curation_receipts(patch_id, run_id, status, details, applied_at) "
+            "VALUES (?, ?, 'applied', '{}', '2026-12-20T00:00:00+00:00')",
+            (first_partial_patch_id, str(run_id)),
+        )
+        conn.execute(
+            "INSERT INTO curation_conflicts(conflict_id, run_id, group_id, status, resolution, details) "
+            "VALUES (?, ?, ?, 'resolved', 'keep_local', '[]')",
+            (str(uuid4()), str(run_id), str(g_resolved)),
+        )
+
+    assert preview_group(local, run_id, g_partial)["state"] == "partial_receipts"
+    with pytest.raises(ReviewPreviewError) as part_err:
+        review_group(local, run_id, g_partial, action="approve", preview_id="any")
+    assert part_err.value.code == "partial_receipts"
+
+    with pytest.raises(ReviewPreviewError) as res_err:
+        review_group(local, run_id, g_resolved, action="keep-local", preview_id="any")
+    assert res_err.value.code == "already_resolved"
+
+    # CLI: preview works read-only and outputs JSON preview_id
+    rc = cli_main(
+        ["--database-path", str(local.database_path), "sync", "review", str(run_id), str(g_cli), "--json"]
+    )
+    assert rc == 0
+    cli_preview = json.loads(capsys.readouterr().out)
+    assert cli_preview["preview_id"] == preview_group(local, run_id, g_cli)["preview_id"]
+
+    # CLI: --action without --preview-id exits 2
+    assert (
+        cli_main(
+            [
+                "--database-path",
+                str(local.database_path),
+                "sync",
+                "review",
+                str(run_id),
+                str(g_cli),
+                "--action",
+                "approve",
+            ]
+        )
+        == 2
+    )
+    capsys.readouterr()
+
+    # CLI: declined interactive confirmation makes zero writes
+    monkeypatch.setattr(continuation, "interactive_confirm", lambda _p="": False)
+    assert (
+        cli_main(
+            [
+                "--database-path",
+                str(local.database_path),
+                "sync",
+                "review",
+                str(run_id),
+                str(g_cli),
+                "--action",
+                "approve",
+                "--preview-id",
+                cli_preview["preview_id"],
+            ]
+        )
+        == 1
+    )
+    capsys.readouterr()
+    assert local.read_page("topics/a")["version"] == 1
+
+    # CLI: confirmed interactive approval applies ONLY g_cli
+    monkeypatch.setattr(continuation, "interactive_confirm", lambda _p="": True)
+    assert (
+        cli_main(
+            [
+                "--database-path",
+                str(local.database_path),
+                "sync",
+                "review",
+                str(run_id),
+                str(g_cli),
+                "--action",
+                "approve",
+                "--preview-id",
+                cli_preview["preview_id"],
+                "--json",
+            ]
+        )
+        == 0
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "applied"
+    assert local.read_page("topics/a")["version"] == 2
+
