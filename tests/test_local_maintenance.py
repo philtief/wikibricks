@@ -372,7 +372,7 @@ def test_meta_prefix_like_escapes_underscore_in_curate_digest_and_browse(
     assert "xmeta/real" in result["orphan_pages"]
     assert "_meta/index" not in result["orphan_pages"]
     assert any(item["path"] == "xmeta/real" for item in result["undigested_pages"])
-    status, html = route(database_path, "/", {})
+    status, html = route(database_path, "/today", {})
     assert status == 200
     assert "xmeta/real" in html
     assert "1 pages" in html

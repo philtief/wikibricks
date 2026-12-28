@@ -1,14 +1,11 @@
-"""A local, read-only web view of the wiki: Today, projects, timeline, graph, review, health, and pages."""
+"""A local, read-only web view of the wiki: map, Today, projects, timeline, review, health, and pages."""
 
 from __future__ import annotations
 
 import json
-import math
 import re
 import shlex
-import shutil
 import sqlite3
-import subprocess
 from datetime import datetime, timedelta, timezone
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,15 +14,11 @@ from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 from wikibricks.curation.digest import undigested_pages
-from wikibricks.curation.graph_analysis import analyze_wiki_graph
 from wikibricks.curation.planning import list_pending_group_previews
 from wikibricks.doctor import build_doctor_report
-from wikibricks.projects import list_projects
+from wikibricks.map_data import map_data, short_title
 from wikibricks.storage.sqlite_store import SQLiteStore
 from wikibricks.web_queries import (
-    MAX_FOCUSED_GRAPH_NODES,
-    focused_graph_data,
-    harness_activity_summary,
     list_projects_summary,
     page_evidence_data,
     pending_review_summary,
@@ -37,7 +30,18 @@ from wikibricks.web_queries import (
 _DIGEST_DAYS = 7
 _MAX_SESSION_EVENTS = 500
 _MAX_TOOL_CHARS = 5000
-_MAX_GRAPH_NODES = 25
+_WEB = Path(__file__).with_name("web")
+_TYPES = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".woff2": "font/woff2"}
+_STATIC = {
+    f"/static/{file.relative_to(_WEB).as_posix()}": (file, _TYPES[file.suffix])
+    for file in _WEB.rglob("*")
+    if file.suffix in _TYPES
+}
+# Everything a page loads ships in this package; nothing comes from the internet.
+_POLICY = (
+    "default-src 'none'; style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; "
+    "form-action 'self'; base-uri 'none'"
+)
 
 
 class _ReadOnlyStore(SQLiteStore):
@@ -206,118 +210,6 @@ def render_markdown(text: str) -> str:
     return "\n".join(out)
 
 
-_STYLE = """
-:root{--ink:#1d2433;--muted:#525c70;--line:#dce0e8;--card:#fff;--page:#f6f7f9;--accent:#b83219;
---ok:#166534;--ok-bg:#eaf7ee;--warn:#92400e;--warn-bg:#fef3c7;--err:#991b1b;--err-bg:#fee2e2;
---chip:#eef0f4;--code:#f1f3f6}
-@media (prefers-color-scheme:dark){:root{--ink:#e6e8ee;--muted:#a2abc0;--line:#2c3342;--card:#1a1f2b;
---page:#12161f;--accent:#ff7a5c;--ok:#86efac;--ok-bg:#143022;--warn:#fde68a;--warn-bg:#382a12;
---err:#fca5a5;--err-bg:#3b181b;--chip:#252c3a;--code:#222a38}}
-*{box-sizing:border-box}
-body{margin:0;background:var(--page);color:var(--ink);font:16px/1.55 -apple-system,BlinkMacSystemFont,
-"Segoe UI",Helvetica,Arial,sans-serif;overflow-wrap:anywhere}
-.skip-link{position:absolute;left:-9999px;top:0;background:var(--accent);color:#fff;padding:.4rem .8rem;z-index:20}
-.skip-link:focus{left:.5rem;top:.5rem;border-radius:4px}
-.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);border:0}
-a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{
-outline:2px solid var(--accent);outline-offset:2px}
-header{display:flex;flex-wrap:wrap;gap:.65rem 1.1rem;align-items:center;padding:.75rem 1.25rem;
-border-bottom:1px solid var(--line);background:var(--card);position:sticky;top:0;z-index:10}
-.brand{font-weight:700;color:var(--ink);text-decoration:none;margin-right:.25rem}
-nav{display:flex;flex-wrap:wrap;gap:.45rem .95rem;align-items:center}
-.nav{color:var(--muted);text-decoration:none;font-weight:500;padding:.15rem .25rem;border-radius:4px}
-.nav:hover,.nav[aria-current="page"]{color:var(--accent);font-weight:600}
-header form{flex:1 1 13rem;min-width:10rem;max-width:24rem;margin-left:auto}
-header input{width:100%;padding:.42rem .7rem;border:1px solid var(--line);border-radius:6px;
-background:var(--page);color:var(--ink);font:inherit}
-main{max-width:68rem;margin:0 auto;padding:1.25rem}
-a{color:var(--accent)}
-h1{font-size:1.65rem;line-height:1.25;margin:.2rem 0 .6rem}
-h2{font-size:1.15rem;margin:1.75rem 0 .65rem}
-section>h2{display:flex;justify-content:space-between;align-items:baseline;gap:.5rem;flex-wrap:wrap}
-.count{color:var(--muted);font-weight:400;font-size:.9rem}
-.cards{display:grid;gap:.75rem}
-.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.85rem 1rem;min-width:0}
-.card h3{margin:0;font-size:1rem;line-height:1.35}
-.card h3 a{color:var(--ink);text-decoration:none}
-.card h3 a:hover{color:var(--accent)}
-.card p{margin:.35rem 0 0}
-.actions{display:flex;flex-wrap:wrap;gap:.45rem .85rem;margin-top:.55rem;font-size:.9rem}
-.meta{color:var(--muted);font-size:.86rem}
-.chip{display:inline-block;background:var(--chip);border:1px solid var(--line);border-radius:4px;
-padding:.02rem .42rem;margin-right:.3rem;margin-bottom:.2rem;font-size:.78rem;font-weight:500;
-white-space:nowrap}
-.chip.new,.chip.warn{background:var(--warn-bg);color:var(--warn);border-color:var(--warn)}
-.chip.ok{background:var(--ok-bg);color:var(--ok);border-color:var(--ok)}
-.chip.err{background:var(--err-bg);color:var(--err);border-color:var(--err)}
-.chip.inferred{border-style:dashed}
-.callout{background:var(--card);border:1px solid var(--accent);border-left:4px solid var(--accent);
-border-radius:0 8px 8px 0;padding:.75rem 1rem;margin:1rem 0}
-.summary{font-size:1.05rem;background:var(--card);border-left:4px solid var(--accent);
-padding:.8rem 1rem;border-radius:0 8px 8px 0;margin:1rem 0 1.25rem}
-.body{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.5rem 1.25rem 1rem;min-width:0}
-.body h2:first-child{margin-top:1rem}
-code{background:var(--code);padding:.05rem .3rem;border-radius:4px;font-size:.86em}
-pre{background:var(--code);padding:.75rem;border-radius:6px;overflow-x:auto;max-width:100%}
-pre code{padding:0;background:none}
-.table{overflow-x:auto;max-width:100%}
-table{border-collapse:collapse;margin:.6rem 0;width:100%;overflow-wrap:break-word}
-th,td{border:1px solid var(--line);padding:.4rem .6rem;text-align:left;vertical-align:top}
-th{white-space:nowrap;overflow-wrap:normal}
-td:first-child{white-space:nowrap}
-blockquote{margin:.6rem 0;padding:0 1rem;border-left:3px solid var(--line);color:var(--muted)}
-.links,.grid,.two-col{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:1rem;align-items:start}
-.links>*,.grid>*,.two-col>*{min-width:0}
-@media (max-width:720px){.links,.grid,.two-col{grid-template-columns:minmax(0,1fr)}
-header form{margin-left:0;max-width:none}.filters label,.filter-bar label{width:100%}
-.filters select,.filters input,.filter-bar select,.filter-bar input{max-width:100%;width:100%}}
-.links ul,.history,.plain-list{padding-left:1.15rem;margin:.35rem 0}
-.graph-canvas{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.9rem;overflow-x:auto}
-.graph-canvas svg{max-width:100%;height:auto;display:block;margin:0 auto}
-.members{display:flex;flex-wrap:wrap;gap:.35rem .65rem;margin:.55rem 0 0;padding:0;list-style:none}
-.event{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.35rem 1rem;margin:.6rem 0}
-.event.user{border-left:4px solid var(--accent)}
-details{margin:.5rem 0}
-details>summary{cursor:pointer;font-weight:500}
-details pre{white-space:pre-wrap}
-.command{font-family:ui-monospace,Menlo,monospace;font-size:.84rem;background:var(--code);padding:.45rem .65rem;
-border-radius:6px;overflow-x:auto;border:1px solid var(--line)}
-.filters{display:flex;flex-wrap:wrap;gap:.65rem;align-items:end;background:var(--card);
-border:1px solid var(--line);border-radius:8px;padding:.75rem 1rem;margin:1rem 0}
-.filters label{display:flex;flex-direction:column;font-size:.82rem;color:var(--muted);gap:.2rem;
-min-width:0;max-width:100%}
-.filters select,.filters input{padding:.38rem .55rem;border:1px solid var(--line);border-radius:6px;
-background:var(--page);color:var(--ink);font:inherit;font-size:.9rem;max-width:14rem}
-.filters button{padding:.42rem .85rem;border:1px solid var(--accent);background:var(--accent);color:#fff;
-border-radius:6px;font:inherit;font-size:.9rem;cursor:pointer}
-.totals-bar{margin-top:2rem;padding:.75rem 1rem;border-top:1px solid var(--line);color:var(--muted);
-font-size:.88rem;display:flex;flex-wrap:wrap;gap:.5rem 1.25rem;justify-content:space-between}
-.filter-bar{display:flex;flex-wrap:wrap;gap:.55rem .75rem;align-items:flex-end;margin:.75rem 0 1rem;
-padding:.75rem;background:var(--surface);border:1px solid var(--line);border-radius:10px}
-.filter-bar label{display:flex;flex-direction:column;gap:.2rem;font-size:.82rem;color:var(--muted)}
-.filter-bar input,.filter-bar select{padding:.38rem .55rem;border:1px solid var(--line);border-radius:6px;
-background:var(--page);color:var(--ink);font:inherit;font-size:.88rem;max-width:12rem}
-.filter-bar button{padding:.42rem .85rem;border:1px solid var(--accent);background:var(--accent);color:#fff;
-border-radius:6px;font:inherit;font-size:.88rem;cursor:pointer}
-.graph-split{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:1rem;align-items:start}
-.legend{display:flex;flex-wrap:wrap;gap:.5rem 1rem;align-items:center;background:var(--surface);
-border:1px solid var(--line);border-radius:10px;padding:.65rem .85rem;margin:0 0 1rem;
-font-size:.8rem;color:var(--muted)}
-.legend-item{display:inline-flex;align-items:center;gap:.35rem}
-.line-sample{display:inline-block;width:22px;height:0;border-top:2px solid #5d6678}
-.line-sample.inferred{border-top-style:dotted;border-top-color:#7c3aed}
-.line-sample.contradicts{border-top-style:dashed;border-top-color:#c4361d}
-.line-sample.new-rel{border-top:3px solid #166534}
-.box-sample{display:inline-block;width:15px;height:11px;border-radius:3px;background:#eef0f4;border:1.5px solid #5d6678}
-.box-sample.stale{border-style:dashed;border-color:#b45309;background:#fef3c7}
-.box-sample.focus{border:3px double #c4361d;background:#fff5f2}
-.box-sample.updated{border-color:#0f766e;background:#ecfeff}
-pre.diff{background:var(--code);border:1px solid var(--line);border-radius:8px;padding:.7rem;
-overflow-x:auto;font-size:.82rem;line-height:1.45;margin:.5rem 0}
-@media(max-width:860px){.graph-split{grid-template-columns:1fr}}
-"""
-
-
 def _status_badge(status: str) -> str:
     clean = str(status or "unknown").lower()
     mapping = {
@@ -342,10 +234,10 @@ def _layout(
 ) -> str:
     review_label = f"Review ({pending_review})" if pending_review > 0 else "Review"
     nav_items = [
-        ("/", "Today", "today"),
+        ("/", "Map", "map"),
+        ("/today", "Today", "today"),
         ("/projects", "Projects", "projects"),
         ("/timeline", "Timeline", "timeline"),
-        ("/graph", "Graph", "graph"),
         ("/review", review_label, "review"),
         ("/health", "Health", "health"),
     ]
@@ -355,18 +247,24 @@ def _layout(
         + f">{escape(label)}</a>"
         for href, label, key in nav_items
     )
+    on_map = active_nav == "map"
+    combobox = ' role="combobox" aria-expanded="false" aria-controls="found" aria-autocomplete="list"' if on_map else ""
+    found = '<ul id="found" class="found" role="listbox" aria-label="Matches" hidden></ul>' if on_map else ""
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        f"<title>{escape(title)} · WikiBricks</title><style>{_STYLE}</style></head><body>"
-        '<a class="skip-link" href="#main">Skip to content</a>'
-        '<header><a class="brand" href="/">WikiBricks</a>'
-        f'<nav aria-label="Primary">{nav_html}</nav>'
-        '<form action="/search" role="search">'
-        '<label class="sr-only" for="wiki-search">Search memory</label>'
-        f'<input id="wiki-search" name="q" value="{escape(query)}" '
-        'placeholder="Search the wiki" aria-label="Search">'
-        f"</form></header><main id=\"main\">{body}</main></body></html>"
+        f"<title>{escape(title)} · WikiBricks</title>"
+        '<link rel="stylesheet" href="/static/app.css">'
+        + ('<script src="/static/map.js" defer></script>' if on_map else "")
+        + '</head><body><a class="skip-link" href="#main">Skip to content</a>'
+        '<header class="bar"><a class="brand" href="/">WikiBricks</a>'
+        '<form class="find" action="/search" role="search">'
+        '<label class="sr-only" for="wiki-search">Search topics, pages and sessions</label>'
+        f'<input id="wiki-search" name="q" value="{escape(query)}" autocomplete="off"{combobox} '
+        f'placeholder="Search topics, pages and sessions">{found}</form>'
+        f'<nav aria-label="Primary">{nav_html}</nav></header>'
+        + (body if on_map else f'<main id="main" class="read">{body}</main>')
+        + "</body></html>"
     )
 
 
@@ -646,34 +544,19 @@ def _projects(store: _ReadOnlyStore) -> str:
     unfiled = data["unfiled"]
 
     if projects:
-        cards = []
-        for proj in projects:
-            pkey = proj["project_key"]
-            handoff = proj.get("handoff")
-            handoff_chip = (
-                f'<span class="chip ok">handoff v{handoff["version"]}</span>'
-                if handoff
-                else '<span class="chip">no handoff</span>'
-            )
-            harness_chip = (
-                f'<span class="chip">{escape(proj["last_harness"])}</span>'
-                if proj.get("last_harness")
-                else ""
-            )
-            summary = handoff["summary"] if handoff and handoff.get("summary") else ""
-            cards.append(
-                '<article class="card">'
-                f"<h3>{_project_link(pkey, proj['label'])}</h3>"
-                f'<p class="meta">{handoff_chip}{harness_chip}<code>{escape(pkey)}</code> · '
-                f'{proj["session_count"]} sessions · last active {_datetime_short(proj.get("last_activity_at"))}</p>'
-                + (f"<p>{escape(summary)}</p>" if summary else "")
-                + '<div class="actions">'
-                f'<a href="/project/{quote(pkey)}">Open project</a>'
-                f'<a href="/timeline?project={quote(pkey)}">Timeline</a>'
-                f'<a href="/graph?project={quote(pkey)}">Project graph</a>'
-                "</div></article>"
-            )
-        projects_html = f'<div class="cards">{"".join(cards)}</div>'
+        rows = "".join(
+            f"<tr><td>{_project_link(proj['project_key'], proj['label'])}</td>"
+            f'<td class="n">{proj["session_count"]}</td>'
+            f"<td>{_date(proj.get('last_activity_at'))}</td>"
+            f'<td class="wide">{escape(proj.get("last_harness") or "")}</td>'
+            f'<td class="wide">{"saved" if proj.get("handoff") else ""}</td></tr>'
+            for proj in projects
+        )
+        projects_html = (
+            '<div class="table"><table class="projects"><tr><th>Project</th><th class="n">Sessions</th>'
+            '<th>Last active</th><th class="wide">Last harness</th><th class="wide">Handoff</th></tr>'
+            f"{rows}</table></div>"
+        )
     else:
         projects_html = (
             '<article class="card"><p class="meta">No projects resolved yet. '
@@ -822,11 +705,14 @@ def _project_detail(store: _ReadOnlyStore, project_key: str) -> tuple[int, str]:
         f"<pre>{escape(briefing['briefing'])}</pre></details></div>"
     )
 
+    topic = res.get("topic_path")
+    map_link = f' · <a href="/?page={quote(topic, safe="")}">Show on the map</a>' if topic else ""
     body = (
         f"<h1>{escape(res['label'] or pkey)}</h1>"
         f'<p class="meta"><code>{escape(pkey)}</code> · '
-        f'<a href="/timeline?project={quote(pkey)}">Timeline</a> · '
-        f'<a href="/graph?project={quote(pkey)}">Focused graph</a></p>'
+        f'<a href="/timeline?project={quote(pkey)}">Timeline</a>'
+        + map_link
+        + "</p>"
         + warnings_html
         + _section("Latest handoff", None, handoff_html, section_id="handoff")
         + _section("Linked decisions and pages", len(detail["pages"]), f'<div class="cards">{page_cards}</div>')
@@ -1428,7 +1314,7 @@ def _page(store: _ReadOnlyStore, path: str, query: dict[str, list[str]]) -> tupl
         f"<h1>{escape(page['title'])}</h1>"
         f'<p class="meta"><span class="chip">{escape(page["page_type"])}</span>{escape(page["path"])} · '
         f"v{page['version']} · updated {_date(page['updated_at'])} by {escape(page['created_by'])} · "
-        f'<a href="/graph?focus={quote(page["path"])}">Inspect in graph</a> {tags}</p>'
+        f'<a href="/?page={quote(page["path"], safe="")}">Show on the map</a> {tags}</p>'
         f'<p class="summary">{escape(str(content.get("summary") or ""))}</p>'
         + contradiction_html
         + f'<div class="body">{render_markdown(_without_title(str(content.get("body") or ""), page["title"]))}</div>'
@@ -1442,679 +1328,64 @@ def _page(store: _ReadOnlyStore, path: str, query: dict[str, list[str]]) -> tupl
     return 200, _layout(page["title"], body, pending_review=pending)
 
 
-def _find_dot() -> str | None:
-    found = shutil.which("dot")
-    if found:
-        return found
-    homebrew_dot = Path("/opt/homebrew/bin/dot")
-    return str(homebrew_dot) if homebrew_dot.is_file() else None
+def _map(store: _ReadOnlyStore) -> str:
+    """The first screen. The lists work as text; map.js draws the chart from /map.json."""
+    with store.connection() as conn:
+        data = map_data(conn)
+        pending = int(pending_review_summary(conn)["pending_groups"])
+    pages = data["pages"]
 
+    def entry(page: dict[str, Any]) -> str:
+        path = escape(page["path"], quote=True)
+        return f'<a href="/page/{quote(page["path"])}" data-page="{path}">{escape(short_title(page["title"]))}</a>'
 
-def _dot_escape(value: str) -> str:
-    return " ".join(value.split()).replace("\\", "\\\\").replace('"', '\\"')
-
-
-def _truncate(value: str, limit: int = 24) -> str:
-    cleaned = " ".join(value.split())
-    return cleaned if len(cleaned) <= limit else cleaned[: limit - 1] + "…"
-
-
-def _select_graph_subset(
-    pages: list[dict[str, Any]],
-    edges: list[dict[str, Any]],
-    analysis: dict[str, Any],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    page_by_path = {page["path"]: page for page in pages}
-    node_metrics = analysis.get("node_metrics") or {}
-    ordered_paths: list[str] = []
-    seen: set[str] = set()
-    for group in (analysis.get("hub_pages") or [], analysis.get("bridge_pages") or []):
-        for item in group:
-            path = item["path"]
-            if path in page_by_path and path not in seen:
-                seen.add(path)
-                ordered_paths.append(path)
-    remaining = sorted(
-        (
-            path
-            for path, metrics in node_metrics.items()
-            if metrics.get("degree", 0) > 0 and path in page_by_path and path not in seen
-        ),
-        key=lambda p: (-int(node_metrics[p]["degree"]), p),
-    )
-    for path in remaining:
-        if len(ordered_paths) >= _MAX_GRAPH_NODES:
-            break
-        seen.add(path)
-        ordered_paths.append(path)
-    selected_paths = ordered_paths[:_MAX_GRAPH_NODES]
-    selected_set = set(selected_paths)
-    nodes = [page_by_path[path] for path in selected_paths]
-    seen_edges: set[tuple[str, str, str]] = set()
-    subset_edges: list[dict[str, Any]] = []
-    for edge in edges:
-        src, tgt = edge["source_path"], edge["target_path"]
-        link_type = str(edge.get("link_type") or "related")
-        key = (src, tgt, link_type)
-        if src in selected_set and tgt in selected_set and src != tgt and key not in seen_edges:
-            seen_edges.add(key)
-            subset_edges.append(edge)
-    return nodes, subset_edges
-
-
-def _graph_url(filters: dict[str, Any], *, focus_override: str | None = None) -> str:
-    params: dict[str, str] = {}
-    for key in ("project", "depth", "kind", "harness", "since", "confidence", "changed_since"):
-        val = filters.get(key)
-        if val is not None and str(val).strip() != "":
-            if key in {"kind", "confidence"} and str(val) == "all":
-                continue
-            params[key] = str(val).strip()
-    focus_val = focus_override if focus_override is not None else str(filters.get("focus") or "").strip()
-    if focus_val:
-        params["focus"] = focus_val
-    return f"/graph?{urlencode(params)}" if params else "/graph"
-
-
-def _freshness_badge(freshness: str, age_days: float | None = None) -> str:
-    if freshness == "stale":
-        suffix = f" ({int(age_days)}d)" if age_days is not None else ""
-        return f'<span class="chip warn">[STALE{suffix}]</span>'
-    if freshness == "updated":
-        return '<span class="chip new">[UPDATED]</span>'
-    if freshness == "fresh":
-        return '<span class="chip ok">[FRESH]</span>'
-    return '<span class="chip">[AGE UNKNOWN]</span>'
-
-
-def _edge_confidence_badge(edge: dict[str, Any]) -> str:
-    tier = str(edge.get("confidence_tier") or "INFERRED")
-    bucket = str(edge.get("confidence_bucket") or "inferred")
-    cls = "chip warn" if bucket == "contradicts" else ("chip ok" if bucket == "explicit" else "chip inferred")
-    return f'<span class="{cls}">[{escape(tier)}]</span>'
-
-
-def _edge_date_html(edge: dict[str, Any]) -> str:
-    parts: list[str] = []
-    if edge.get("is_new"):
-        parts.append('<span class="chip new">[NEW]</span>')
-    if edge.get("date_known") and edge.get("created_at"):
-        parts.append(f'<span class="meta">edge created {_date(edge["created_at"])}</span>')
-    else:
-        parts.append('<span class="meta">edge date unknown</span>')
-    return " ".join(parts)
-
-
-def _render_dot_svg(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> str | None:
-    dot_bin = _find_dot()
-    if not dot_bin:
-        return None
-    node_ids = {node["path"]: f"n{idx}" for idx, node in enumerate(nodes)}
-    lines = [
-        "digraph G {",
-        '  rankdir=LR; bgcolor="transparent";',
-        '  node [shape=box, style="rounded,filled", fillcolor="#eef0f4", color="#c4361d",'
-        ' fontname="Helvetica", fontsize=11, fontcolor="#1d2433"];',
-        '  edge [color="#5d6678", fontname="Helvetica", fontsize=9, fontcolor="#5d6678"];',
-    ]
-    for node in nodes:
-        nid = node_ids[node["path"]]
-        title_txt = str(node.get("title") or node["path"])
-        freshness = str(node.get("freshness") or "")
-        is_focus = bool(node.get("is_focus"))
-        suffix = ""
-        if is_focus:
-            suffix = " [FOCUS]"
-        elif freshness == "stale":
-            suffix = " [STALE]"
-        elif freshness == "updated":
-            suffix = " [UPDATED]"
-        label = _dot_escape(_truncate(title_txt, limit=20) + suffix)
-        href = _dot_escape(str(node.get("href") or ("/page/" + quote(node["path"]))))
-        tooltip_parts = [f"{title_txt} ({node['path']})"]
-        if freshness:
-            tooltip_parts.append(f"freshness: {freshness}")
-        tooltip = _dot_escape(" | ".join(tooltip_parts))
-        attrs = [f'label="{label}"', f'href="{href}"', f'tooltip="{tooltip}"']
-        if is_focus:
-            attrs.append('fillcolor="#fff5f2"')
-            attrs.append('color="#c4361d"')
-            attrs.append("peripheries=2")
-            attrs.append("penwidth=1.8")
-        elif freshness == "stale":
-            attrs.append('style="rounded,filled,dashed"')
-            attrs.append('fillcolor="#fef3c7"')
-            attrs.append('color="#b45309"')
-        elif freshness == "updated":
-            attrs.append('fillcolor="#ecfeff"')
-            attrs.append('color="#0f766e"')
-        lines.append(f"  {nid} [{', '.join(attrs)}];")
-    for edge in edges:
-        src_id = node_ids[edge["source_path"]]
-        tgt_id = node_ids[edge["target_path"]]
-        link_type = str(edge.get("link_type") or "related")
-        bucket = str(edge.get("confidence_bucket") or "")
-        tier = str(edge.get("confidence_tier") or "")
-        is_new = bool(edge.get("is_new"))
-        edge_label = link_type
-        if tier:
-            edge_label = f"{link_type} [{tier}]"
-        if is_new:
-            edge_label = f"{edge_label} [NEW]"
-        attrs = [f'label="{_dot_escape(edge_label)}"']
-        if link_type == "contradicts" or bucket == "contradicts":
-            attrs.append('color="#c4361d"')
-            attrs.append("style=dashed")
-            attrs.append("penwidth=2.0")
-        elif bucket == "inferred":
-            attrs.append('color="#7c3aed"')
-            attrs.append("style=dotted")
-        elif is_new:
-            attrs.append('color="#166534"')
-            attrs.append("penwidth=2.4")
-        elif bucket == "explicit":
-            attrs.append('color="#334155"')
-        if is_new and bucket != "explicit":
-            attrs.append("penwidth=2.4")
-        lines.append(f"  {src_id} -> {tgt_id} [{', '.join(attrs)}];")
-    lines.append("}")
-    dot_source = "\n".join(lines) + "\n"
-    try:
-        completed = subprocess.run(
-            [dot_bin, "-Tsvg"],
-            input=dot_source,
-            text=True,
-            capture_output=True,
-            timeout=5,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if completed.returncode != 0:
-        return None
-    match = re.search(r"<svg\b.*</svg>", completed.stdout, re.DOTALL)
-    return match.group(0) if match else None
-
-
-def _render_fallback_svg(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> str:
-    if not nodes:
+    def folder(name: str, members: list[dict[str, Any]], attributes: str) -> str:
+        entries = "".join(f"<li>{entry(page)}</li>" for page in sorted(members, key=lambda page: page["title"].lower()))
         return (
-            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 120" role="img" '
-            'aria-label="Knowledge graph overview">'
-            '<text x="320" y="64" text-anchor="middle" fill="#5d6678" font-size="14">'
-            "No linked pages match these filters."
-            "</text></svg>"
+            f"<details {attributes}><summary>{escape(name)}<span>{len(members)}</span></summary>"
+            f"<ul>{entries}</ul></details>"
         )
-    width, height = 820, 480
-    cx, cy = width / 2.0, height / 2.0
-    rx, ry = 315.0, 185.0
-    positions: dict[str, tuple[float, float]] = {}
-    focus_nodes = [n for n in nodes if n.get("is_focus")]
-    outer_nodes = [n for n in nodes if not n.get("is_focus")]
-    if focus_nodes:
-        positions[focus_nodes[0]["path"]] = (cx, cy)
-        ring = outer_nodes + focus_nodes[1:]
-        ring_count = len(ring)
-        for idx, node in enumerate(ring):
-            angle = (2.0 * math.pi * idx / max(1, ring_count)) - (math.pi / 2.0)
-            positions[node["path"]] = (cx + rx * math.cos(angle), cy + ry * math.sin(angle))
-    else:
-        count = len(nodes)
-        for idx, node in enumerate(nodes):
-            if count == 1:
-                positions[node["path"]] = (cx, cy)
-            else:
-                angle = (2.0 * math.pi * idx / count) - (math.pi / 2.0)
-                positions[node["path"]] = (cx + rx * math.cos(angle), cy + ry * math.sin(angle))
-    parts = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
-        'role="img" aria-label="Knowledge graph">'
-    ]
-    for edge in edges:
-        x1, y1 = positions[edge["source_path"]]
-        x2, y2 = positions[edge["target_path"]]
-        bucket = str(edge.get("confidence_bucket") or "")
-        is_conflict = edge.get("link_type") == "contradicts" or bucket == "contradicts"
-        is_inferred = bucket == "inferred"
-        is_new = bool(edge.get("is_new"))
-        if is_conflict:
-            stroke = "#c4361d"
-            dash = ' stroke-dasharray="6,3"'
-            sw = "2.2"
-        elif is_inferred:
-            stroke = "#7c3aed"
-            dash = ' stroke-dasharray="2,3"'
-            sw = "2.2" if is_new else "1.5"
-        elif is_new:
-            stroke = "#166534"
-            dash = ""
-            sw = "2.6"
-        else:
-            stroke = "#64748b"
-            dash = ""
-            sw = "1.5"
-        edge_title = str(edge.get("link_type") or "related")
-        if edge.get("confidence_tier"):
-            edge_title += f" [{edge['confidence_tier']}]"
-        if is_new:
-            edge_title += " [NEW]"
-        parts.append(
-            f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
-            f'stroke="{stroke}" stroke-width="{sw}"{dash}>'
-            f"<title>{escape(edge_title)}</title></line>"
-        )
-    for node in nodes:
-        x, y = positions[node["path"]]
-        title_txt = str(node.get("title") or node["path"])
-        freshness = str(node.get("freshness") or "")
-        is_focus = bool(node.get("is_focus"))
-        suffix = " [FOCUS]" if is_focus else (" [STALE]" if freshness == "stale" else "")
-        label = _truncate(title_txt, limit=18) + suffix
-        box_w = max(92, min(186, len(label) * 6.8 + 18))
-        box_h = 30
-        href = escape(str(node.get("href") or ("/page/" + quote(node["path"]))), quote=True)
-        tooltip = escape(f"{title_txt} ({node['path']})" + (f" [{freshness}]" if freshness else ""))
-        fill = "#eef0f4"
-        stroke = "#c4361d"
-        dash = ""
-        sw = "1.2"
-        if is_focus:
-            fill = "#fff5f2"
-            stroke = "#c4361d"
-            sw = "2.2"
-        elif freshness == "stale":
-            fill = "#fef3c7"
-            stroke = "#b45309"
-            dash = ' stroke-dasharray="4,3"'
-        elif freshness == "updated":
-            fill = "#ecfeff"
-            stroke = "#0f766e"
-        outer_ring = (
-            f'<rect x="{x - box_w / 2 - 3:.1f}" y="{y - box_h / 2 - 3:.1f}" '
-            f'width="{box_w + 6:.1f}" height="{box_h + 6:.1f}" rx="8" '
-            'fill="none" stroke="#c4361d" stroke-width="1"/>'
-            if is_focus
-            else ""
-        )
-        parts.append(
-            f'<a href="{href}">'
-            f"<title>{tooltip}</title>"
-            f"{outer_ring}"
-            f'<rect x="{x - box_w / 2:.1f}" y="{y - box_h / 2:.1f}" '
-            f'width="{box_w:.1f}" height="{box_h}" rx="6" fill="{fill}" '
-            f'stroke="{stroke}" stroke-width="{sw}"{dash}/>'
-            f'<text x="{x:.1f}" y="{y + 4:.1f}" text-anchor="middle" '
-            f'fill="#1d2433" font-size="11">{escape(label)}</text>'
-            "</a>"
-        )
-    parts.append("</svg>")
-    return "".join(parts)
 
-
-def _graph_svg(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> str:
-    if not nodes:
-        return _render_fallback_svg([], [])
-    return _render_dot_svg(nodes, edges) or _render_fallback_svg(nodes, edges)
-
-
-def _graph_filter_bar(
-    filters: dict[str, Any],
-    available_projects: list[dict[str, Any]],
-    available_harnesses: list[str],
-) -> str:
-    proj_opts = ['<option value="">Global overview / all</option>'] + [
-        f'<option value="{escape(p["project_key"], quote=True)}"'
-        + (" selected" if filters.get("project") == p["project_key"] else "")
-        + f">{escape(p['label'])} ({escape(p['project_key'])})</option>"
-        for p in available_projects
+    folders = [
+        folder(group["name"], [page for page in pages if page["group"] == index], f'data-group="{index}"')
+        for index, group in enumerate(data["groups"])
     ]
-    kind_choices = [
-        ("all", "All types"),
-        ("page", "Curated pages"),
-        ("handoff", "Handoffs"),
-        ("session", "Sessions"),
-        ("meeting", "Meetings"),
-        ("contradicts", "Link: contradicts"),
-        ("cites", "Link: cites"),
-        ("extends", "Link: extends"),
-        ("supersedes", "Link: supersedes"),
-        ("related", "Link: related"),
-    ]
-    kind_opts = [
-        f'<option value="{val}"' + (" selected" if filters.get("kind", "all") == val else "") + f">{lbl}</option>"
-        for val, lbl in kind_choices
-    ]
-    harness_opts = ['<option value="">All harnesses</option>'] + [
-        f'<option value="{escape(h, quote=True)}"'
-        + (" selected" if filters.get("harness") == h else "")
-        + f">{escape(h)}</option>"
-        for h in available_harnesses
-    ]
-    conf_choices = [
-        ("all", "All confidence"),
-        ("explicit", "Explicit only"),
-        ("inferred", "Inferred / ambiguous"),
-        ("contradicts", "Contradictions only"),
-    ]
-    conf_opts = [
-        f'<option value="{val}"'
-        + (" selected" if filters.get("confidence", "all") == val else "")
-        + f">{lbl}</option>"
-        for val, lbl in conf_choices
-    ]
-    depth_val = int(filters.get("depth") or 1)
-    depth_opts = (
-        f'<option value="1"{" selected" if depth_val == 1 else ""}>1 hop</option>'
-        f'<option value="2"{" selected" if depth_val == 2 else ""}>2 hops</option>'
+    loose = [page for page in pages if page["group"] is None]
+    if loose:
+        folders.append(folder("Few or no links yet", loose, 'class="loose"'))
+    recent = "".join(
+        f"<li><small>{escape(page['updated'])}</small>{entry(page)}</li>"
+        for page in sorted(pages, key=lambda page: page["updated"], reverse=True)[:14]
     )
-    return (
-        '<form class="filter-bar" action="/graph" method="get" aria-label="Graph filters">'
-        f'<label>Project<select name="project">{"".join(proj_opts)}</select></label>'
-        f'<label>Focus page<input name="focus" value="{escape(str(filters.get("focus") or ""), quote=True)}" '
-        'placeholder="topics/example"></label>'
-        f'<label>Depth<select name="depth">{depth_opts}</select></label>'
-        f'<label>Kind<select name="kind">{"".join(kind_opts)}</select></label>'
-        f'<label>Harness<select name="harness">{"".join(harness_opts)}</select></label>'
-        f'<label>Confidence<select name="confidence">{"".join(conf_opts)}</select></label>'
-        '<label>Since<input type="date" name="since" '
-        f'value="{escape(str(filters.get("since") or ""), quote=True)}"></label>'
-        '<label>Compare since<input type="date" name="changed_since" '
-        f'value="{escape(str(filters.get("changed_since") or ""), quote=True)}"></label>'
-        '<button type="submit">Apply</button>'
-        '<a href="/graph">Global overview</a>'
-        "</form>"
-    )
-
-
-def _graph_legend() -> str:
-    return (
-        '<div class="legend" aria-label="Graph legend">'
-        '<span class="legend-item"><span class="line-sample"></span> '
-        "Solid: Explicit link [EXPLICIT]</span>"
-        '<span class="legend-item"><span class="line-sample inferred"></span> '
-        "Dotted: Inferred/ambiguous [INFERRED]</span>"
-        '<span class="legend-item"><span class="line-sample contradicts"></span> '
-        "Dashed: Contradiction [CONTRADICTS]</span>"
-        '<span class="legend-item"><span class="line-sample new-rel"></span> '
-        "Bold: New since comparison [NEW]</span>"
-        '<span class="legend-item"><span class="box-sample focus"></span> '
-        "Double border: Focused node [FOCUS]</span>"
-        '<span class="legend-item"><span class="box-sample stale"></span> '
-        "Dashed box: Stale page &gt;90d [STALE]</span>"
-        '<span class="legend-item"><span class="box-sample updated"></span> '
-        "Teal box: Page edited since comparison [UPDATED]</span>"
-        "</div>"
-    )
-
-
-def _focused_graph_view(store: _ReadOnlyStore, query: dict[str, list[str]], pending: int) -> tuple[int, str]:
-    with store.connection() as conn:
-        data = focused_graph_data(
-            conn,
-            project=(query.get("project") or [""])[0],
-            focus=(query.get("focus") or [""])[0],
-            depth=(query.get("depth") or [""])[0],
-            kind=(query.get("kind") or ["all"])[0],
-            harness=(query.get("harness") or [""])[0],
-            since=(query.get("since") or [""])[0],
-            confidence=(query.get("confidence") or ["all"])[0],
-            changed_since=(query.get("changed_since") or [""])[0],
-        )
-
-    filters = data["filters"]
-    filter_bar = _graph_filter_bar(filters, data["available_projects"], data["available_harnesses"])
-
-    if data["status"] == "ambiguous":
-        cand_items = "".join(
-            f'<li><a href="{escape(_graph_url({**filters, "project": c["project_key"], "focus": ""}), quote=True)}">'
-            f"{escape(c['label'])} (<code>{escape(c['project_key'])}</code>)</a></li>"
-            for c in data["candidates"]
-        )
-        body = (
-            "<h1>Focused knowledge graph</h1>"
-            + filter_bar
-            + '<div class="callout">'
-            f"{_status_badge('warning')} {escape(data['message'])}"
-            f"<ul>{cand_items}</ul></div>"
-        )
-        return 200, _layout("Focused graph", body, active_nav="graph", pending_review=pending)
-
-    if data["status"] in {"not_found", "out_of_scope"}:
-        status_code = 404 if data["status"] == "not_found" else 200
-        body = (
-            "<h1>Focused knowledge graph</h1>"
-            + filter_bar
-            + '<div class="callout">'
-            f"{_status_badge('warning')} {escape(data['message'])}"
-            "</div>"
-        )
-        return status_code, _layout("Focused graph", body, active_nav="graph", pending_review=pending)
-
-    # Attach link-based recentering URLs preserving all active filters to every node (used by BOTH renderers + list!).
-    nodes = [
-        {**node, "href": _graph_url(filters, focus_override=node["path"])}
-        for node in data["nodes"]
-    ]
-    edges = data["edges"]
-    svg = _graph_svg(nodes, edges)
-
-    truncation_banner = ""
-    if data["truncated"]:
-        truncation_banner = (
-            '<div class="callout">'
-            f'{_status_badge("warning")} Graph truncated at {MAX_FOCUSED_GRAPH_NODES} nodes '
-            f"(showing {len(nodes)} of {data['total_candidates']} scoped candidates; "
-            f"{data['omitted_count']} omitted). Narrow filters or recenter on a specific page."
-            "</div>"
-        )
-
-    # Selected-node evidence details panel
-    sel = data["selected_node"]
-    if sel:
-        inc_items = []
-        for edge in sel["incident_edges"]:
-            peer = edge["target_path"] if edge["source_path"] == sel["path"] else edge["source_path"]
-            direction = "&rarr;" if edge["source_path"] == sel["path"] else "&larr;"
-            peer_url = _graph_url(filters, focus_override=peer)
-            inc_items.append(
-                f"<li>{direction} <a href=\"{escape(peer_url, quote=True)}\">{escape(peer)}</a> "
-                f'<span class="chip">{escape(edge["link_type"])}</span>'
-                f"{_edge_confidence_badge(edge)} {_edge_date_html(edge)}</li>"
-            )
-        inc_html = (
-            f"<h3>Scoped relationships ({len(inc_items)})</h3><ul class=\"plain-list\">{''.join(inc_items)}</ul>"
-            if inc_items
-            else '<p class="meta">No relationships match the current filters.</p>'
-        )
-        sel_html = (
-            '<aside class="card" aria-label="Selected node evidence">'
-            f"<h3>{escape(sel['title'])}</h3>"
-            f'<p class="meta"><span class="chip">{escape(sel["node_kind"])}</span>'
-            f"{_freshness_badge(sel['freshness'], sel.get('age_days'))}"
-            f"<code>{escape(sel['path'])}</code> · v{sel['version']}</p>"
-            + (f"<p>{escape(sel['summary'])}</p>" if sel.get("summary") else "")
-            + f'<p class="actions">{_page_link(sel["path"], "Open full page")}</p>'
-            + inc_html
-            + _render_evidence_panel(sel["evidence"])
-            + "</aside>"
+    if pages:
+        status = "Drawing the map"
+        overview = (
+            "<h1>Your knowledge</h1><p>Search or click a dot to see what a topic is connected to. "
+            "Zoom in for more names and for the sessions around each topic.</p>"
+            f"<h3>Recently updated</h3><ul>{recent}</ul>"
         )
     else:
-        sel_html = '<aside class="card"><p class="meta">No matching nodes to inspect.</p></aside>'
-
-    # Accessible equivalent list (100% parity with SVG scope, zero JS)
-    node_list_items = "".join(
-        "<li>"
-        f'<a href="{escape(n["href"], quote=True)}"><strong>{escape(n["title"])}</strong></a> '
-        f'({"recenter" if not n.get("is_focus") else "focused"}) · '
-        f'{_page_link(n["path"], "open page")} '
-        f'<span class="chip">{escape(n["node_kind"])}</span>'
-        f"{_freshness_badge(n['freshness'], n.get('age_days'))}"
-        + (f'<span class="chip">{escape(n["runtime"])}</span>' if n.get("runtime") else "")
-        + f'<span class="meta">{escape(n["path"])} · hop {n["distance"]}</span>'
-        "</li>"
-        for n in nodes
-    )
-    edge_list_items = "".join(
-        "<li>"
-        f'<a href="{escape(_graph_url(filters, focus_override=e["source_path"]), quote=True)}">'
-        f"{escape(e['source_path'])}</a> &rarr; "
-        f'<a href="{escape(_graph_url(filters, focus_override=e["target_path"]), quote=True)}">'
-        f"{escape(e['target_path'])}</a> "
-        f'<span class="chip">{escape(e["link_type"])}</span>'
-        f"{_edge_confidence_badge(e)} {_edge_date_html(e)}"
-        "</li>"
-        for e in edges
-    )
-    list_html = (
-        '<div class="two-col">'
-        f'<div class="card"><h3>Scoped nodes ({len(nodes)})</h3>'
-        + (f'<ul class="plain-list">{node_list_items}</ul>' if node_list_items else '<p class="meta">None.</p>')
-        + "</div>"
-        f'<div class="card"><h3>Scoped relationships ({len(edges)})</h3>'
-        + (f'<ul class="plain-list">{edge_list_items}</ul>' if edge_list_items else '<p class="meta">None.</p>')
-        + "</div></div>"
-    )
-
-    scope_desc = []
-    if data["project"]:
-        scope_desc.append(f"Project: {data['project']['label']} ({data['project']['project_key']})")
-    if data["focus_path"]:
-        scope_desc.append(f"Focus: {data['focus_path']} ({filters['depth']} hop{'s' if filters['depth'] != 1 else ''})")
-    if filters.get("changed_since"):
-        scope_desc.append(f"Comparing since {filters['changed_since']}")
-    subtitle = " · ".join(scope_desc) if scope_desc else "Filtered view"
-
+        status = (
+            "Nothing on the map yet. Topics appear after your agents save pages, or after "
+            "<code>wikibricks import</code> brings in earlier sessions."
+        )
+        overview = "<h1>Your knowledge</h1><p>Run <code>wikibricks doctor</code> to check that capture works.</p>"
+    totals = f"{len(pages):,} pages, {data['session_total']:,} sessions, {len(data['links']):,} links"
     body = (
-        "<h1>Focused knowledge graph</h1>"
-        f'<p class="meta">{escape(subtitle)} · {len(nodes)} nodes, {len(edges)} relationships</p>'
-        + filter_bar
-        + truncation_banner
-        + _graph_legend()
-        + '<div class="graph-split">'
-        f'<div class="graph-canvas">{svg}</div>'
-        f"{sel_html}"
-        "</div>"
-        + _section("Accessible graph list", len(nodes), list_html, section_id="graph-list")
+        '<main id="main" class="atlas">'
+        f'<nav class="groups" aria-label="Groups"><h2>Groups</h2>{"".join(folders)}</nav>'
+        '<div class="chart"><canvas id="map" tabindex="0" role="img" '
+        'aria-label="Map of linked pages. Arrow keys move it, plus and minus zoom, 0 shows all of it. '
+        'The list of groups holds the same pages."></canvas>'
+        f'<p id="map-state" class="chart-state" role="status">{status}</p>'
+        '<div class="chart-foot"><p class="scale"><i></i><i></i><i></i>more links and sessions</p>'
+        f'<span class="totals">{totals}</span><span class="zoom">'
+        '<button type="button" class="button" id="zoom-out">Zoom out</button>'
+        '<button type="button" class="button" id="zoom-in">Zoom in</button>'
+        '<button type="button" class="button" id="zoom-all">Whole map</button></span></div></div>'
+        f'<aside id="topic" class="topic" aria-label="Selected topic" aria-live="polite">{overview}</aside></main>'
     )
-    return 200, _layout("Focused knowledge graph", body, active_nav="graph", pending_review=pending)
-
-
-def _graph(store: _ReadOnlyStore, query: dict[str, list[str]] | None = None) -> tuple[int, str]:
-    pending = _nav_pending_count(store)
-    q = query or {}
-    focus_keys = ("project", "focus", "depth", "kind", "harness", "since", "confidence", "changed_since")
-    has_focus_or_filter = any((q.get(k) or [""])[0].strip() not in {"", "all"} for k in focus_keys)
-    if has_focus_or_filter:
-        return _focused_graph_view(store, q, pending)
-
-    with store.connection() as conn:
-        page_rows = conn.execute(
-            "SELECT p.path, v.title, p.status, v.page_type FROM pages p "
-            "JOIN page_versions v ON v.version_id = p.current_version_id "
-            "WHERE p.status = 'active' AND p.path NOT LIKE '\\_meta/%' ESCAPE '\\' "
-            "AND v.page_type NOT IN ('session', 'archive') ORDER BY p.path"
-        ).fetchall()
-        edge_rows = conn.execute(
-            "SELECT src.path, tgt.path, l.link_type, l.origin FROM links l "
-            "JOIN pages src ON src.page_id = l.source_page_id "
-            "JOIN pages tgt ON tgt.page_id = l.target_page_id "
-            "WHERE src.status = 'active' AND tgt.status = 'active' "
-            "AND src.path NOT LIKE '\\_meta/%' ESCAPE '\\' "
-            "AND tgt.path NOT LIKE '\\_meta/%' ESCAPE '\\'"
-        ).fetchall()
-        avail_projects = [p.to_dict() for p in list_projects(conn)]
-        avail_harnesses = [h["runtime"] for h in harness_activity_summary(conn)]
-    pages = [
-        {"path": row[0], "title": row[1], "status": row[2], "page_type": row[3]}
-        for row in page_rows
-    ]
-    edges = [
-        {
-            "source_path": row[0],
-            "target_path": row[1],
-            "link_type": row[2],
-            "origin": row[3],
-        }
-        for row in edge_rows
-    ]
-    title_by_path = {page["path"]: page["title"] for page in pages}
-    analysis = analyze_wiki_graph(pages, edges)
-    subset_nodes, subset_edges = _select_graph_subset(pages, edges, analysis)
-    svg = _graph_svg(subset_nodes, subset_edges)
-
-    hubs = analysis["hub_pages"]
-    bridges = analysis["bridge_pages"]
-    communities = analysis["communities"]
-    near_dups = analysis["near_duplicate_pages"]
-
-    hub_cards = (
-        "".join(
-            '<article class="card">'
-            f"<h3>{_page_link(hub['path'], hub['title'])}</h3>"
-            f'<p class="meta"><span class="chip">degree {hub["degree"]}</span>'
-            f'<span class="chip">betweenness {hub["betweenness"]:.3f}</span>'
-            f'{escape(hub["path"])} · <a href="/graph?focus={quote(hub["path"])}">Focus</a></p></article>'
-            for hub in hubs
-        )
-        or '<p class="meta">No connected hub pages yet.</p>'
-    )
-    bridge_cards = (
-        "".join(
-            '<article class="card">'
-            f"<h3>{_page_link(bridge['path'], bridge['title'])}</h3>"
-            f'<p class="meta"><span class="chip">betweenness {bridge["betweenness"]:.3f}</span>'
-            f'<span class="chip">degree {bridge["degree"]}</span>'
-            f'{escape(bridge["path"])} · <a href="/graph?focus={quote(bridge["path"])}">Focus</a></p></article>'
-            for bridge in bridges
-        )
-        or '<p class="meta">No bridge pages detected yet.</p>'
-    )
-    cluster_cards = (
-        "".join(
-            '<article class="card">'
-            f"<h3>{_page_link(cluster['hub_path'], cluster['hub_title'])}</h3>"
-            f'<p class="meta"><span class="chip">{cluster["size"]} pages</span>'
-            f'<span class="chip">cohesion {cluster["cohesion"]:.2f}</span></p>'
-            '<ul class="members">'
-            + "".join(
-                f"<li>{_page_link(member, title_by_path.get(member, member))}</li>"
-                for member in cluster["members"]
-            )
-            + "</ul></article>"
-            for cluster in communities
-        )
-        or '<p class="meta">No topic clusters detected yet.</p>'
-    )
-    duplicate_cards = (
-        "".join(
-            '<article class="card">'
-            f"<h3>{_page_link(dup['paths'][0], dup['titles'][0] or dup['paths'][0])} &harr; "
-            f"{_page_link(dup['paths'][1], dup['titles'][1] or dup['paths'][1])}</h3>"
-            f'<p class="meta"><span class="chip">similarity {dup["similarity"]:.2f}</span>'
-            f"{escape(dup['paths'][0])} · {escape(dup['paths'][1])}</p></article>"
-            for dup in near_dups
-        )
-        or '<p class="meta">No near-duplicate candidates found.</p>'
-    )
-
-    filter_bar = _graph_filter_bar({"depth": 1, "kind": "all", "confidence": "all"}, avail_projects, avail_harnesses)
-    body = (
-        f'<h1>Knowledge graph</h1><p class="meta">{len(pages)} active pages, '
-        f"{len(edges)} links, {len(communities)} topic clusters</p>"
-        + filter_bar
-        + _section("Graph overview", len(subset_nodes), f'<div class="graph-canvas">{svg}</div>')
-        + '<div class="grid">'
-        + _section("Hub pages", len(hubs), f'<div class="cards">{hub_cards}</div>')
-        + _section("Bridge pages", len(bridges), f'<div class="cards">{bridge_cards}</div>')
-        + "</div>"
-        + _section("Topic clusters", len(communities), f'<div class="cards">{cluster_cards}</div>')
-        + _section(
-            "Near-duplicate candidates",
-            len(near_dups),
-            f'<div class="cards">{duplicate_cards}</div>',
-        )
-    )
-    return 200, _layout("Knowledge graph", body, active_nav="graph", pending_review=pending)
+    return _layout("Map", body, active_nav="map", pending_review=pending)
 
 
 def route(database_path: str | Path, path: str, query: dict[str, list[str]]) -> tuple[int, str]:
@@ -2122,7 +1393,9 @@ def route(database_path: str | Path, path: str, query: dict[str, list[str]]) -> 
     if path == "/health":
         return 200, _health(database_path, check_integrity="1" in query.get("integrity", []))
     store = _ReadOnlyStore(database_path)
-    if path == "/":
+    if path in ("/", "/graph"):  # /graph was the address of the map before 0.20.0
+        return 200, _map(store)
+    if path == "/today":
         return 200, _today(store, database_path=database_path)
     if path == "/digest":
         return 200, _digest(store)
@@ -2134,8 +1407,6 @@ def route(database_path: str | Path, path: str, query: dict[str, list[str]]) -> 
         return 200, _timeline(store, query)
     if path == "/review":
         return 200, _review(store)
-    if path == "/graph":
-        return _graph(store, query)
     if path == "/search":
         return 200, _search(store, query)
     if path.startswith("/page/"):
@@ -2146,11 +1417,13 @@ def route(database_path: str | Path, path: str, query: dict[str, list[str]]) -> 
 def make_server(database_path: str | Path, *, host: str, port: int) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         def _send_html(self, status: int, html: str) -> None:
-            data = html.encode("utf-8")
+            self._send(status, "text/html; charset=utf-8", html.encode("utf-8"))
+
+        def _send(self, status: int, content_type: str, data: bytes) -> None:
             self.send_response(status)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+            self.send_header("Content-Security-Policy", _POLICY)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
@@ -2162,6 +1435,14 @@ def make_server(database_path: str | Path, *, host: str, port: int) -> Threading
                 self._send_html(403, _layout("Forbidden", "<h1>Forbidden</h1>"))
                 return
             url = urlsplit(self.path)
+            if url.path in _STATIC:
+                file, content_type = _STATIC[url.path]
+                self._send(200, content_type, file.read_bytes())
+                return
+            if url.path == "/map.json":
+                with _ReadOnlyStore(database_path).connection() as conn:
+                    self._send(200, "application/json", json.dumps(map_data(conn), ensure_ascii=False).encode())
+                return
             status, html = route(database_path, unquote(url.path), parse_qs(url.query))
             self._send_html(status, html)
 

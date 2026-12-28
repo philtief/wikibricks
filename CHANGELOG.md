@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.20.0 - 2026-12-28
+
+- `wikibricks browse` opens on a map of all pages, their links and their
+  sessions, with search on top. Select a topic to see its summary, connections
+  and sessions, and follow them from there. It works on a phone and in dark mode.
+- The map replaces `/graph`, along with its filters for project, harness, date
+  and confidence and its lists of hubs, bridges and near-duplicates.
+  `wikibricks curate` still reports those lists. Old `/graph?focus=` links open
+  the topic on the map. Today moved from `/` to `/today`.
+- Projects are one table instead of a card for each project.
+- Added `wikibricks setup lakebase --profile PROFILE`: one command creates the
+  Lakebase project, the database and the weekly job, writes the configuration
+  and runs the first sync. Running it again updates the job after an upgrade.
+- The weekly remote job catches up with a large archive. It looks up the current
+  pages once per batch, reads repeated text once, asks the model again after a
+  timeout and then splits the batch, and handles up to 40 batches per run.
+- `wikibricks doctor` shows the job's last finished batch and the messages it has
+  not read, and warns when the job is overdue.
+- The `lakebase` extra needs `databricks-sdk` 0.85 or later.
+
 ## 0.19.0 - 2026-12-28
 
 - Sync failures are visible: `wikibricks sync lakebase` records every outcome,
