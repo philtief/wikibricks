@@ -712,3 +712,24 @@ def test_checkpoint_validation_rejects_dumps_oversize_and_links_only_pages(
     assert brief["status"] == "ok"
     assert brief["summary"] == "Clean handoff with session source"
     assert brief["next_action"] is None
+
+
+def test_setup_lakebase_runs_the_first_sync_and_records_it(tmp_path, monkeypatch, capsys):
+    database = tmp_path / "wiki.db"
+    monkeypatch.setattr("wikibricks.remote.lakebase.LakebaseTarget.fresh_database_url", lambda self: "remote")
+    calls = {}
+    monkeypatch.setattr(
+        "wikibricks.remote.setup.setup_lakebase",
+        lambda target, **options: calls.update(target=target, **options) or {"job": {"id": 7}},
+    )
+    monkeypatch.setattr(
+        "wikibricks.remote.lakebase.sync_to_archive",
+        lambda local, url, **options: {"status": "drained"},
+    )
+
+    assert run_cli(database, "setup", "lakebase", "--profile", "p") == 0
+
+    assert calls["target"].project == "wikibricks"
+    assert calls["config_path"] == Path.home() / ".wikibricks" / "config.yml"
+    assert json.loads(capsys.readouterr().out) == {"job": {"id": 7}, "sync": {"status": "drained"}}
+    assert SQLiteStore(database).get_sync_cursor("automation:lakebase-sync")["last_status"] == "ok"

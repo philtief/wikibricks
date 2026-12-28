@@ -15,7 +15,7 @@ dev = [
     "ruff>=0.15",
 ]
 lakebase = [
-    "databricks-sdk>=0.44.0",
+    "databricks-sdk>=0.85.0",
     "psycopg[binary]==3.2.13",
 ]
 postgres-migration = [

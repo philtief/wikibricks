@@ -163,6 +163,20 @@ def build_parser(config: "WikiBricksConfig | None" = None) -> argparse.ArgumentP
     )
     install.set_defaults(handler=_command_install)
 
+    setup = commands.add_parser("setup", help="Set up optional remote parts")
+    setup_targets = setup.add_subparsers(dest="setup_target", required=True)
+    archive = setup_targets.add_parser(
+        "lakebase", help="Create or update the Lakebase archive, the weekly job and the first sync"
+    )
+    archive.add_argument("--profile", default=config.sync_profile, required=not bool(config.sync_profile))
+    archive.add_argument("--project", default=config.sync_project or "wikibricks")
+    archive.add_argument("--branch", default=config.sync_branch)
+    archive.add_argument("--endpoint", default=config.sync_endpoint)
+    archive.add_argument("--database", default=config.sync_database)
+    archive.add_argument("--model-endpoint", default="databricks-claude-sonnet-5-5")
+    archive.add_argument("--embedding-endpoint", default="databricks-gte-large-en")
+    archive.set_defaults(handler=_command_setup_lakebase)
+
     daily = commands.add_parser("daily", help="Run the daily job now, at most once a day")
     daily.add_argument("--force", action="store_true", help="Run again even if today's run succeeded")
     daily.set_defaults(handler=_command_daily)
@@ -382,6 +396,36 @@ def _command_install(args: argparse.Namespace) -> int:
 
         result["daily"] = install_daily()
     _print_json({**result, "restart_note": _RESTART_NOTE})
+    return 0
+
+
+def _command_setup_lakebase(args: argparse.Namespace) -> int:
+    from importlib.util import find_spec
+
+    if not (find_spec("databricks") and find_spec("psycopg")):
+        raise SystemExit("wikibricks setup lakebase needs the lakebase extra: install wikibricks[lakebase]")
+
+    from wikibricks.automation import record_remote_sync
+    from wikibricks.config import load_config
+    from wikibricks.remote.lakebase import LakebaseTarget, sync_to_archive
+    from wikibricks.remote.setup import setup_lakebase
+
+    target = LakebaseTarget(args.project, args.branch, args.endpoint, args.database, args.profile)
+    result = setup_lakebase(
+        target,
+        config_path=Path.home() / ".wikibricks" / "config.yml",
+        model_endpoint=args.model_endpoint,
+        embedding_endpoint=args.embedding_endpoint,
+    )
+    print("Running the first sync; a large history can take several minutes", file=sys.stderr, flush=True)
+    local = SQLiteStore(_target(args))
+    local.migrate()
+    config = load_config()
+    with record_remote_sync(local, max_backoff_seconds=config.sync_interval_hours * 3600):
+        result["sync"] = sync_to_archive(
+            local, target.fresh_database_url(), limit=config.sync_batch_size, drain=True, max_batches=1000
+        )
+    _print_json(result)
     return 0
 
 
