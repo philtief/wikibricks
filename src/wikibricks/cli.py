@@ -582,8 +582,10 @@ def _command_sync_lakebase(args: argparse.Namespace) -> int:
 
 
 def _sync_lakebase(local: Any, args: argparse.Namespace, *, apply_policy: str) -> dict[str, Any]:
+    from wikibricks.automation import REMOTE_JOB_CURSOR
     from wikibricks.remote.lakebase import (
         LakebaseTarget,
+        curation_backlog,
         pull_curation_patches,
         sync_to_archive,
     )
@@ -606,6 +608,7 @@ def _sync_lakebase(local: Any, args: argparse.Namespace, *, apply_policy: str) -
     if args.pull_patches or args.apply_patches:
         remote_url = target.fresh_database_url()
         result["curation"] = pull_curation_patches(local, remote_url)
+        local.set_sync_cursor(REMOTE_JOB_CURSOR, curation_backlog(remote_url))
     if args.apply_patches:
         from wikibricks.automation import apply_pending_runs
 

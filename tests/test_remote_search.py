@@ -261,8 +261,7 @@ def test_vector_query_serializes_mixed_numeric_embedding():
     )
 
     assert search._vector_paths(
-        uuid4(),
-        1,
+        [uuid4()],
         {"page_path": "topics/query", "embedding": [0, 1.5, 0]},
         10,
     ) == []
@@ -280,6 +279,8 @@ def test_hybrid_candidates_include_ranked_current_pages(monkeypatch):
     )
     query_id = uuid4()
     monkeypatch.setattr(search, "migrate", lambda: True)
+    lookups = []
+    monkeypatch.setattr(search, "_current_page_documents", lambda *args: lookups.append(args) or [uuid4()])
     monkeypatch.setattr(
         search,
         "_query_documents",
@@ -291,7 +292,8 @@ def test_hybrid_candidates_include_ranked_current_pages(monkeypatch):
                 "content_text": "remember the database",
                 "embedding": [1.0, 0.0, 0.0],
             }
-        ],
+        ]
+        * 2,
         raising=False,
     )
     monkeypatch.setattr(
@@ -330,6 +332,53 @@ def test_hybrid_candidates_include_ranked_current_pages(monkeypatch):
         "topics/semantic",
     ]
     assert result.similarity_candidates[0]["candidates"][0]["path"] == "topics/dual"
+    assert len(lookups) == 1  # it scans the archive, so once per batch and not per query
+
+
+def test_current_page_documents_are_the_newest_versions_that_were_not_superseded(postgres_url: str):
+    from wikibricks_remote.search import LakebaseHybridSearch
+
+    store = PostgresStore(postgres_url)
+    store.migrate()
+    replica_id = uuid4()
+    documents = {name: uuid4() for name in ("old", "new", "later", "merged", "message")}
+    patch_id, run_id = uuid4(), uuid4()
+    with store.connection() as conn, conn.transaction():
+        conn.execute(
+            "CREATE TABLE remote_search_documents (document_id uuid PRIMARY KEY, replica_id uuid, "
+            "local_sequence bigint, page_path text, document_kind text)"
+        )
+        for name, sequence, path, kind in (
+            ("old", 1, "topics/a", "page"),
+            ("new", 2, "topics/a", "page"),
+            ("later", 9, "topics/a", "page"),
+            ("merged", 3, "topics/b", "page"),
+            ("message", 4, None, "user"),
+        ):
+            conn.execute(
+                "INSERT INTO remote_search_documents VALUES (%s, %s, %s, %s, %s)",
+                (documents[name], replica_id, sequence, path, kind),
+            )
+        conn.execute("SET LOCAL session_replication_role = replica")
+        conn.execute(
+            "INSERT INTO curation_patches (patch_id, run_id, group_id, position, operation, path, "
+            "proposed_hash, proposal, evidence_ids, reason, risk_class) "
+            "VALUES (%s, %s, %s, 0, 'supersede_page', 'topics/b', repeat('a', 64), '{}', '{}', 'r', 'low')",
+            (patch_id, run_id, uuid4()),
+        )
+        conn.execute(
+            "INSERT INTO archive_events (replica_id, event_id, local_sequence, entity_kind, entity_id, "
+            "version_id, payload_hash, payload) VALUES (%s, %s, 5, 'curation_receipt', %s, %s, repeat('a', 64), "
+            "jsonb_build_object('patch_id', %s::text, 'status', 'applied'))",
+            (replica_id, uuid4(), uuid4(), uuid4(), str(patch_id)),
+        )
+    search = LakebaseHybridSearch(store, embedding_model="m", embedding_dimension=3)
+    try:
+        assert search._current_page_documents(replica_id, 6) == [documents["new"]]
+        assert set(search._current_page_documents(replica_id, 4)) == {documents["new"], documents["merged"]}
+    finally:
+        with store.connection() as conn, conn.transaction():
+            conn.execute("DROP TABLE remote_search_documents")
 
 
 def test_remote_embedder_uses_the_configured_databricks_endpoint():
@@ -412,8 +461,7 @@ def test_keyword_paths_does_not_require_embedding_and_filters_zero_scores():
     )
 
     paths = search._keyword_paths(
-        uuid4(),
-        10,
+        [uuid4()],
         {"page_path": "topics/query", "content_text": "lakebase"},
         10,
     )

@@ -62,9 +62,9 @@ def test_remote_resources_are_readable_and_schema_validates_proposals():
     Draft202012Validator.check_schema(schema)
 
     assert policy.max_events_per_replica == 500
-    assert policy.max_batches_per_replica == 24
+    assert policy.max_batches_per_replica == 40
     assert policy.max_event_chars == 2000
-    assert policy.max_run_seconds == 2700
+    assert policy.max_run_seconds == 4200
     assert policy.model_timeout_seconds == 600
     assert policy.allowed_operations == (
         "create_page",
@@ -216,6 +216,7 @@ def test_remote_maintenance_publishes_once_for_one_archive_watermark(
         "no_changes": 0,
         "dropped_groups": 0,
         "batches": 1,
+        "split_batches": 0,
         "pending_sequences": 0,
     }
     assert repeated == {
@@ -226,6 +227,7 @@ def test_remote_maintenance_publishes_once_for_one_archive_watermark(
         "no_changes": 0,
         "dropped_groups": 0,
         "batches": 0,
+        "split_batches": 0,
         "pending_sequences": 0,
         "replica_ids": [],
     }
@@ -435,6 +437,74 @@ def test_remote_maintenance_reads_messages_in_batches_until_caught_up(
     with remote.connection() as conn:
         watermark = conn.execute("SELECT max(input_watermark) FROM remote_maintenance_runs").fetchone()[0]
     assert watermark == archived
+
+
+def test_text_copied_into_a_forked_session_is_read_once(tmp_path: Path, maintenance_url: str):
+    from wikibricks.remote.lakebase import curation_backlog
+    from wikibricks_remote.maintenance import run_maintenance
+    from wikibricks_remote.resources import load_policy
+
+    local = SQLiteStore(tmp_path / "local.db")
+    history = [SessionEvent("u0", "user", "how do forks work"), SessionEvent("a0", "assistant", "they copy")]
+    _archive_session(local, maintenance_url, history)
+    local.ingest_session(
+        SessionRecord(
+            harness="omnigent",
+            external_id="fork",
+            user_id="u",
+            events=[*history, SessionEvent("u1", "user", "a new question")],
+        )
+    )
+    sync_to_archive(local, maintenance_url)
+    remote = PostgresStore(maintenance_url)
+    assert curation_backlog(maintenance_url)["pending_messages"] == 3
+    seen: list[str] = []
+
+    def propose(_system, request, _schema):
+        seen.extend(
+            item["payload"]["content"] for item in request["evidence"] if item["entity_kind"] != "page_version"
+        )
+        return {"proposals": []}
+
+    run_maintenance(remote, policy=load_policy(), proposer=propose)
+
+    assert seen == ["how do forks work", "they copy", "a new question"]
+    backlog = curation_backlog(maintenance_url)
+    assert backlog["pending_messages"] == 0
+    assert backlog["last_batch_at"]
+
+
+def test_a_batch_the_model_cannot_answer_is_split_and_later_work_still_runs(
+    tmp_path: Path, maintenance_url: str
+):
+    # Five weekly runs in a row failed on the same oversized window in November.
+    from wikibricks_remote.maintenance import run_maintenance
+    from wikibricks_remote.resources import load_policy
+
+    events = [SessionEvent(f"u{index}", "user", f"question {index} " + "x" * 900) for index in range(12)]
+    _archive_session(SQLiteStore(tmp_path / "local.db"), maintenance_url, events)
+    remote = PostgresStore(maintenance_url)
+    sizes: list[int] = []
+
+    def propose(_system, request, _schema):
+        sizes.append(len(request["evidence"]))
+        if len(request["evidence"]) > 6:
+            raise TimeoutError("Timed out after 0:05:00")
+        return {"proposals": []}
+
+    policy = replace(load_policy(), max_input_chars=20000)
+    result = run_maintenance(remote, policy=policy, proposer=propose)
+    assert result["pending_sequences"] == 0
+    assert result["split_batches"] >= 1
+    assert max(sizes) > 6
+
+    def broken(_system, _request, _schema):
+        raise RuntimeError("curation model output is not valid JSON")
+
+    remote.clear_all()
+    _archive_session(SQLiteStore(tmp_path / "other.db"), maintenance_url, events)
+    with pytest.raises(RuntimeError, match="not valid JSON"):
+        run_maintenance(remote, policy=policy, proposer=broken)
 
 
 def test_remote_maintenance_starts_no_batch_after_its_run_deadline(

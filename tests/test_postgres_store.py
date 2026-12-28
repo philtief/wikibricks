@@ -44,7 +44,8 @@ def test_migrations_are_repeatable_and_create_required_indexes(postgres_url: str
     assert {"pages_path_trgm_idx", "page_versions_title_trgm_idx"} <= indexes
     assert {"pages_active_path_idx", "curation_conflicts_pending_idx"} <= indexes
     assert {"projects_omnigent_idx", "projects_workspace_idx", "session_projects_key_idx"} <= indexes
-    assert migration_count == 8
+    assert "archive_events_message_text_idx" in indexes
+    assert migration_count == 9
 
 
 def test_store_exposes_focused_repositories(store: PostgresStore):

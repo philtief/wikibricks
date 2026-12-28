@@ -337,6 +337,10 @@ def test_sync_lakebase_apply_patches_applies_low_risk_and_lists_review(
         "wikibricks.remote.lakebase.pull_curation_patches",
         lambda local, url: {"received_runs": 0, "received_patches": 0},
     )
+    monkeypatch.setattr(
+        "wikibricks.remote.lakebase.curation_backlog",
+        lambda url: {"last_batch_at": "2026-12-27T04:48:00+00:00", "pending_messages": 7},
+    )
 
     arguments = ("sync", "lakebase", "--profile", "p", "--project", "m", "--apply-patches")
     assert run_cli(database, *arguments) == 0
@@ -344,6 +348,7 @@ def test_sync_lakebase_apply_patches_applies_low_risk_and_lists_review(
     assert run_cli(database, *arguments) == 0
     second = json.loads(capsys.readouterr().out)
 
+    assert store.get_sync_cursor("remote:maintenance")["pending_messages"] == 7
     assert store.read_page("topics/contoso")["title"] == "Contoso, updated remotely"
     assert store.read_page("topics/contoso-merged") is None
     assert [run["run_id"] for run in first["applied"]["runs"]] == [manifest["run_id"]]
