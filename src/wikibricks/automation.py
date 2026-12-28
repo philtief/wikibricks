@@ -7,7 +7,7 @@ import logging
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import Any, Iterator
 from uuid import UUID
 
 from wikibricks.capture import (
@@ -21,12 +21,9 @@ from wikibricks.capture import (
 from wikibricks.config import WikiBricksConfig, load_config
 from wikibricks.storage.sqlite_store import SQLiteStore
 
-if TYPE_CHECKING:
-    pass
-
 _LOGGER = logging.getLogger(__name__)
 _LOCK_NAME = "wikibricks:background-automation"
-_REMOTE_LOCK_NAME = "wikibricks:automation:lakebase-sync"
+REMOTE_LOCK_NAME = "wikibricks:automation:lakebase-sync"
 _LOCAL_CURSOR = "automation:local-maintenance"
 _REMOTE_CURSOR = "automation:lakebase-sync"
 
@@ -267,7 +264,7 @@ def run_background_cycle(
         and active.sync_project
         and _due(store, _REMOTE_CURSOR, active.sync_interval_hours, current_time)
     ):
-        with source_lease(store, _REMOTE_LOCK_NAME, ttl_seconds=600, now=current_time) as remote_ok:
+        with source_lease(store, REMOTE_LOCK_NAME, ttl_seconds=600, now=current_time) as remote_ok:
             if remote_ok:
                 try:
                     with record_remote_sync(

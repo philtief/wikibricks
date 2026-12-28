@@ -38,7 +38,6 @@ def test_config_precedence(tmp_path: Path):
 @pytest.mark.parametrize(
     ("yaml_text", "message"),
     [
-        ("unknown: true\n", "unknown"),
         ("version: 2\n", "version"),
         ("search:\n  default_results: 0\n", "search.default_results"),
         ("sync:\n  apply_policy: unsafe\n", "sync.apply_policy"),
@@ -50,6 +49,25 @@ def test_config_rejects_invalid_values(tmp_path, yaml_text, message):
 
     with pytest.raises(ValueError, match=message):
         load_config(path, home=tmp_path / "missing", environ={})
+
+
+def test_keys_from_a_newer_version_warn_once_and_are_ignored(tmp_path: Path, caplog):
+    path = tmp_path / "config.yml"
+    path.write_text(
+        "from_the_future: true\nsearch:\n  default_results: 7\n  also_new: 1\n"
+        "projects:\n  alpha:\n    new_field: x\n"
+    )
+
+    for _ in range(2):
+        config = load_config(path, home=tmp_path / "missing", environ={})
+
+    assert config.search_default_results == 7
+    assert set(config.projects) == {"alpha"}
+    assert sorted(record.args[0] for record in caplog.records) == [
+        "from_the_future",
+        "projects.alpha.new_field",
+        "search.also_new",
+    ]
 
 
 def test_config_environment_values_and_cli_defaults(tmp_path: Path):

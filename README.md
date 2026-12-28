@@ -90,9 +90,38 @@ that has only Codex or only Claude Code.
 To upgrade, rerun the install command with the new release URL and `--force`,
 then run `wikibricks install` again. Running MCP servers keep the old version in
 memory until they restart, so restart or reconnect your MCP clients afterwards.
-A server that detects the upgrade answers tool calls with a restart notice. Add
-new configuration keys only after the old servers have stopped, because an old
-server rejects keys it does not know.
+A server that detects the upgrade answers tool calls with a restart notice.
+Version 0.18 and older stop on a configuration key they do not know, so add the
+new `daily` keys only after those servers have stopped. Later versions ignore
+unknown keys with a warning.
+
+Version 0.19.0 rebuilds the search index when the store is first opened, which
+takes about 20 seconds for a 3 GB store. Stop running `wikibricks-mcp` processes
+first, and run `wikibricks vacuum` afterwards to return the freed space.
+
+### Daily job
+
+```bash
+wikibricks install --daily
+```
+
+This schedules `wikibricks daily` with launchd on macOS and prints the crontab
+line on other systems. The scheduler calls it every hour, and it works once a
+day: it backs up to one of seven weekday slots in `~/.wikibricks/backups`,
+captures the enabled sources, curates, checks, syncs when `sync.profile` and
+`sync.project` are set, and vacuums once a week. An existing job with the same
+name is kept as `dev.wikibricks.daily.plist.bak`.
+
+List your own commands in `~/.wikibricks/config.yml`. They run through the
+shell, and a failing one is reported without stopping the rest:
+
+```yaml
+daily:
+  before:
+    - wikibricks import notes ~/.wikibricks/inbox/meetings --user-id "$USER"
+  after:
+    - wikibricks-curator digest --base-url https://WORKSPACE/ai-gateway/openai/v1 --profile PROFILE
+```
 
 ### Claude Code without Omnigent
 

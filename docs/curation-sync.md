@@ -221,7 +221,8 @@ Local hygiene runs without Databricks:
 - The write path prevents identical versions and updates FTS5 search chunks.
 - The active agent searches before writing and updates existing pages.
 - A daily `wikibricks curate` repairs search metadata and reports active
-  duplicates and orphans. The MCP process schedules this automatically.
+  duplicates and orphans. The MCP process schedules this automatically, and
+  `wikibricks install --daily` runs it with a backup when no client is open.
 - Retention removes a session only after every immutable event version has a
   committed archive acknowledgement.
 

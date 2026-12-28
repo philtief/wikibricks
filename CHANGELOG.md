@@ -16,6 +16,14 @@
 - Faster backups and starts: `wikibricks backup` compresses at gzip level 1, and
   commands no longer wait for the write lock when the schema is current.
 - `wikibricks restore` accepts backups from the previous schema.
+- Added `wikibricks daily` and `wikibricks install --daily`: one scheduled job for
+  the backup, capture, curation, checks, archive sync, and weekly vacuum, with
+  your own commands in `daily.before` and `daily.after`.
+- Unknown configuration keys are ignored with a warning. From this version on, a
+  key added by a later release does not stop a server that has not restarted.
+- Added `wikibricks --version`.
+- `wikibricks curate` compiles its link patterns once per page instead of once
+  per pair of pages.
 - The local store is SQLite only. A PostgreSQL `database.url` or
   `WIKIBRICKS_DATABASE_URL` now stops with the `wikibricks migrate-postgres`
   command to run. PostgreSQL stays in use for the Lakebase archive.

@@ -330,7 +330,7 @@ def test_failed_archive_sync_retries_independently_without_rerunning_maintenance
 
 
 def test_busy_remote_sync_does_not_block_opt_in_local_capture(tmp_path: Path):
-    from wikibricks.automation import _REMOTE_LOCK_NAME
+    from wikibricks.automation import REMOTE_LOCK_NAME
 
     database_path = tmp_path / "wikibricks.db"
     store = SQLiteStore(database_path)
@@ -350,10 +350,10 @@ def test_busy_remote_sync_does_not_block_opt_in_local_capture(tmp_path: Path):
     )
     try:
         # Hold the remote archive sync lease to simulate a slow remote sync in another worker.
-        assert store.acquire_lease(_REMOTE_LOCK_NAME, "slow-sync-worker", 600, now=900_000)
+        assert store.acquire_lease(REMOTE_LOCK_NAME, "slow-sync-worker", 600, now=900_000)
         result = run_background_cycle(config, now=900_001)
     finally:
-        store.release_lease(_REMOTE_LOCK_NAME, "slow-sync-worker")
+        store.release_lease(REMOTE_LOCK_NAME, "slow-sync-worker")
         writer.close()
 
     assert result["remote_status"] == "busy"

@@ -31,21 +31,8 @@ def _extract_markdown_targets(content_text: str, active_paths: set[str]) -> set[
     return targets
 
 
-def _mentions_path(content_text: str, path: str) -> bool:
-    return re.search(
-        f"{_PATH_BOUNDARY_BEFORE}{re.escape(path)}{_PATH_BOUNDARY_AFTER}",
-        content_text,
-    ) is not None
-
-
-def _mentions_title(content_text: str, title: str) -> bool:
-    if len(title) < 6:
-        return False
-    return re.search(
-        f"{_PATH_BOUNDARY_BEFORE}{re.escape(title)}{_PATH_BOUNDARY_AFTER}",
-        content_text,
-        flags=re.IGNORECASE,
-    ) is not None
+def _mention_pattern(text: str, flags: int = 0) -> re.Pattern[str]:
+    return re.compile(f"{_PATH_BOUNDARY_BEFORE}{re.escape(text)}{_PATH_BOUNDARY_AFTER}", flags)
 
 
 def mention_edges(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -53,11 +40,17 @@ def mention_edges(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     pages = [page for page in pages if not page["path"].startswith("_meta/")]
     ordered_pages = sorted(pages, key=lambda page: page["path"])
     active_paths = {page["path"] for page in ordered_pages}
+    # Compile once per page: the pairs below outnumber the pattern cache of `re`.
+    path_patterns = [_mention_pattern(page["path"]) for page in ordered_pages]
+    titles = [str(page.get("title") or "") for page in ordered_pages]
+    title_patterns = [
+        _mention_pattern(title, re.IGNORECASE) if len(title) >= 6 else None for title in titles
+    ]
     edges: list[dict[str, Any]] = []
     for source in ordered_pages:
         cleaned = _strip_fenced_code(str(source.get("content_text") or ""))
         markdown_targets = _extract_markdown_targets(cleaned, active_paths)
-        for target in ordered_pages:
+        for target, by_path, by_title in zip(ordered_pages, path_patterns, title_patterns):
             target_path = target["path"]
             if source["path"] == target_path:
                 continue
@@ -73,9 +66,9 @@ def mention_edges(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     }
                 )
                 continue
-            if _mentions_path(cleaned, target_path):
+            if by_path.search(cleaned):
                 evidence = "path"
-            elif _mentions_title(cleaned, str(target.get("title") or "")):
+            elif by_title and by_title.search(cleaned):
                 evidence = "title"
             else:
                 continue

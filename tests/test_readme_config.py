@@ -35,7 +35,7 @@ def test_readme_has_config_examples():
 
 
 @pytest.mark.parametrize("block", _config_blocks())
-def test_readme_config_examples_load(tmp_path: Path, block: str):
+def test_readme_config_examples_load(tmp_path: Path, block: str, caplog):
     parsed = yaml.safe_load(block)
     text = block if "version" in parsed else f"version: 1\n{block}"
     config_file = tmp_path / ".wikibricks" / "config.yml"
@@ -43,3 +43,4 @@ def test_readme_config_examples_load(tmp_path: Path, block: str):
     config_file.write_text(text, encoding="utf-8")
 
     load_config(home=tmp_path, environ={})
+    assert not caplog.records  # an unknown key only warns

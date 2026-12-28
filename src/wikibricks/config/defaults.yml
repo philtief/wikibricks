@@ -50,4 +50,7 @@ capture:
     profile: null
     user_id: null
     since_days: 0
+daily:
+  before: []
+  after: []
 projects: {}

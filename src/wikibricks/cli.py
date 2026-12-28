@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -139,9 +140,10 @@ def build_parser(config: "WikiBricksConfig | None" = None) -> argparse.ArgumentP
     parser.add_argument(
         "--database-url",
         default=config.database_url,
-        help="Optional PostgreSQL connection URL",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument("--database-path", type=Path, default=config.database_path)
+    parser.add_argument("--version", action="version", version=f"%(prog)s {version('wikibricks')}")
     commands = parser.add_subparsers(dest="command", required=True)
 
     init = commands.add_parser("init", help="Initialize the local memory database")
@@ -154,7 +156,16 @@ def build_parser(config: "WikiBricksConfig | None" = None) -> argparse.ArgumentP
         choices=("omnigent",),
         help="Compatibility alias that requires Omnigent 0.11.0 or newer",
     )
+    install.add_argument(
+        "--daily",
+        action="store_true",
+        help="Also schedule the daily backup, curation, and sync job",
+    )
     install.set_defaults(handler=_command_install)
+
+    daily = commands.add_parser("daily", help="Run the daily job now, at most once a day")
+    daily.add_argument("--force", action="store_true", help="Run again even if today's run succeeded")
+    daily.set_defaults(handler=_command_daily)
 
     search = commands.add_parser("search", help="Search local memory")
     search.add_argument("query")
@@ -366,8 +377,22 @@ def _command_install(args: argparse.Namespace) -> int:
         if args.install_target == "omnigent"
         else install_integrations()
     )
+    if args.daily:
+        from wikibricks.daily import install_daily
+
+        result["daily"] = install_daily()
     _print_json({**result, "restart_note": _RESTART_NOTE})
     return 0
+
+
+def _command_daily(args: argparse.Namespace) -> int:
+    from dataclasses import replace
+
+    from wikibricks.config import load_config
+    from wikibricks.daily import run_daily
+
+    config = replace(load_config(), database_path=args.database_path, database_url=args.database_url)
+    return run_daily(config, force=args.force)
 
 
 def _command_search(args: argparse.Namespace) -> int:

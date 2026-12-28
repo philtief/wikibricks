@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -11,6 +12,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
+
+_LOGGER = logging.getLogger(__name__)
 
 _ALLOWED = {
     "version": None,
@@ -54,6 +57,7 @@ _ALLOWED = {
             "since_days": None,
         },
     },
+    "daily": {"before": None, "after": None},
     "projects": None,
 }
 
@@ -78,6 +82,8 @@ class WikiBricksConfig:
     sync_endpoint: str
     sync_database: str
     projects: Mapping[str, Mapping[str, Any]] = None  # type: ignore[assignment]
+    daily_before: tuple[str, ...] = ()
+    daily_after: tuple[str, ...] = ()
     capture_interval_seconds: int = 300
     capture_max_exports_per_tick: int = 20
     capture_max_list_pages_per_tick: int = 5
@@ -135,6 +141,16 @@ def _merge(target: dict[str, Any], source: Mapping[str, Any]) -> None:
             target[key] = value
 
 
+_WARNED_KEYS: set[str] = set()
+
+
+def _warn_unknown_key(path: str) -> None:
+    """Ignore keys from a newer version, so an upgrade cannot break running servers."""
+    if path not in _WARNED_KEYS:
+        _WARNED_KEYS.add(path)
+        _LOGGER.warning("ignoring unknown WikiBricks configuration key: %s", path)
+
+
 def _validate_keys(
     value: Mapping[str, Any],
     allowed: Mapping[str, Any],
@@ -143,7 +159,8 @@ def _validate_keys(
     for key, nested in value.items():
         path = f"{prefix}.{key}" if prefix else str(key)
         if key not in allowed:
-            raise ValueError(f"unknown configuration key: {path}")
+            _warn_unknown_key(path)
+            continue
         child_allowed = allowed[key]
         if child_allowed is not None:
             if not isinstance(nested, Mapping):
@@ -477,6 +494,8 @@ def load_config(
         sync_endpoint=sync_endpoint,
         sync_database=sync_database,
         projects=validated_projects,
+        daily_before=tuple(_string_list(value["daily"]["before"], "daily.before")),
+        daily_after=tuple(_string_list(value["daily"]["after"], "daily.after")),
         capture_interval_seconds=capture_interval_seconds,
         capture_max_exports_per_tick=capture_max_exports_per_tick,
         capture_max_list_pages_per_tick=capture_max_list_pages_per_tick,
@@ -516,7 +535,7 @@ def _validate_projects(raw: Any) -> dict[str, dict[str, Any]]:
             raise ValueError(f"projects.{clean_key} must be a mapping")
         for field_name in entry:
             if field_name not in allowed_fields:
-                raise ValueError(f"unknown configuration key: projects.{clean_key}.{field_name}")
+                _warn_unknown_key(f"projects.{clean_key}.{field_name}")
         label = _string(entry.get("label"), f"projects.{clean_key}.label", optional=True) or clean_key
         workspaces = (
             _string_list(entry["workspaces"], f"projects.{clean_key}.workspaces")
