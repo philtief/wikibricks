@@ -5,12 +5,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/philtief/wikibricks/releases/tag/v0.20.0">Release v0.20.0</a> ·
+  <a href="https://github.com/philtief/wikibricks/releases/tag/v0.21.0">Release v0.21.0</a> ·
   <a href="CHANGELOG.md">Changelog</a> ·
   <a href="#install">Install</a> ·
+  <a href="#whats-new">What's new</a> ·
   <a href="#project-handoffs-and-resume">Resume</a> ·
   <a href="#knowledge-graph-and-confidence-graphify">Knowledge graph</a> ·
   <a href="#browse-the-wiki">Browse</a> ·
+  <a href="#optional-lakebase-curation">Remote curation</a> ·
   <a href="#license">License</a>
 </p>
 
@@ -28,6 +30,36 @@ Search, recall, writes, and maintenance work without Databricks, PostgreSQL,
 credentials, or a network connection. Lakebase and a weekly Databricks job are
 optional. They archive history and propose guarded cleanup patches for the
 local database.
+
+## What's new
+
+Version 0.21 shows the remote curation job in the browser. Setup saves which
+workspace and job you use, and Health lists the job's latest runs.
+
+Version 0.20 made the browser useful for finding your way around:
+
+- `wikibricks browse` opens on a map of your topics, their links and their
+  sessions. Today shows where you left off, Projects shows 26 weeks of work, and
+  Timeline is a calendar. See [Browse the wiki](#browse-the-wiki).
+- `wikibricks setup lakebase` creates the remote archive and its weekly job in
+  one command. The job now works through a large backlog in batches and carries
+  on after a model timeout. See
+  [Optional Lakebase curation](#optional-lakebase-curation).
+
+Version 0.19 made the local store smaller and easier to run:
+
+- Search stores each text once. A 3.3 GB store shrank to 1.6 GB, and queries ran
+  two to nine times faster.
+- `wikibricks install --daily` schedules the backup, capture, curation and sync as
+  one job. See [Daily job](#daily-job).
+- `wikibricks handoff` and `wikibricks resume` carry a project from one harness to
+  another. See [Project handoffs and resume](#project-handoffs-and-resume).
+- `wikibricks doctor` checks the whole installation, including failed syncs.
+- `wikibricks install` also sets up Cursor without Omnigent.
+- The local store is SQLite only. An older PostgreSQL store moves over with
+  `wikibricks migrate-postgres`.
+
+The [changelog](CHANGELOG.md) has every change.
 
 ## The architecture
 
@@ -76,7 +108,7 @@ WikiBricks requires Python 3.10 or newer. SQLite is included with Python, so
 there is no local database service to install.
 
 ```bash
-uv tool install https://github.com/philtief/wikibricks/releases/download/v0.20.0/wikibricks-0.20.0-py3-none-any.whl
+uv tool install https://github.com/philtief/wikibricks/releases/download/v0.21.0/wikibricks-0.21.0-py3-none-any.whl
 wikibricks install
 ```
 
@@ -84,6 +116,10 @@ wikibricks install
 shared memory skill, and detects supported clients on `PATH`. If Omnigent is
 absent, it configures only the clients it finds. This is enough for a machine
 that has only Codex or only Claude Code.
+
+Two optional steps add the rest: `wikibricks install --daily` for
+[backups and upkeep](#daily-job), and `wikibricks setup lakebase` for the
+[remote archive and weekly job](#optional-lakebase-curation).
 
 ### Upgrade
 
@@ -130,7 +166,7 @@ client, run:
 
 ```bash
 claude --version
-uv tool install https://github.com/philtief/wikibricks/releases/download/v0.20.0/wikibricks-0.20.0-py3-none-any.whl
+uv tool install https://github.com/philtief/wikibricks/releases/download/v0.21.0/wikibricks-0.21.0-py3-none-any.whl
 wikibricks install
 claude mcp get wikibricks
 ```
@@ -165,7 +201,7 @@ brew tap omnigent-ai/tap
 brew install omnigent-ai/tap/omnigent
 omnigent --version
 
-uv tool install https://github.com/philtief/wikibricks/releases/download/v0.20.0/wikibricks-0.20.0-py3-none-any.whl
+uv tool install https://github.com/philtief/wikibricks/releases/download/v0.21.0/wikibricks-0.21.0-py3-none-any.whl
 wikibricks install
 ```
 
@@ -446,7 +482,8 @@ wikibricks browse            # --port 9000 to change the port
   rendering escaped unified diffs and single-group `wikibricks sync review` CLI
   commands.
 - `/health` renders the same read-only offline diagnostic report as
-  `wikibricks doctor --json`.
+  `wikibricks doctor --json`. With a remote set up, it also lists the job's latest
+  runs and links to them in Databricks, and Today shows the latest one.
 - Search covers pages and sessions, and shows a page by its summary.
 - A page shows its summary, any active contradiction callout, the rendered body,
   a "How did we learn this?" evidence section separating explicit citations from
@@ -455,8 +492,9 @@ wikibricks browse            # --port 9000 to change the port
 - A session shows its user and assistant messages; tool output opens on request.
 
 The browser opens the database read-only and never writes. It answers requests
-only for its own host name. Its one script, the styles and the fonts ship with
-WikiBricks, so nothing loads from the internet.
+only for its own host name. Its scripts, styles and fonts ship with WikiBricks,
+so the pages work offline. Only the status of the remote job needs a connection.
+It loads after the page, and the page says so when Databricks does not answer.
 
 ## Optional Lakebase curation
 
@@ -469,19 +507,26 @@ You need a Databricks workspace and a CLI login (`databricks auth login
 command:
 
 ```bash
-uv tool install --force "wikibricks[lakebase] @ https://github.com/philtief/wikibricks/releases/download/v0.20.0/wikibricks-0.20.0-py3-none-any.whl"
+uv tool install --force "wikibricks[lakebase] @ https://github.com/philtief/wikibricks/releases/download/v0.21.0/wikibricks-0.21.0-py3-none-any.whl"
 wikibricks setup lakebase --profile PROFILE
 ```
 
 It checks that the model endpoints answer, creates the Lakebase project and
 database if they are missing, creates the weekly job under your own user, writes
-the connection to `~/.wikibricks/config.yml`, and runs the first sync. The
-project uses 0.5 to 2 compute units and suspends after five idle minutes. You can
+the connection, the workspace address and the job ID to
+`~/.wikibricks/config.yml`, and runs the first sync. The project uses 0.5 to 2 compute units and suspends after five idle minutes. You can
 run the command again: it updates what is there, including the job after an
 upgrade. `wikibricks setup lakebase --help` lists the names you can change.
 
-`wikibricks doctor` shows when the job last finished a batch and how many
-messages it has not read yet. It warns when the job is overdue.
+To see how the job is doing, run `wikibricks browse` and open Health. It shows the
+schedule, the last five runs with their result and duration, and a link to the
+job. This asks the Databricks Jobs API with your CLI login and does not connect to
+the database, so it never wakes a suspended project. If you set up the job before
+0.21, WikiBricks finds it by name. Run the setup again to save its ID.
+
+`wikibricks doctor` works offline. It shows when the job last finished a batch and
+how many messages it had not read at the last sync, and warns when the job is
+overdue.
 
 The local scheduler pushes immutable versions to Lakebase and pulls published
 curation manifests. The Databricks job reads the archive and writes data-only

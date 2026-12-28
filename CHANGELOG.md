@@ -1,7 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.21.0 - 2026-12-28
 
+- Health shows the remote curation job: its schedule, the last five runs and a link
+  to Databricks. Today shows the latest run in one line. Both load after the page
+  and use the Jobs API, so the pages stay fast, work offline and never wake the
+  Lakebase project.
+- `wikibricks setup lakebase` saves the workspace address and the job ID as
+  `sync.workspace_url` and `sync.job_id`, and counts the messages that wait for the
+  job. Jobs from an earlier setup are found by name.
+- `wikibricks doctor --json` reports the job's address and when the waiting messages
+  were counted, and an overdue job's remedy links to it.
 - The browser tab of `wikibricks browse` shows the WikiBricks icon.
 
 ## 0.20.0 - 2026-12-28

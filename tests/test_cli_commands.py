@@ -726,10 +726,15 @@ def test_setup_lakebase_runs_the_first_sync_and_records_it(tmp_path, monkeypatch
         "wikibricks.remote.lakebase.sync_to_archive",
         lambda local, url, **options: {"status": "drained"},
     )
+    monkeypatch.setattr(
+        "wikibricks.remote.lakebase.curation_backlog",
+        lambda url: {"last_batch_at": None, "pending_messages": 7, "counted_at": "2026-12-28T12:00:00+00:00"},
+    )
 
     assert run_cli(database, "setup", "lakebase", "--profile", "p") == 0
 
     assert calls["target"].project == "wikibricks"
     assert calls["config_path"] == Path.home() / ".wikibricks" / "config.yml"
     assert json.loads(capsys.readouterr().out) == {"job": {"id": 7}, "sync": {"status": "drained"}}
+    assert SQLiteStore(database).get_sync_cursor("remote:maintenance")["pending_messages"] == 7
     assert SQLiteStore(database).get_sync_cursor("automation:lakebase-sync")["last_status"] == "ok"

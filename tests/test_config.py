@@ -41,6 +41,8 @@ def test_config_precedence(tmp_path: Path):
         ("version: 2\n", "version"),
         ("search:\n  default_results: 0\n", "search.default_results"),
         ("sync:\n  apply_policy: unsafe\n", "sync.apply_policy"),
+        ("sync:\n  workspace_url: javascript:x\n", "sync.workspace_url"),
+        ("sync:\n  job_id: seven\n", "sync.job_id"),
     ],
 )
 def test_config_rejects_invalid_values(tmp_path, yaml_text, message):
