@@ -702,7 +702,7 @@ def test_checkpoint_validation_rejects_dumps_oversize_and_links_only_pages(
 
     # Handoff resolves directly by project even if FTS index is cleared (before maintenance).
     with store.connection(write=True) as conn:
-        conn.execute("DELETE FROM page_search_fts")
+        conn.execute("INSERT INTO page_fts(page_fts) VALUES ('delete-all')")
     brief = build_resume_briefing(store, project="val")
     assert brief["status"] == "ok"
     assert brief["summary"] == "Clean handoff with session source"

@@ -24,7 +24,7 @@ from wikibricks.storage.targets import is_postgres_target
 
 StatusCode = Literal["ok", "warning", "error", "unknown", "disabled"]
 
-_EXPECTED_SQLITE_MIGRATIONS = 5
+_EXPECTED_SQLITE_MIGRATIONS = 6
 _EXPECTED_POSTGRES_MIGRATIONS = 8
 _CLIENT_CONFIG_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("cursor", "json", ".cursor/mcp.json", "mcpServers"),

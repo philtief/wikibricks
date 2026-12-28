@@ -206,9 +206,26 @@ def test_v018_upgrade_migration_preserves_evidence_and_outbox_with_fresh_parity(
         conn.close()
 
     # Populate data on v0.18 schema without running new migrations yet.
+    source_store = SQLiteStore(tmp_path / "source.db")
+    source_store.migrate()
+    source_store.write_page("topics/existing", "Existing", {"summary": "s", "body": "b"})
+    source_store.ingest_session(_session("legacy-s1", "/repos/legacy", "old event text"))
+    conn = sqlite3.connect(legacy_db)
+    try:
+        conn.execute("ATTACH DATABASE ? AS source", (str(tmp_path / "source.db"),))
+        for table in (
+            "pages",
+            "page_versions",
+            "sessions",
+            "session_events",
+            "session_event_versions",
+            "sync_outbox",
+        ):
+            conn.execute(f"INSERT INTO main.{table} SELECT * FROM source.{table}")
+        conn.commit()
+    finally:
+        conn.close()
     legacy_store = SQLiteStore(legacy_db)
-    legacy_store.write_page("topics/existing", "Existing", {"summary": "s", "body": "b"})
-    legacy_store.ingest_session(_session("legacy-s1", "/repos/legacy", "old event text"))
     outbox_before = legacy_store.outbox_count()
     events_before = legacy_store.read_session_events("omnigent", "legacy-s1")
 

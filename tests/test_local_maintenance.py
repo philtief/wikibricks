@@ -26,7 +26,7 @@ from wikibricks.maintenance import (
 )
 from wikibricks.models import SessionEvent, SessionRecord
 from wikibricks.postgres_store import PostgresStore
-from wikibricks.storage.sqlite_store import SQLiteStore
+from wikibricks.storage.sqlite_store import SQLiteStore, clear_search_index
 
 
 def _populate_store(database_path: Path) -> SQLiteStore:
@@ -140,10 +140,10 @@ def test_sqlite_gzip_backup_round_trip_and_repair_search(tmp_path: Path):
     with gzip.open(compressed, "rb") as source_handle:
         extracted.write_bytes(source_handle.read())
     derived_tables = (
-        "page_search_chunks",
-        "page_search_fts",
-        "session_search_chunks",
-        "session_search_fts",
+        "page_chunks",
+        "page_fts_docsize",
+        "session_chunks",
+        "session_fts_docsize",
     )
     assert not any(_row_counts(extracted, (table,))[table] for table in derived_tables)
 
@@ -199,10 +199,8 @@ def test_sqlite_curation_repairs_search_and_reports_hygiene(tmp_path: Path):
         )
     )
     with store.connection(write=True) as conn:
-        conn.execute("DELETE FROM page_search_fts")
-        conn.execute("DELETE FROM page_search_chunks")
-        conn.execute("DELETE FROM session_search_fts")
-        conn.execute("DELETE FROM session_search_chunks")
+        clear_search_index(conn, "page")
+        clear_search_index(conn, "session")
 
     result = curate_database(database_path)
 
@@ -257,7 +255,7 @@ def test_sqlite_search_repair_takes_the_write_lock_only_to_repair(
     assert "BEGIN IMMEDIATE" not in statements
 
     with store.connection(write=True) as conn:
-        conn.execute("DELETE FROM session_search_fts")
+        conn.execute("INSERT INTO session_fts(session_fts) VALUES ('delete-all')")
     curate_database(database_path)
     assert [hit["page_type"] for hit in WikiClient(database_path).search("second")] == ["session"]
 
@@ -457,9 +455,14 @@ def test_sqlite_curation_prunes_only_old_fully_archived_sessions_and_cleans_fts(
     assert store.read_page("test-harness-sessions/u/1970/01/01/archived-recent") is not None
     assert store.search("archived-old") == []
     with store.connection() as conn:
-        chunks = conn.execute("SELECT count(*) FROM session_search_chunks").fetchone()[0]
-        fts = conn.execute("SELECT count(*) FROM session_search_fts").fetchone()[0]
-    assert chunks == fts
+        chunks = conn.execute("SELECT count(*) FROM session_chunks").fetchone()[0]
+        fts = conn.execute("SELECT count(*) FROM session_fts_docsize").fetchone()[0]
+        # The pruned words are gone from the index itself, not only filtered from the results.
+        archived = conn.execute(
+            "SELECT count(*) FROM session_fts WHERE session_fts MATCH 'old'"
+        ).fetchone()[0]
+    assert chunks == fts == 2
+    assert archived == 1
 
 
 def test_meta_prefix_like_escapes_underscore_in_curate_digest_and_browse(

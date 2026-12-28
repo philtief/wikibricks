@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from wikibricks.models import IngestResult, SessionEvent, SessionRecord
@@ -63,27 +63,44 @@ def _json(value: Any) -> str:
 
 def _insert_chunks(
     conn: sqlite3.Connection,
-    *,
-    table: str,
-    fts_table: str,
+    kind: Literal["page", "session"],
     version_id: str,
     text: str,
 ) -> None:
-    if (table, fts_table) not in {
-        ("page_search_chunks", "page_search_fts"),
-        ("session_search_chunks", "session_search_fts"),
-    }:
-        raise ValueError("unsupported search chunk table")
-    for index, (start, end, chunk) in enumerate(iter_search_chunks(text)):
+    for _start, _end, chunk in iter_search_chunks(text):
+        chunk_id = conn.execute(
+            f"INSERT INTO {kind}_chunks(version_id) VALUES (?)", (version_id,)
+        ).lastrowid
         conn.execute(
-            f"INSERT INTO {table}(version_id, chunk_index, start_offset, end_offset, chunk_text) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (version_id, index, start, end, chunk),
+            f"INSERT INTO {kind}_fts(rowid, chunk_text) VALUES (?, ?)", (chunk_id, chunk)
         )
-        conn.execute(
-            f"INSERT INTO {fts_table}(version_id, chunk_text) VALUES (?, ?)",
-            (version_id, chunk),
-        )
+
+
+def delete_session_chunks(conn: sqlite3.Connection, session_id: str) -> None:
+    """Remove one session from the search index while its event text still exists."""
+    versions = conn.execute(
+        "SELECT v.version_id, v.content FROM session_event_versions v "
+        "JOIN session_events e ON e.event_id = v.event_id WHERE e.session_id = ?",
+        (session_id,),
+    )
+    for version_id, content in versions:
+        chunk_ids = conn.execute(
+            "SELECT chunk_id FROM session_chunks WHERE version_id = ? ORDER BY chunk_id",
+            (version_id,),
+        ).fetchall()
+        # A contentless index needs the indexed text again to remove an entry.
+        for (chunk_id,), (_start, _end, chunk) in zip(chunk_ids, iter_search_chunks(content)):
+            conn.execute(
+                "INSERT INTO session_fts(session_fts, rowid, chunk_text) VALUES ('delete', ?, ?)",
+                (chunk_id, chunk),
+            )
+        conn.execute("DELETE FROM session_chunks WHERE version_id = ?", (version_id,))
+
+
+def clear_search_index(conn: sqlite3.Connection, kind: Literal["page", "session"]) -> None:
+    """Empty one search index. `repair_search_indexes` rebuilds it from the stored text."""
+    conn.execute(f"DELETE FROM {kind}_chunks")
+    conn.execute(f"INSERT INTO {kind}_fts({kind}_fts) VALUES ('delete-all')")
 
 
 class SQLiteStore:
@@ -132,6 +149,15 @@ class SQLiteStore:
         migrations = sorted(migration_dir.glob("*.sql"))
         if not migrations:
             raise RuntimeError("WikiBricks SQLite migrations are missing")
+        # Every command and server start calls this, so do not queue for the write lock
+        # behind a running import when there is nothing to apply.
+        with self.connection() as conn:
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'schema_migrations'"
+            ).fetchone():
+                applied = {row[0] for row in conn.execute("SELECT name FROM schema_migrations")}
+                if applied.issuperset(migration.name for migration in migrations):
+                    return
         with self.connection(write=True) as conn:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS schema_migrations ("
@@ -351,13 +377,7 @@ class SQLiteStore:
             "UPDATE pages SET current_version_id = ?, updated_at = ? WHERE page_id = ?",
             (version_id, timestamp, page_id),
         )
-        _insert_chunks(
-            conn,
-            table="page_search_chunks",
-            fts_table="page_search_fts",
-            version_id=version_id,
-            text=content_text,
-        )
+        _insert_chunks(conn, "page", version_id, content_text)
         conn.execute(
             "INSERT INTO sync_outbox("
             "event_id, entity_kind, entity_id, version_id, payload_hash, created_at"
@@ -948,31 +968,34 @@ class SQLiteStore:
         return deleted > 0
 
     @staticmethod
-    def _search_repairs(conn: sqlite3.Connection) -> tuple[list, list, list[tuple[str, str]]]:
-        page_rows = conn.execute(
-            "SELECT v.version_id, v.content_text FROM pages p "
-            "JOIN page_versions v ON v.version_id = p.current_version_id "
-            "WHERE p.status = 'active' AND NOT EXISTS ("
-            "SELECT 1 FROM page_search_chunks c WHERE c.version_id = v.version_id)"
-        ).fetchall()
-        session_rows = conn.execute(
-            "SELECT v.version_id, v.content FROM session_events e "
-            "JOIN session_event_versions v ON v.version_id = e.current_version_id "
-            "WHERE e.active = 1 AND NOT EXISTS ("
-            "SELECT 1 FROM session_search_chunks c WHERE c.version_id = v.version_id)"
-        ).fetchall()
-        # New chunks get their full-text rows on insert, so an index only drifts from its
-        # chunks after outside damage.
-        drifted = [
-            (table, fts_table)
-            for table, fts_table in (
-                ("page_search_chunks", "page_search_fts"),
-                ("session_search_chunks", "session_search_fts"),
+    def _search_repairs(conn: sqlite3.Connection) -> tuple[list[str], list[str], list[str]]:
+        page_ids = [
+            row[0]
+            for row in conn.execute(
+                "SELECT v.version_id FROM pages p "
+                "JOIN page_versions v ON v.version_id = p.current_version_id "
+                "WHERE p.status = 'active' AND NOT EXISTS ("
+                "SELECT 1 FROM page_chunks c WHERE c.version_id = v.version_id)"
             )
-            if conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
-            != conn.execute(f"SELECT count(*) FROM {fts_table}").fetchone()[0]
         ]
-        return page_rows, session_rows, drifted
+        session_ids = [
+            row[0]
+            for row in conn.execute(
+                "SELECT v.version_id FROM session_events e "
+                "JOIN session_event_versions v ON v.version_id = e.current_version_id "
+                "WHERE e.active = 1 AND NOT EXISTS ("
+                "SELECT 1 FROM session_chunks c WHERE c.version_id = v.version_id)"
+            )
+        ]
+        # New chunks get their full-text rows on insert, so an index only drifts from its
+        # chunks after outside damage. The docsize table has one row per indexed chunk.
+        drifted = [
+            kind
+            for kind in ("page", "session")
+            if conn.execute(f"SELECT count(*) FROM {kind}_chunks").fetchone()[0]
+            != conn.execute(f"SELECT count(*) FROM {kind}_fts_docsize").fetchone()[0]
+        ]
+        return page_ids, session_ids, drifted
 
     def repair_search_indexes(self) -> tuple[int, int]:
         # Check on a read connection first: on a large store the scan takes seconds, and the
@@ -981,30 +1004,19 @@ class SQLiteStore:
             if not any(self._search_repairs(conn)):
                 return 0, 0
         with self.connection(write=True) as conn:
-            page_rows, session_rows, drifted = self._search_repairs(conn)
-            for row in page_rows:
-                _insert_chunks(
-                    conn,
-                    table="page_search_chunks",
-                    fts_table="page_search_fts",
-                    version_id=row["version_id"],
-                    text=row["content_text"],
-                )
-            for row in session_rows:
-                _insert_chunks(
-                    conn,
-                    table="session_search_chunks",
-                    fts_table="session_search_fts",
-                    version_id=row["version_id"],
-                    text=row["content"],
-                )
-            for table, fts_table in drifted:
-                conn.execute(f"DELETE FROM {fts_table}")
-                conn.execute(
-                    f"INSERT INTO {fts_table}(version_id, chunk_text) "
-                    f"SELECT version_id, chunk_text FROM {table} ORDER BY chunk_id"
-                )
-        return len(page_rows), len(session_rows)
+            page_ids, session_ids, drifted = self._search_repairs(conn)
+            if drifted:
+                for kind in drifted:
+                    clear_search_index(conn, kind)
+                page_ids, session_ids, _ = self._search_repairs(conn)
+            for kind, version_ids, source in (
+                ("page", page_ids, "SELECT content_text FROM page_versions WHERE version_id = ?"),
+                ("session", session_ids, "SELECT content FROM session_event_versions WHERE version_id = ?"),
+            ):
+                for version_id in version_ids:
+                    text = conn.execute(source, (version_id,)).fetchone()[0]
+                    _insert_chunks(conn, kind, version_id, text)
+        return len(page_ids), len(session_ids)
 
     def ingest_session(self, record: SessionRecord) -> IngestResult:
         stable_id = str(session_identity(record))
@@ -1116,13 +1128,7 @@ class SQLiteStore:
                     "WHERE event_id = ?",
                     (position, version_id, event_id),
                 )
-                _insert_chunks(
-                    conn,
-                    table="session_search_chunks",
-                    fts_table="session_search_fts",
-                    version_id=version_id,
-                    text=event.content,
-                )
+                _insert_chunks(conn, "session", version_id, event.content)
                 conn.execute(
                     "INSERT INTO sync_outbox("
                     "event_id, entity_kind, entity_id, version_id, payload_hash, created_at"
@@ -1247,7 +1253,7 @@ class SQLiteStore:
                 else ""
             )
             session_scope_sql = (
-                " AND s.session_id IN (SELECT value FROM json_each(?))"
+                " AND e.session_id IN (SELECT value FROM json_each(?))"
                 if allowed_session_json is not None
                 else ""
             )
@@ -1269,14 +1275,15 @@ class SQLiteStore:
 
             rows = conn.execute(
                 # bm25() cannot run inside an aggregate, so rank each chunk first.
-                "WITH page_fts AS MATERIALIZED ("
-                "SELECT version_id, bm25(page_search_fts) AS rank FROM page_search_fts "
-                "WHERE page_search_fts MATCH ?), page_hits AS ("
+                "WITH page_ranks AS MATERIALIZED ("
+                "SELECT rowid AS chunk_id, bm25(page_fts) AS rank FROM page_fts "
+                "WHERE page_fts MATCH ?), page_hits AS ("
                 "SELECT p.page_id, p.path, v.title, "
                 "v.page_type, v.content_text, v.tags, v.version, "
                 "min(f.rank) AS relevance, 'fts' AS hit_source, "
                 "v.content, p.updated_at, p.created_at "
-                "FROM page_fts f JOIN page_versions v ON v.version_id = f.version_id "
+                "FROM page_ranks f JOIN page_chunks c ON c.chunk_id = f.chunk_id "
+                "JOIN page_versions v ON v.version_id = c.version_id "
                 "JOIN pages p ON p.current_version_id = v.version_id "
                 "WHERE p.status = 'active' "
                 f"AND LOWER(p.path) != ?{page_scope_sql} GROUP BY p.page_id), exact_page_hits AS ("
@@ -1296,18 +1303,24 @@ class SQLiteStore:
                 "FROM meta_candidates WHERE matched_tokens > 0 "
                 "ORDER BY (LOWER(title) = ?) DESC, "
                 "(LOWER(path) LIKE ? ESCAPE '\\' OR LOWER(title) LIKE ? ESCAPE '\\') DESC, "
-                "matched_tokens DESC, path LIMIT ?), session_fts AS MATERIALIZED ("
-                "SELECT version_id, bm25(session_search_fts) AS rank FROM session_search_fts "
-                "WHERE session_search_fts MATCH ?), session_hits AS ("
+                "matched_tokens DESC, path LIMIT ?), session_ranks AS MATERIALIZED ("
+                "SELECT rowid AS chunk_id, bm25(session_fts) AS rank FROM session_fts "
+                # A common word can match over 100,000 chunks. CROSS JOIN keeps SQLite on the
+                # primary keys, and only the best sessions load their text.
+                "WHERE session_fts MATCH ?), session_top AS ("
+                "SELECT e.session_id, c.version_id, min(f.rank) AS relevance "
+                "FROM session_ranks f CROSS JOIN session_chunks c ON c.chunk_id = f.chunk_id "
+                "CROSS JOIN session_event_versions v ON v.version_id = c.version_id "
+                "CROSS JOIN session_events e ON e.event_id = v.event_id "
+                "AND e.current_version_id = v.version_id "
+                f"WHERE e.active = 1{session_scope_sql} "
+                "GROUP BY e.session_id ORDER BY relevance LIMIT ?), session_hits AS ("
                 "SELECT NULL AS page_id, s.page_path, s.title, 'session', v.content, "
                 "json_array('session', 'harness:' || s.harness), 1, "
-                "min(f.rank) AS relevance, 'fts' AS hit_source, "
+                "t.relevance, 'fts' AS hit_source, "
                 "NULL AS content, NULL AS updated_at, NULL AS created_at "
-                "FROM session_fts f JOIN session_event_versions v "
-                "ON v.version_id = f.version_id JOIN session_events e "
-                "ON e.current_version_id = v.version_id JOIN sessions s "
-                "ON s.session_id = e.session_id "
-                f"WHERE e.active = 1{session_scope_sql} GROUP BY s.session_id) "
+                "FROM session_top t JOIN session_event_versions v ON v.version_id = t.version_id "
+                "JOIN sessions s ON s.session_id = t.session_id) "
                 "SELECT page_id, path, title, page_type, content_text, tags, version, "
                 "relevance, hit_source, content, updated_at, created_at "
                 # Boosts and the session weight are applied in Python, so fetch
@@ -1315,8 +1328,7 @@ class SQLiteStore:
                 "FROM (SELECT * FROM (SELECT * FROM page_hits ORDER BY relevance LIMIT ?) "
                 "UNION ALL SELECT * FROM exact_page_hits "
                 "UNION ALL SELECT * FROM meta_page_hits "
-                "UNION ALL SELECT * FROM (SELECT * FROM session_hits "
-                "ORDER BY relevance LIMIT ?)) ORDER BY relevance",
+                "UNION ALL SELECT * FROM session_hits) ORDER BY relevance",
                 params,
             ).fetchall()
             best_hits: dict[str, dict[str, Any]] = {}

@@ -8,6 +8,14 @@
 - Stale review groups close on their own: a medium or high risk proposal whose
   page has changed since can no longer be approved, so the next sync records
   `keep_local` instead of listing it for review forever.
+- Search stores each text once: migration `0006_compact_search.sql` replaces the
+  chunk copies with a contentless full-text index. On a 3.3 GB store the file
+  shrank to 1.6 GB after `wikibricks vacuum`, and queries ran two to nine times
+  faster with the same results. Stop running MCP servers before upgrading: a
+  server on the old version cannot search the new index.
+- Faster backups and starts: `wikibricks backup` compresses at gzip level 1, and
+  commands no longer wait for the write lock when the schema is current.
+- `wikibricks restore` accepts backups from the previous schema.
 - Project identity and scoped recall: added immutable schema migrations
   (`0005_projects.sql` for SQLite and `0008_projects.sql` for PostgreSQL) with a
   shared project resolver across workspace roots, Omnigent project metadata,

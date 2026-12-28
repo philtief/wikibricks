@@ -37,6 +37,9 @@ RELEASED_MIGRATIONS = {
     f"{SQLITE_MIGRATIONS}/0005_projects.sql": (
         "79b6c25abfac5a4ee59599732c26126735394f2c569e18f1ef473bb0eeb0dce0"
     ),
+    f"{SQLITE_MIGRATIONS}/0006_compact_search.sql": (
+        "12aafd9e71ab7461963a99a78480a36e0cfc7fd4396844bbddf46687dba40d86"
+    ),
     f"{REMOTE_MIGRATIONS}/0001_lakebase_search.sql": "b9b2da1ebcf902ed6a10e48dd7bdb4f3d3a9adcb28752bf8dc2e4a1120b17144",
 }
 
