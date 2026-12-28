@@ -223,6 +223,56 @@ def test_sync_lakebase_uses_a_fresh_remote_target(
     assert result == {"status": "idle", "acknowledged": 0}
 
 
+def test_doctor_reports_manual_sync_failures_without_sync_configuration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from wikibricks.config import load_config
+    from wikibricks.doctor import build_doctor_report
+
+    database = tmp_path / "wikibricks.db"
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    assert run_cli(database, "init") == 0
+
+    def sync_section() -> dict:
+        config = load_config(home=home, environ={"WIKIBRICKS_DATABASE_PATH": str(database)})
+        return build_doctor_report(database, config=config, home=home, which=lambda _: None)["sync"]
+
+    def expired_login(self):
+        raise ValueError("default auth: databricks-cli: cannot get access token")
+
+    assert sync_section()["status"] == "disabled"
+
+    arguments = ("sync", "lakebase", "--profile", "p", "--project", "m")
+    monkeypatch.setattr(
+        "wikibricks.remote.lakebase.LakebaseTarget.fresh_database_url", expired_login
+    )
+    for _ in range(2):
+        with pytest.raises(ValueError, match="cannot get access token"):
+            run_cli(database, *arguments)
+    failed = sync_section()
+
+    monkeypatch.setattr(
+        "wikibricks.remote.lakebase.LakebaseTarget.fresh_database_url", lambda self: "remote"
+    )
+    monkeypatch.setattr(
+        "wikibricks.remote.lakebase.sync_to_archive",
+        lambda local, url, *, limit, drain, max_batches: {"status": "idle", "acknowledged": 0},
+    )
+    assert run_cli(database, *arguments) == 0
+    recovered = sync_section()
+
+    assert failed["status"] == "error"
+    assert failed["consecutive_failures"] == 2
+    assert failed["last_error_category"] == "auth_required"
+    assert "Re-authenticate" in failed["remedy"]
+    assert recovered["status"] == "ok"
+    assert recovered["last_success_at"] is not None
+    assert recovered["consecutive_failures"] == 0
+
+
 def test_sync_lakebase_apply_patches_applies_low_risk_and_lists_review(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

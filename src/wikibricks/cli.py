@@ -657,6 +657,19 @@ def _command_import_omnigent_server(args: argparse.Namespace) -> int:
 
 
 def _command_sync_lakebase(args: argparse.Namespace) -> int:
+    from wikibricks.automation import record_remote_sync
+    from wikibricks.config import load_config
+
+    local = _store(_target(args))
+    local.migrate()
+    config = load_config()
+    with record_remote_sync(local, max_backoff_seconds=config.sync_interval_hours * 3600):
+        result = _sync_lakebase(local, args, apply_policy=config.sync_apply_policy)
+    _print_json(result)
+    return 0
+
+
+def _sync_lakebase(local: Any, args: argparse.Namespace, *, apply_policy: str) -> dict[str, Any]:
     from wikibricks.remote.lakebase import (
         LakebaseTarget,
         pull_curated_snapshot,
@@ -664,8 +677,6 @@ def _command_sync_lakebase(args: argparse.Namespace) -> int:
         sync_to_archive,
     )
 
-    local = _store(_target(args))
-    local.migrate()
     target = LakebaseTarget(
         project=args.project,
         branch=args.branch,
@@ -689,9 +700,8 @@ def _command_sync_lakebase(args: argparse.Namespace) -> int:
         result["curation"] = pull_curation_patches(local, remote_url)
     if args.apply_patches:
         from wikibricks.automation import apply_pending_runs
-        from wikibricks.config import load_config
 
-        applied = apply_pending_runs(local, policy=load_config().sync_apply_policy)
+        applied = apply_pending_runs(local, policy=apply_policy)
         result["applied"] = {
             "runs": [
                 {"run_id": item["run_id"], "counts": item["counts"]}
@@ -699,8 +709,7 @@ def _command_sync_lakebase(args: argparse.Namespace) -> int:
             ],
             "kept_local_runs": applied["kept_local_runs"],
         }
-    _print_json(result)
-    return 0
+    return result
 
 
 def _command_sync_replica(args: argparse.Namespace) -> int:

@@ -666,8 +666,9 @@ def _summarize_sync_section(
     pending_outbox: int,
     sync_state: Mapping[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    configured = bool(config.sync_profile and config.sync_project)
     remote = sync_state.get("automation:lakebase-sync") or {}
+    # `sync lakebase --profile P --project N` works without a config entry, so a recorded run counts too.
+    configured = bool((config.sync_profile and config.sync_project) or remote)
     local_maint = sync_state.get("automation:local-maintenance") or {}
 
     last_remote_attempt = _iso_from_epoch(remote.get("attempted_at"))

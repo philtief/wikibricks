@@ -101,6 +101,30 @@ def _mark_failure(
 
 
 @contextmanager
+def record_remote_sync(
+    store: Any,
+    *,
+    max_backoff_seconds: int,
+    now: float | None = None,
+) -> Iterator[None]:
+    """Record the outcome of one archive sync so that doctor can report it."""
+    current_time = time.time() if now is None else now
+    _mark_attempt(store, _REMOTE_CURSOR, current_time)
+    try:
+        yield
+    except Exception as exc:
+        _mark_failure(
+            store,
+            _REMOTE_CURSOR,
+            current_time,
+            exc,
+            max_backoff_seconds=max_backoff_seconds,
+        )
+        raise
+    _mark_complete(store, _REMOTE_CURSOR, current_time)
+
+
+@contextmanager
 def _single_runner(store: Any, *, now: float | None = None) -> Iterator[bool]:
     if isinstance(store, SQLiteStore):
         owner = f"{os.getpid()}:{threading.get_ident()}"
@@ -274,18 +298,14 @@ def run_background_cycle(
         with source_lease(store, _REMOTE_LOCK_NAME, ttl_seconds=600, now=current_time) as remote_ok:
             if remote_ok:
                 try:
-                    _mark_attempt(store, _REMOTE_CURSOR, current_time)
-                    result["remote"] = run_remote_cycle(store, active)
-                    _mark_complete(store, _REMOTE_CURSOR, current_time)
+                    with record_remote_sync(
+                        store,
+                        max_backoff_seconds=active.sync_interval_hours * 3600,
+                        now=current_time,
+                    ):
+                        result["remote"] = run_remote_cycle(store, active)
                 except Exception as exc:
                     _LOGGER.warning("WikiBricks remote sync failed: %s", exc)
-                    _mark_failure(
-                        store,
-                        _REMOTE_CURSOR,
-                        current_time,
-                        exc,
-                        max_backoff_seconds=active.sync_interval_hours * 3600,
-                    )
                     result["remote_error"] = str(exc)
             else:
                 result["remote_status"] = "busy"
