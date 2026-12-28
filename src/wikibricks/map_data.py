@@ -59,7 +59,7 @@ def detect_groups(nodes: Sequence[str], links: Iterable[tuple[str, str]]) -> dic
 
 
 def map_data(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Return every active page, the links between them, and the sessions routed to them."""
+    """Return every active page, the links between them, and every session with the page it is filed under."""
     pages = [
         {"path": path, "title": title, "type": page_type, "summary": summary or "", "updated": (updated or "")[:10]}
         for path, title, page_type, summary, updated in conn.execute(
@@ -69,6 +69,10 @@ def map_data(conn: sqlite3.Connection) -> dict[str, Any]:
             "AND v.page_type NOT IN ('session', 'archive') ORDER BY p.path"
         )
     ]
+    names = Counter(short_title(page["title"]) for page in pages)
+    for page in pages:
+        name = short_title(page["title"])
+        page["label"] = name if names[name] == 1 else page["title"]
     index = {page["path"]: position for position, page in enumerate(pages)}
     kinds: dict[tuple[int, int], str] = {}
     for source, target, kind in conn.execute(
@@ -83,7 +87,7 @@ def map_data(conn: sqlite3.Connection) -> dict[str, Any]:
                 kinds.setdefault(pair, kind)
     sessions = [
         {
-            "page": index[page_path],
+            "page": index.get(page_path),
             "path": session_path,
             "title": title or "Untitled session",
             "harness": _resolve_runtime(harness, agent, json.loads(metadata or "{}")),
@@ -92,14 +96,13 @@ def map_data(conn: sqlite3.Connection) -> dict[str, Any]:
         for page_path, session_path, title, harness, agent, metadata, date in conn.execute(
             "SELECT t.page_path, s.page_path, s.title, s.harness, s.agent, s.metadata, "
             "coalesce(s.source_updated_at, s.started_at, s.updated_at) AS active_at "
-            "FROM session_topics t JOIN sessions s ON s.session_id = t.session_id "
+            "FROM sessions s LEFT JOIN session_topics t ON t.session_id = s.session_id "
             "ORDER BY active_at DESC, s.session_id"
         )
-        if page_path in index
     ]
 
     weight = Counter(position for pair in kinds for position in pair for _ in range(2))
-    weight.update(session["page"] for session in sessions)
+    weight.update(session["page"] for session in sessions if session["page"] is not None)
     member_of = detect_groups(
         [page["path"] for page in pages],
         [(pages[source]["path"], pages[target]["path"]) for source, target in kinds],
@@ -115,13 +118,12 @@ def map_data(conn: sqlite3.Connection) -> dict[str, Any]:
         hub = max(positions, key=lambda position: (weight[position], -position))
         for position in positions:
             pages[position]["group"] = len(groups)
-        groups.append({"name": short_title(pages[hub]["title"]), "hub": hub, "size": len(positions)})
+        groups.append({"name": pages[hub]["label"], "hub": hub, "size": len(positions)})
     return {
         "pages": pages,
         "links": [[source, target, kind] for (source, target), kind in kinds.items()],
         "groups": groups,
         "sessions": sessions,
-        "session_total": conn.execute("SELECT count(*) FROM sessions").fetchone()[0],
     }
 
 

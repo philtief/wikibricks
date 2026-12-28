@@ -432,7 +432,8 @@ wikibricks browse            # --port 9000 to change the port
 - `/` is a map of everything you know. Linked pages form groups, and the small
   dots around a page are its sessions. Search or click a dot to see its summary,
   its connections and its sessions, then follow them from topic to topic. Zoom in
-  for more names. The list on the left holds the same pages as text.
+  for more names. The list of groups holds the same pages as text. Sessions that
+  are not filed under a page yet are not drawn, but search finds them.
 - `/today` shows where you left off: your last pieces of work with the last thing
   you asked in each, what the wiki learned this week and which pages it linked,
   and busy projects that have gone quiet. `/digest` has the weekly summary.
@@ -446,7 +447,7 @@ wikibricks browse            # --port 9000 to change the port
   commands.
 - `/health` renders the same read-only offline diagnostic report as
   `wikibricks doctor --json`.
-- Search shows a page by its summary. Sessions are hidden unless you include them.
+- Search covers pages and sessions, and shows a page by its summary.
 - A page shows its summary, any active contradiction callout, the rendered body,
   a "How did we learn this?" evidence section separating explicit citations from
   inferred associations (and preserving pruned or absent references), links in

@@ -456,8 +456,22 @@ def test_groups_follow_the_links_and_ignore_the_order_of_pages():
 
 
 def test_map_holds_pages_links_groups_and_the_sessions_behind_a_topic(tmp_path: Path):
+    from wikibricks.browse import route
+
     store = _graph_store(tmp_path)
     store.write_page("_meta/index", "Index", {"summary": "s", "body": "b"}, page_type="synthesis")
+    for part in ("plan", "review"):
+        store.write_page(f"topics/twin-{part}", f"Twin: {part}", {"summary": "s", "body": "b"}, page_type="concept")
+    store.ingest_session(
+        SessionRecord(
+            harness="codex",
+            external_id="s2",
+            user_id="u",
+            started_at="2026-11-01T10:00:00+00:00",
+            metadata={"title": "Filed nowhere"},
+            events=[SessionEvent("e1", "user", "Hello")],
+        )
+    )
     session = store.ingest_session(
         SessionRecord(
             harness="codex",
@@ -469,7 +483,9 @@ def test_map_holds_pages_links_groups_and_the_sessions_behind_a_topic(tmp_path: 
         )
     )
     with store.connection() as conn, conn:
-        session_id, session_path = conn.execute("SELECT session_id, page_path FROM sessions").fetchone()
+        session_id, session_path = conn.execute(
+            "SELECT session_id, page_path FROM sessions WHERE title = 'Alpha question'"
+        ).fetchone()
         conn.execute(
             "INSERT INTO session_topics (session_id, page_path, origin, created_at) VALUES (?, ?, 'test', ?)",
             (session_id, "topics/alpha", "2026-12-01T10:00:00+00:00"),
@@ -485,7 +501,11 @@ def test_map_holds_pages_links_groups_and_the_sessions_behind_a_topic(tmp_path: 
     assert data["pages"][index["topics/lakebase-sync"]]["group"] is None  # no links yet
     assert "Alpha Hub" in [group["name"] for group in data["groups"]]
     assert [index["topics/conflict"], index["topics/alpha"], "contradicts"] in data["links"]
-    assert data["sessions"] == [
+    labels = [page["label"] for page in data["pages"]]
+    assert {"Twin: plan", "Twin: review"} <= set(labels) and len(set(labels)) == len(labels)
+    assert [(s["title"], s["page"]) for s in data["sessions"][1:]] == [("Filed nowhere", None)]  # search still finds it
+    assert "1 of 2 sessions" in route(store.database_path, "/", {})[1]
+    assert data["sessions"][:1] == [
         {
             "page": index["topics/alpha"],
             "path": session_path,
@@ -494,7 +514,6 @@ def test_map_holds_pages_links_groups_and_the_sessions_behind_a_topic(tmp_path: 
             "date": "2026-12-01",
         }
     ]
-    assert data["session_total"] == 1
 
 
 def test_map_of_an_empty_store_is_empty(tmp_path: Path):
@@ -520,6 +539,7 @@ def test_map_page_lists_every_page_as_text_and_keeps_the_old_address(tmp_path: P
     assert "style=" not in html and "<style" not in html  # the policy would block it
     assert route(store.database_path, "/graph", {"focus": ["topics/alpha"]}) == (200, html)
     assert "Nothing on the map yet" in route(empty.database_path, "/", {})[1]
+    assert "Try fewer words" in route(empty.database_path, "/search", {"q": ["nowhere"], "sessions": ["1"]})[1]
 
 
 def _work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SQLiteStore:

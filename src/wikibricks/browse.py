@@ -278,7 +278,7 @@ def _layout(
         '<form class="find" action="/search" role="search">'
         '<label class="sr-only" for="wiki-search">Search topics, pages and sessions</label>'
         f'<input id="wiki-search" name="q" value="{escape(query)}" autocomplete="off"{combobox} '
-        f'placeholder="Search topics, pages and sessions">{found}</form>'
+        f'placeholder="Search topics, pages and sessions"><input type="hidden" name="sessions" value="1">{found}</form>'
         f'<nav aria-label="Primary">{nav_html}</nav></header>'
         + (body if on_map else f'<main id="main" class="read">{body}</main>')
         + "</body></html>"
@@ -1131,7 +1131,7 @@ def _search(store: _ReadOnlyStore, query: dict[str, list[str]]) -> str:
     scope_note = f" in project {escape(project)}" if project else ""
     body = (
         f'<h1>Search</h1><p class="meta">{len(hits)} results for “{escape(text)}”{scope_note} · {toggle}</p>'
-        f'<div class="cards">{cards}</div>'
+        + (f'<div class="cards">{cards}</div>' if hits else "<p>Nothing found. Try fewer words or other ones.</p>")
     )
     return _layout(f"Search: {text}", body, query=text, pending_review=pending)
 
@@ -1379,7 +1379,7 @@ def _map(store: _ReadOnlyStore) -> str:
 
     def entry(page: dict[str, Any]) -> str:
         path = escape(page["path"], quote=True)
-        return f'<a href="/page/{quote(page["path"])}" data-page="{path}">{escape(short_title(page["title"]))}</a>'
+        return f'<a href="/page/{quote(page["path"])}" data-page="{path}">{escape(page["label"])}</a>'
 
     def folder(name: str, members: list[dict[str, Any]], attributes: str) -> str:
         entries = "".join(f"<li>{entry(page)}</li>" for page in sorted(members, key=lambda page: page["title"].lower()))
@@ -1399,11 +1399,15 @@ def _map(store: _ReadOnlyStore) -> str:
         f"<li><small>{escape(page['updated'])}</small>{entry(page)}</li>"
         for page in sorted(pages, key=lambda page: page["updated"], reverse=True)[:14]
     )
+    filed = sum(session["page"] is not None for session in data["sessions"])
     if pages:
         status = "Drawing the map"
         overview = (
             "<h1>Your knowledge</h1><p>Search or click a dot to see what a topic is connected to. "
             "Zoom in for more names and for the sessions around each topic.</p>"
+            f'<p class="meta">{len(pages):,} pages and {len(data["links"]):,} links. {filed:,} of '
+            f"{len(data['sessions']):,} sessions are filed under a topic and drawn here. "
+            "Search finds the others too.</p>"
             f"<h3>Recently updated</h3><ul>{recent}</ul>"
         )
     else:
@@ -1412,20 +1416,20 @@ def _map(store: _ReadOnlyStore) -> str:
             "<code>wikibricks import</code> brings in earlier sessions."
         )
         overview = "<h1>Your knowledge</h1><p>Run <code>wikibricks doctor</code> to check that capture works.</p>"
-    totals = f"{len(pages):,} pages, {data['session_total']:,} sessions, {len(data['links']):,} links"
     body = (
         '<main id="main" class="atlas">'
         f'<nav class="groups" aria-label="Groups"><h2>Groups</h2>{"".join(folders)}</nav>'
         '<div class="chart"><canvas id="map" tabindex="0" role="img" '
-        'aria-label="Map of linked pages. Arrow keys move it, plus and minus zoom, 0 shows all of it. '
+        'aria-label="Map of linked pages. Arrow keys move it, plus and minus zoom, 0 shows all groups. '
         'The list of groups holds the same pages."></canvas>'
         f'<p id="map-state" class="chart-state" role="status">{status}</p>'
-        '<div class="chart-foot"><p class="scale"><i></i><i></i><i></i>more links and sessions</p>'
-        f'<span class="totals">{totals}</span><span class="zoom">'
+        '<div class="chart-foot"><p class="scale"><i></i><i></i><i></i>more links and sessions'
+        '<i class="loose"></i>few or no links<i class="session"></i>session</p>'
+        '<span class="zoom">'
         '<button type="button" class="button" id="zoom-out">Zoom out</button>'
         '<button type="button" class="button" id="zoom-in">Zoom in</button>'
-        '<button type="button" class="button" id="zoom-all">Whole map</button></span></div></div>'
-        f'<aside id="topic" class="topic" aria-label="Selected topic" aria-live="polite">{overview}</aside></main>'
+        '<button type="button" class="button" id="zoom-all">All groups</button></span></div></div>'
+        f'<aside id="topic" class="topic" aria-label="Selected topic">{overview}</aside></main>'
     )
     return _layout("Map", body, active_nav="map", pending_review=pending)
 

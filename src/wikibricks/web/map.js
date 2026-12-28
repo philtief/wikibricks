@@ -5,6 +5,7 @@
   const chart = canvas?.parentElement;
   if (!canvas) return;
   const pen = canvas.getContext("2d");
+  const foot = document.querySelector(".chart-foot");
   const panel = document.querySelector("#topic");
   const overview = panel.innerHTML;
   const state = document.querySelector("#map-state");
@@ -18,7 +19,6 @@
   let selected = -1, hovered = null, extent = null;
   let view = { x: 0, y: 0, k: 1 }, minimum = 0.1, flight = 0, queued = false, colour = {};
 
-  const short = (title) => title.split(": ")[0].split(" (")[0].trim() || title;
   const cut = (text, length) => (text.length > length ? text.slice(0, length).replace(/\s+\S*$/, "") + "…" : text);
   const twoLines = (text) => {
     if (text.length <= 22) return [text];
@@ -93,19 +93,21 @@
       const [from, to] = [pages[a].group, pages[b].group];
       if (from !== null && to !== null && from !== to) { between[from][to]++; between[to][from]++; }
     }
+    // The chart fills the screen it opens on: wide on a desk, tall on a phone.
+    const tall = size().h > size().w, [wide, high] = tall ? [60, 90] : [90, 60], [pullX, pullY] = tall ? [0.994, 0.9975] : [0.9975, 0.994];
     groups.forEach((group, i) => {
       group.r = 26 + 17 * Math.sqrt(group.size);
-      group.x = Math.cos(i * TURN) * 90 * Math.sqrt(i + 0.3);
-      group.y = Math.sin(i * TURN) * 60 * Math.sqrt(i + 0.3);
+      group.x = Math.cos(i * TURN) * wide * Math.sqrt(i + 0.3);
+      group.y = Math.sin(i * TURN) * high * Math.sqrt(i + 0.3);
     });
     for (let round = 0; round < 900; round++) {
       for (let i = 0; i < groups.length; i++) for (let j = 0; j < i; j++) {
         const a = groups[i], b = groups[j], dx = a.x - b.x, dy = a.y - b.y, length = Math.hypot(dx, dy) || 1e-3;
-        const gap = length - (a.r + b.r) * 1.1 - 46; // room for a name between two groups
+        const gap = length - (a.r + b.r) * 1.1 - 72; // room for a name between two groups
         const move = gap < 0 ? -gap * 0.4 : round < 600 ? -gap * Math.min(between[i][j], 6) * 0.0009 : 0;
         a.x += (dx / length) * move; a.y += (dy / length) * move; b.x -= (dx / length) * move; b.y -= (dy / length) * move;
       }
-      if (round < 600) for (const group of groups) { group.x *= 0.9975; group.y *= 0.994; }
+      if (round < 600) for (const group of groups) { group.x *= pullX; group.y *= pullY; }
     }
     groups.forEach((group) => placeGroup(group, near));
     const reach = Math.max(120, ...groups.map((group) => Math.hypot(group.x, group.y) + group.r));
@@ -140,9 +142,9 @@
   const clamp = (k) => Math.min(9, Math.max(minimum, k));
 
   function wholeMap() {
-    const { w, h } = size();
-    const k = Math.min(w / (extent.right - extent.left + 40), h / (extent.bottom - extent.top + 110));
-    return { x: (extent.left + extent.right) / 2, y: (extent.top + extent.bottom) / 2, k: Math.min(k, 2.5) };
+    const { w, h } = size(), above = 46, below = foot.offsetHeight + 46; // room for names, the key and the buttons
+    const k = Math.min(2.5, (w - 16) / (extent.right - extent.left), (h - above - below) / (extent.bottom - extent.top));
+    return { x: (extent.left + extent.right) / 2, y: (extent.top + extent.bottom) / 2 + (below - above) / 2 / k, k };
   }
 
   // The topic together with everything it is connected to.
@@ -225,9 +227,14 @@
     }
 
     // Names: placed by importance; a name that would cover another one waits for a closer look.
-    const taken = [];
+    const taken = [], marks = [];
+    pages.forEach((page, i) => {
+      const [x, y] = toScreen(page), r = dot(page) + 1;
+      if (shown(x, y)) marks.push({ i, group: page.group, main: i === selected || near.has(i), box: [x - r, y - r, x + r, y + r] });
+    });
+    const crosses = (a, b) => a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
     pen.lineJoin = "round";
-    const name = (lines, x, y, font, fill, halo, centred, force) => {
+    const name = (lines, x, y, font, fill, halo, { centred, force, avoid = [] } = {}) => {
       pen.font = font;
       const widths = lines.map((line) => pen.measureText(line).width), width = Math.max(...widths);
       const height = parseFloat(font.match(/([\d.]+)px/)[1]);
@@ -235,8 +242,9 @@
       if (centred && x > 0 && x < w) left = Math.max(8, Math.min(left, w - width - 8));
       const box = [left - 3, y - height * (1.05 * lines.length - 0.05), left + width + 3, y + 4];
       if (!force && (!shown(left, y, 0) && !shown(left + width, y, 0))) return false;
-      if (!force && taken.some((t) => box[0] < t[2] && box[2] > t[0] && box[1] < t[3] && box[3] > t[1])) return false;
+      if (!force && (taken.some((other) => crosses(box, other)) || avoid.some((mark) => crosses(box, mark.box)))) return false;
       taken.push(box);
+      if (force) { pen.fillStyle = halo; pen.fillRect(box[0], box[1], box[2] - box[0], box[3] - box[1]); }
       pen.lineWidth = 3.5; pen.strokeStyle = halo; pen.fillStyle = fill;
       lines.forEach((line, i) => {
         const from = centred ? left + (width - widths[i]) / 2 : left, base = y - (lines.length - 1 - i) * height * 1.05;
@@ -247,18 +255,31 @@
     const label = (i, force, strong) => {
       const [x, y] = toScreen(pages[i]);
       if (!shown(x, y, 0)) return;
-      const text = cut(short(pages[i].title), view.k > 2.4 ? 60 : 30), gap = dot(pages[i]) + (i === selected ? 11 : 5);
-      pen.font = `${strong ? 600 : 400} ${strong ? 14 : 13}px "Source Sans 3",sans-serif`;
-      const width = pen.measureText(text).width, left = x + gap + width > w - 6 ? x - gap - width : x + gap;
-      name([text], left, y + 4, `${strong ? 600 : 400} ${strong ? 14 : 13}px "Source Sans 3",sans-serif`, strong ? colour.finder : colour.ink, pages[i].group === null ? colour.ground : colour.tint, false, force);
+      const text = cut(pages[i].label, view.k > 2.4 ? 60 : 36), gap = dot(pages[i]) + (i === selected ? 11 : 5);
+      const font = `${strong ? 600 : 400} ${strong ? 14 : 13}px "Source Sans 3",sans-serif`;
+      pen.font = font;
+      const width = pen.measureText(text).width, right = [x + gap, y + 4], left = [x - gap - width, y + 4], below = [x - width / 2, y + gap + 12];
+      const spots = (x + gap + width > w - 6 ? [left, below] : [right, left, below]).filter(([from]) => from > 4 && from + width < w - 4);
+      // Next to a selected topic only its own dots must stay visible; elsewhere every dot must.
+      const avoid = marks.filter((mark) => mark.i !== i && (mark.main || !(strong || near.has(i))));
+      const put = (spot, must) => name([text], ...spot, font, strong ? colour.finder : colour.ink, pages[i].group === null ? colour.ground : colour.tint, { force: must, avoid });
+      if (!force) return spots.some((spot) => put(spot, false));
+      const free = ([from, base]) => !avoid.some((mark) => crosses([from - 3, base - 14, from + width + 3, base + 4], mark.box));
+      put(spots.find(free) ?? spots[0] ?? right, true);
     };
     if (selected >= 0) label(selected, true, true);
     if (hovered && hovered.page !== undefined && hovered.page !== selected) label(hovered.page, true, true);
-    if (hovered?.session) { const [x, y] = toScreen(hovered.session); name([cut(hovered.session.title, 60)], x + 8, y + 4, '600 14px "Source Sans 3",sans-serif', colour.finder, colour.ground, false, true); }
-    for (const group of groups) {
+    if (hovered?.session) { const [x, y] = toScreen(hovered.session); name([cut(hovered.session.title, 60)], x + 8, y + 4, '600 14px "Source Sans 3",sans-serif', colour.finder, colour.ground, { force: true }); }
+    for (const [index, group] of groups.entries()) {
       const height = Math.round(Math.min(30, (12.5 + Math.sqrt(group.size) * 1.3) * Math.min(1, 0.45 + view.k) * Math.max(1, view.k ** 0.35)));
-      const [x, middle] = toScreen(group), y = middle - group.r * 1.1 * view.k - 5;
-      if (y > 12 && y < h - 34) name(twoLines(group.name), x, y, `italic 400 ${height}px "Source Serif 4",serif`, colour["group-name"], colour.ground, true);
+      const [x, middle] = toScreen(group), r = group.r * 1.1 * view.k, names = [twoLines(group.name), [cut(group.name, 25)], [group.name.slice(0, 16).trim() + "…"]];
+      const avoid = marks.filter((mark) => mark.main || (mark.group !== null && mark.group !== index));
+      const under = (lines) => middle + r + height * lines.length;
+      const alone = (y) => groups.every((other) => { const [ox, oy] = toScreen(other); return other === group || Math.hypot(ox - x, oy - y) > other.r * 1.1 * view.k + 24; });
+      const spots = names.flatMap((lines) => [[lines, middle - r - 5], ...(alone(under(lines)) ? [[lines, under(lines)]] : [])]);
+      for (const [lines, y] of spots) {
+        if (y > 12 && y < h - foot.offsetHeight - 14 && name(lines, x, y, `italic 400 ${height}px "Source Serif 4",serif`, colour["group-name"], colour.ground, { centred: true, avoid })) break;
+      }
     }
     for (const i of near) label(i, false, false);
     const limit = view.k < 0.9 ? groups.length : view.k < 1.6 ? 70 : pages.length;
@@ -287,7 +308,7 @@
     const page = pages[i], group = groups[page.group];
     const kind = page.path.startsWith("topics/") ? "Topic" : page.path.startsWith("projects/") ? "Project page" : page.path.startsWith("guides/") ? "Guide" : "Synthesis";
     const parts = [
-      element("h1", { textContent: short(page.title) }),
+      element("h1", { textContent: page.label, tabIndex: -1 }),
       element("p", { className: "meta", textContent: `${kind}${group ? " in " + group.name : ""}, updated ${page.updated.replaceAll("-", "\u2011")}` }),
     ];
     if (page.summary) parts.push(element("p", { textContent: page.summary }));
@@ -297,7 +318,7 @@
     if (page.links.length) {
       const rows = [...page.links].sort((a, b) => (a.kind === "mentions") - (b.kind === "mentions") || pages[b.other].weight - pages[a.other].weight);
       parts.push(heading("Connected to", rows.length), list(rows.map((link) => {
-        const anchor = element("a", { href: mapUrl(pages[link.other]), textContent: short(pages[link.other].title) });
+        const anchor = element("a", { href: mapUrl(pages[link.other]), textContent: pages[link.other].label });
         anchor.dataset.page = pages[link.other].path;
         return { note: KINDS[link.kind] ?? link.kind, link: anchor };
       }), 12));
@@ -310,9 +331,10 @@
     panel.scrollTop = 0;
   }
 
-  function select(i, { move = true, record = true } = {}) {
+  function select(i, { move = true, record = true, focus = false } = {}) {
     selected = i;
     if (i < 0) panel.innerHTML = overview; else showTopic(i);
+    if (focus) panel.querySelector("h1").focus({ preventScroll: true }); // the link that was followed is gone
     for (const anchor of document.querySelectorAll(".groups a[aria-current]")) anchor.removeAttribute("aria-current");
     if (i >= 0) {
       const anchor = document.querySelector(`.groups a[data-page="${CSS.escape(pages[i].path)}"]`);
@@ -326,7 +348,7 @@
       }
       if (chart.getBoundingClientRect().bottom < 120) chart.scrollIntoView({ block: "start" }); // small screens
     }
-    document.title = (i < 0 ? "Map" : short(pages[i].title)) + " · WikiBricks";
+    document.title = (i < 0 ? "Map" : pages[i].label) + " · WikiBricks";
     if (record) history.pushState(null, "", i < 0 ? "/" : mapUrl(pages[i]));
     if (i >= 0 && move) {
       const frame = around(i), { w, h } = size();
@@ -413,7 +435,7 @@
     const i = pages.findIndex((page) => page.path === anchor.dataset.page);
     if (i < 0) return;
     event.preventDefault();
-    select(i);
+    select(i, { focus: panel.contains(anchor) });
   });
   for (const folder of document.querySelectorAll(".groups details[data-group]")) folder.querySelector("summary").addEventListener("click", () => {
     const group = groups[Number(folder.dataset.group)];
@@ -432,7 +454,7 @@
     const matches = (text) => words.every((word) => text.includes(word));
     options = [];
     if (words.length) {
-      for (const i of ranked) if (matches((pages[i].title + " " + pages[i].path).toLowerCase())) options.push({ text: short(pages[i].title), note: groups[pages[i].group]?.name ?? "no links yet", run: () => select(i) });
+      for (const i of ranked) if (matches((pages[i].title + " " + pages[i].path).toLowerCase())) options.push({ text: pages[i].label, note: groups[pages[i].group]?.name ?? "few or no links", run: () => select(i, { focus: true }) });
       options = options.slice(0, 8);
       for (const session of sessions) { if (options.length >= 13) break; if (matches(session.title.toLowerCase())) options.push({ text: session.title, note: "session " + session.date, run: () => (location.href = pageUrl(session.path)) }); }
       options.push({ text: `Search all text for “${input.value.trim()}”`, note: "", run: () => input.form.submit() });
@@ -452,7 +474,7 @@
     if (active >= 0) { input.setAttribute("aria-activedescendant", "found-" + active); found.children[active].scrollIntoView({ block: "nearest" }); }
     else input.removeAttribute("aria-activedescendant");
   }
-  function choose(i) { const { run } = options[i]; run(); input.blur(); }
+  function choose(i) { const { run } = options[i]; input.blur(); run(); }
   input.addEventListener("input", suggest);
   input.addEventListener("focus", suggest);
   input.addEventListener("blur", () => { options = []; active = -1; showOptions(); });
@@ -478,11 +500,11 @@
     const response = await fetch("/map.json");
     if (!response.ok) throw new Error(response.status);
     const data = await response.json();
-    sessions = data.sessions;
+    sessions = data.sessions; // those without a page are only in the search
     pages = data.pages.map((page) => ({ ...page, links: [], sessions: [] }));
     links = data.links.map(([a, b, kind]) => ({ a, b, kind }));
     for (const { a, b, kind } of links) { pages[a].links.push({ other: b, kind }); pages[b].links.push({ other: a, kind }); }
-    for (const session of sessions) pages[session.page].sessions.push(session);
+    for (const session of sessions) pages[session.page]?.sessions.push(session);
     for (const page of pages) { page.weight = page.links.length * 2 + page.sessions.length; page.r = 1.6 + 1.05 * Math.sqrt(page.weight); }
     groups = data.groups.map((group, i) => ({ ...group, members: pages.flatMap((page, j) => (page.group === i ? [j] : [])) }));
     ranked = pages.map((_, i) => i).sort((a, b) => pages[b].weight - pages[a].weight || a - b);

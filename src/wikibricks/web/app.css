@@ -13,7 +13,7 @@
 @media (prefers-color-scheme:dark){:root{
 --ground:#0c1a33;--panel:#122342;--ink:#e9edf2;--muted:#a3b5d0;--line:#2b4269;--rule:#223759;
 --bar:#081226;--on-bar:#f2f4ee;--on-bar-muted:#a3b5d0;--field:#1a2d50;--field-muted:#a9bbd6;
---accent:#ffb347;--on-accent:#0c1a33;--tint:#1a3158;--finder:#ffb347;
+--accent:#a9c8ee;--on-accent:#0c1a33;--tint:#1a3158;--finder:#ff7d6e;
 --edge:#6d8cb8;--cross:#2d4771;--session:#9db4d6;--group-name:#c9d8ee;
 --ok:#8fe0a8;--ok-bg:#143a2c;--warn:#ffd48a;--warn-bg:#3d2e12;--err:#ffab9e;--err-bg:#46211f;--code:#0a162c}}
 
@@ -46,7 +46,8 @@ a{color:var(--accent);text-underline-offset:.18em;text-decoration-thickness:.06e
 .nav[aria-current=page]{color:var(--on-bar);border-color:var(--on-bar)}
 
 /* Map */
-.atlas{display:grid;grid-template-columns:250px minmax(0,1fr) 344px;height:calc(100dvh - 58px)}
+.atlas{display:grid;grid-template-columns:250px minmax(0,1fr) 344px}
+@media (min-width:761px){body:has(.atlas){display:flex;flex-direction:column;height:100dvh}.atlas{flex:1;min-height:0}}
 .groups,.topic{overflow:auto;padding:1.25rem 1.4rem;font-size:.95rem;line-height:1.45;scrollbar-width:thin}
 .groups{border-right:1px solid var(--line);padding-right:.9rem}
 .topic{border-left:1px solid var(--line);background:var(--panel)}
@@ -68,11 +69,14 @@ a{color:var(--accent);text-underline-offset:.18em;text-decoration-thickness:.06e
 .chart.over canvas{cursor:pointer}
 .chart.drag canvas{cursor:grabbing}
 .chart-state{position:absolute;inset:0;margin:auto;height:max-content;max-width:26rem;padding:1.5rem;text-align:center;color:var(--muted)}
-.chart-foot{position:absolute;inset:auto 1rem .8rem;display:flex;justify-content:space-between;align-items:end;gap:1rem;color:var(--muted);font-size:.9rem;pointer-events:none}
+.chart-foot{position:absolute;inset:auto 1rem .8rem;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:end;gap:.6rem 1rem;color:var(--muted);font-size:.9rem;pointer-events:none}
 .scale{display:flex;align-items:center;gap:.35rem;margin:0}
-.scale i{border-radius:50%;background:var(--ink);width:5px;height:5px}
+.scale i{flex:none;border-radius:50%;background:var(--ink);width:5px;height:5px}
 .scale i+i{width:9px;height:9px}
 .scale i+i+i{width:15px;height:15px;margin-right:.2rem}
+.scale i.loose,.scale i.session{width:7px;height:7px;margin:0 0 0 .6rem;background:var(--muted)}
+.scale i.session{width:5px;height:5px;background:var(--session)}
+.scale{white-space:nowrap;background:var(--ground);border-radius:3px;padding:.1rem .4rem}
 .zoom{display:flex;gap:.4rem;pointer-events:auto}
 .topic h1{font:400 1.7rem/1.15 var(--serif);margin:0 0 .35rem;text-wrap:balance}
 .topic h3{margin:1.6rem 0 .3rem}
@@ -179,12 +183,13 @@ ul.callout{list-style:none}
 .day h3:first-child{margin-top:0}
 .day .lines small{flex-basis:3.4rem}
 
-@media (max-width:1180px){.atlas{grid-template-columns:minmax(0,1fr) 320px}.groups{display:none}
+@media (max-width:1180px){.atlas{grid-template:minmax(0,3fr) minmax(0,2fr)/minmax(0,1fr) 320px}.chart{grid-area:1/1/3/2}.topic{grid-area:1/2}
+.groups{grid-area:2/2;border:0;border-top:1px solid var(--line);border-left:1px solid var(--line)}
 .bar{flex-wrap:wrap;gap:.4rem 1.2rem}.find{flex:1 1 16rem}}
 @media (max-width:760px){.atlas{display:flex;flex-direction:column;height:auto}.chart{flex:none;height:62dvh}.topic{order:1}.groups{order:2}.topic{border:0;border-top:1px solid var(--line);overflow:visible}
-.groups{display:block;border:0;border-top:1px solid var(--line);overflow:visible}
+.groups{border:0;border-top:1px solid var(--line);overflow:visible}
 .bar{position:static;padding:.7rem 1rem}.find{order:3;flex-basis:100%}.bar nav{gap:.1rem 1rem}
-.groups summary,.groups li a,.topic li a{padding-block:.55rem}.chart-foot .totals,.scale{display:none}.chart-foot{justify-content:end}
+.groups summary,.groups li a,.topic li a{padding-block:.55rem}.scale{display:none}.chart-foot{justify-content:end}
 .links,.grid,.two-col{grid-template-columns:minmax(0,1fr)}.filters label,.filters select,.filters input{width:100%;max-width:100%}
 .today,.day{grid-template-columns:minmax(0,1fr)}.day h2{margin-bottom:.6rem}.lines li,.work h3{padding-block:.4rem}
 .lanes,.lanes tbody,.lanes tr{display:block}.lanes thead{display:none}.lanes th,.lanes td{display:block;border:0;padding:.2rem 0}.lanes tr{border-bottom:1px solid var(--rule);padding:.5rem 0}
