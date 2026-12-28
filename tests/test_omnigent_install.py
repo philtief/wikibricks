@@ -267,6 +267,29 @@ def test_install_integrations_with_only_codex_does_not_create_other_client_confi
     assert not (tmp_path / ".config" / "opencode").exists()
 
 
+def test_reinstall_keeps_a_registered_server_with_the_users_own_settings():
+    calls: list[list[str]] = []
+
+    def run(command: list[str], **_: object) -> CompletedProcess[str]:
+        calls.append(command)
+        return CompletedProcess(command, 0, stdout="wikibricks\n  command: /new/wikibricks-mcp\n", stderr="")
+
+    def configure(mcp_command: str) -> list[str]:
+        calls.clear()
+        install_module._configure_cli_mcp(
+            get_command=["codex", "get"],
+            remove_command=["codex", "remove"],
+            add_command=["codex", "add"],
+            mcp_command=mcp_command,
+            run=run,
+            harness="Codex",
+        )
+        return [command[1] for command in calls]
+
+    assert configure("/new/wikibricks-mcp") == ["get"]
+    assert configure("/moved/wikibricks-mcp") == ["get", "remove", "add"]
+
+
 def test_install_integrations_respects_kimi_share_dir(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

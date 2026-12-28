@@ -94,6 +94,14 @@ def test_daily_reports_a_capture_that_returns_an_error(
     assert "FAILED capture local" in capsys.readouterr().err
 
 
+def test_daily_says_when_another_process_is_capturing(
+    config: WikiBricksConfig, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    monkeypatch.setattr("wikibricks.capture.capture_local_tick", lambda *_args, **_kw: {"status": "busy"})
+    assert daily.run_daily(replace(config, capture_local_enabled=True), now=MONDAY) == 0
+    assert "skip: capture is busy" in capsys.readouterr().err
+
+
 def test_install_daily_registers_the_job_and_keeps_a_handwritten_one(tmp_path: Path):
     plist = tmp_path / "Library" / "LaunchAgents" / "dev.wikibricks.daily.plist"
     plist.parent.mkdir(parents=True)

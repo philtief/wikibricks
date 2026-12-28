@@ -83,6 +83,8 @@ def run_daily(config: WikiBricksConfig, *, now: float | None = None, force: bool
         result = tick(store, config, now=current)
         if result["status"] == "error":
             raise RuntimeError(f"{result['error_category']}; see wikibricks doctor")
+        if result["status"] in ("busy", "not_due"):
+            _log(f"skip: capture is {result['status']}")
 
     def sync() -> None:
         with source_lease(store, REMOTE_LOCK_NAME, ttl_seconds=600) as acquired:

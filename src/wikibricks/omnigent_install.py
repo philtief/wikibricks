@@ -91,11 +91,15 @@ def _configure_cli_mcp(
     add_command: list[str],
     remove_command: list[str],
     get_command: list[str],
+    mcp_command: str,
     run: Callable[..., Any],
     harness: str,
 ) -> None:
     existing = run(get_command, capture_output=True, text=True, check=False)
     if existing.returncode == 0:
+        # Replacing the entry would drop settings the user added, such as a timeout.
+        if mcp_command in existing.stdout.split():
+            return
         _checked(run, remove_command, f"replace the {harness} WikiBricks MCP server")
     _checked(run, add_command, f"configure the {harness} WikiBricks MCP server")
 
@@ -410,6 +414,7 @@ def install_integrations(
             get_command=[codex, "mcp", "get", _MCP_NAME],
             remove_command=[codex, "mcp", "remove", _MCP_NAME],
             add_command=[codex, "mcp", "add", _MCP_NAME, "--", mcp_command],
+            mcp_command=mcp_command,
             run=run,
             harness="Codex",
         )
@@ -432,6 +437,7 @@ def install_integrations(
                 "--",
                 mcp_command,
             ],
+            mcp_command=mcp_command,
             run=run,
             harness="Claude",
         )

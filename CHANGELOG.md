@@ -22,6 +22,8 @@
 - Unknown configuration keys are ignored with a warning. From this version on, a
   key added by a later release does not stop a server that has not restarted.
 - Added `wikibricks --version`.
+- `wikibricks install` keeps an existing Codex or Claude Code entry that already
+  points to the installed server, with settings such as `startup_timeout_sec`.
 - `wikibricks curate` compiles its link patterns once per page instead of once
   per pair of pages.
 - The local store is SQLite only. A PostgreSQL `database.url` or

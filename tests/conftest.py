@@ -17,6 +17,13 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from wikibricks.postgres_store import PostgresStore
 
 
+@pytest.fixture(autouse=True)
+def _empty_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the developer's own config and store out of every test."""
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+    monkeypatch.delenv("WIKIBRICKS_CONFIG", raising=False)
+
+
 def _free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
