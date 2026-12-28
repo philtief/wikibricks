@@ -161,6 +161,50 @@ def test_remote_cycle_applies_exact_base_and_keeps_divergent_local_edit(
     assert str(second_run) in second["kept_local_runs"]
 
 
+def test_stale_group_that_needs_review_keeps_the_local_page(tmp_path: Path):
+    from wikibricks.automation import apply_pending_runs
+    from wikibricks.curation import plan_run, store_manifest
+
+    store = SQLiteStore(tmp_path / "memory.db")
+    store.migrate()
+    for name in ("stale", "current"):
+        store.write_page(f"topics/{name}", name, {"summary": name, "body": "base"})
+    patches = []
+    for name in ("stale", "current"):
+        state = store.current_page_state(f"topics/{name}")
+        patches.append(
+            create_patch(
+                operation="update_page",
+                path=f"topics/{name}",
+                base_version_id=state["version_id"],
+                base_content_hash=state["content_hash"],
+                proposal=_proposal(name, "proposed remotely"),
+                evidence_ids=["session:automation"],
+                reason="Needs a decision.",
+                risk_class="medium",
+            )
+        )
+    manifest = build_manifest(
+        replica_id=get_or_create_replica_id(store), input_watermark=1, patches=patches
+    )
+    store_manifest(store, manifest)
+    # The page moves on before anyone reviews the proposal, so it can no longer be approved.
+    store.write_page("topics/stale", "stale", {"summary": "stale", "body": "newer local edit"})
+
+    planned = plan_run(store, UUID(manifest["run_id"]))
+    first = apply_pending_runs(store, policy="safe")
+    second = apply_pending_runs(store, policy="safe")
+
+    assert planned["counts"] == {"conflict": 1, "review_required": 1}
+    assert first["applications"][0]["counts"] == {"conflict": 1, "review_required": 1}
+    assert first["kept_local_runs"] == [manifest["run_id"]]
+    # Only the proposal that can still be approved keeps waiting.
+    assert second["applications"][0]["counts"] == {"already_processed": 1, "review_required": 1}
+    assert list_conflicts(store) == []
+    assert store.read_page("topics/stale")["content"]["body"] == "newer local edit"
+    assert store.read_page("topics/current")["content"]["body"] == "base"
+
+
 def test_remote_failure_is_rate_limited_and_does_not_skip_local_maintenance(
     postgres_url: str,
     tmp_path: Path,

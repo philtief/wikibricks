@@ -2,6 +2,12 @@
 
 ## 0.19.0 - 2026-12-21
 
+- Sync failures are visible: `wikibricks sync lakebase` records every outcome,
+  so `wikibricks doctor` reports an expired login or an unreachable archive even
+  when the profile and project come from command-line flags.
+- Stale review groups close on their own: a medium or high risk proposal whose
+  page has changed since can no longer be approved, so the next sync records
+  `keep_local` instead of listing it for review forever.
 - Project identity and scoped recall: added immutable schema migrations
   (`0005_projects.sql` for SQLite and `0008_projects.sql` for PostgreSQL) with a
   shared project resolver across workspace roots, Omnigent project metadata,

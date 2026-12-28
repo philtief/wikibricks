@@ -443,28 +443,29 @@ def apply_run(
         patches = patches_for_run(conn, run_id)
     results = []
     for group_id, items in grouped(patches):
-        if policy == "safe" and any(
+        needs_review = policy == "safe" and any(
             item["risk_class"] != "low" for item in items
-        ):
-            results.append(
-                {
-                    "group_id": str(group_id),
-                    "status": "review_required",
-                }
-            )
-            continue
+        )
         with _write_connection(store) as conn:
-            status, details = _apply_group(
-                store,
-                conn,
-                run_id,
-                group_id,
-                items,
-                force=False,
-                failpoint=trigger,
-                created_by=created_by,
-            )
-            mark_run_applied(conn, run_id)
+            # A stale group can no longer be approved, so only a current one waits for review.
+            if (
+                needs_review
+                and not receipt_count(conn, items)
+                and not preflight_group(conn, items, lock=True)[1]
+            ):
+                status, details = "review_required", []
+            else:
+                status, details = _apply_group(
+                    store,
+                    conn,
+                    run_id,
+                    group_id,
+                    items,
+                    force=False,
+                    failpoint=trigger,
+                    created_by=created_by,
+                )
+                mark_run_applied(conn, run_id)
         results.append(
             {
                 "group_id": str(group_id),

@@ -250,11 +250,6 @@ def plan_run(
             elif processed:
                 status = "conflict"
                 details = [{"reason": "patch group has partial receipts"}]
-            elif policy == "safe" and any(
-                item["risk_class"] != "low" for item in items
-            ):
-                status = "review_required"
-                details = []
             else:
                 patch_statuses, details = preflight_group(
                     conn,
@@ -263,6 +258,10 @@ def plan_run(
                 )
                 if details:
                     status = "conflict"
+                elif policy == "safe" and any(
+                    item["risk_class"] != "low" for item in items
+                ):
+                    status = "review_required"
                 elif all(
                     value == "already_applied"
                     for value in patch_statuses
