@@ -230,12 +230,15 @@ The weekly remote job reads the archive in batches, with bounded policy values
 from `src/wikibricks_remote/resources/remote-policy.yml`. A batch holds user
 and assistant messages, each cut to `max_event_chars`, and the newest version of
 each changed page. Tool calls, tool output, and lifecycle events make up most of
-the archive and are skipped. Each batch is one model call: the job validates the
+the archive and are skipped, and text that repeats an earlier message is read once. Each batch is one model call: the job validates the
 output against the proposal contract and publishes at most one immutable
 manifest. A run reads up to `max_batches_per_replica` batches per replica,
 starts no batch after `max_run_seconds`, and reports the archive sequences it
 has not reached as `pending_sequences`. A batch's model call takes about two
-minutes, so the client waits up to the model's `timeout_seconds` for an answer. A batch
+minutes, so the client waits up to the model's `timeout_seconds` for an answer.
+If a call fails or the reply is cut off, the job asks once more, then continues
+with a quarter of the batch. Each finished batch is saved, so a run that stops
+early loses at most the batch it was working on. A batch
 with no proposals records its watermark, so the next run does not analyze the
 same evidence again. Batches in one run do not see each other's proposals. When
 two of them change the same page, the second conflicts with the first on apply
@@ -273,7 +276,8 @@ work.
   archive batch by immutable event ID.
 - Remote unavailability does not affect local reads or writes.
 
-The first remote deployment should use an isolated Lakebase Autoscaling branch.
+`wikibricks setup lakebase` creates the job with an active schedule. When you
+change the job itself, deploy it to an isolated Lakebase Autoscaling branch first.
 Run the publisher against copied archive data, pull its manifest into a staging
 local database, and compare page hashes, aliases, links, search results, and
 receipts before enabling the production weekly schedule.
