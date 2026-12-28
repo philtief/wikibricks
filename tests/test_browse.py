@@ -326,7 +326,7 @@ def test_today_dashboard_projects_health_and_empty_state(tmp_path: Path):
     st_detail, detail_html = route(db, "/project/example-api", {})
     assert st_detail == 200
     assert "Verify upgrade path" in detail_html
-    assert "wikibricks resume --project example-api --continue-with codex-native --confirm" in detail_html
+    assert "wikibricks resume --project example-api</pre>" in detail_html
     assert "Show copyable offline briefing" in detail_html
     assert route(db, "/project/nonexistent-project", {})[0] == 404
 

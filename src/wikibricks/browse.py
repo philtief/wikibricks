@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -15,7 +16,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
-from wikibricks.continuation import safe_cli_command
 from wikibricks.curation.digest import undigested_pages
 from wikibricks.curation.graph_analysis import analyze_wiki_graph
 from wikibricks.curation.planning import list_pending_group_previews
@@ -805,14 +805,7 @@ def _project_detail(store: _ReadOnlyStore, project_key: str) -> tuple[int, str]:
         f"<h3>{_page_link(s['path'], s['title'])}</h3>"
         f'<p class="meta"><span class="chip">{escape(s["runtime"])}</span>'
         + ('<span class="chip">import time</span>' if s["uses_import_time_fallback"] else "")
-        + f'{_datetime_short(s["timestamp"])}</p>'
-        + (
-            f'<pre class="command">{escape(cmd)}</pre>'
-            if s["resumable"]
-            and (cmd := safe_cli_command(project_key=pkey, reopen_session_id=s["external_id"], confirm=True))
-            else ""
-        )
-        + "</article>"
+        + f'{_datetime_short(s["timestamp"])}</p></article>'
         for s in detail["sessions"]
     )
     evidence_html = (
@@ -821,19 +814,11 @@ def _project_detail(store: _ReadOnlyStore, project_key: str) -> tuple[int, str]:
         else '<p class="meta">No source sessions or meetings scoped to this project yet.</p>'
     )
 
-    # Continuation options (read-only selectable CLI commands + copyable brief; never launches anything)
-    resume_cmd = safe_cli_command(project_key=pkey, confirm=False) or f"wikibricks resume --project {pkey}"
-    cont_cmds = [resume_cmd]
-    if res.get("omnigent_project_id"):
-        for agent in ("codex-native", "claude-native", "cursor-native"):
-            cmd = safe_cli_command(project_key=pkey, continue_with=agent, confirm=True)
-            if cmd:
-                cont_cmds.append(cmd)
-    continuation_html = (
+    # A command and a brief to copy; the browser never launches anything.
+    resume_html = (
         '<div class="card">'
-        '<p class="meta">Read-only CLI commands (browser never launches agents or writes state):</p>'
-        + "".join(f'<pre class="command">{escape(cmd)}</pre>' for cmd in cont_cmds)
-        + "<details><summary>Show copyable offline briefing</summary>"
+        f'<pre class="command">wikibricks resume --project {escape(shlex.quote(pkey))}</pre>'
+        "<details><summary>Show copyable offline briefing</summary>"
         f"<pre>{escape(briefing['briefing'])}</pre></details></div>"
     )
 
@@ -851,7 +836,7 @@ def _project_detail(store: _ReadOnlyStore, project_key: str) -> tuple[int, str]:
             evidence_html,
             section_id="evidence",
         )
-        + _section("Continuation options", None, continuation_html, section_id="continue")
+        + _section("Resume", None, resume_html, section_id="continue")
     )
     return 200, _layout(res["label"] or pkey, body, active_nav="projects", pending_review=pending)
 

@@ -248,13 +248,11 @@ wikibricks handoff --project my-project --stdin <<'JSON'
 }
 JSON
 
-wikibricks resume --project my-project --offline
-wikibricks resume --project my-project --continue-with codex-native --offline
+wikibricks resume --project my-project
 ```
 
-`wikibricks resume --continue-with` and `--reopen` always print a preview first.
-Launching an optional Omnigent session requires both `--confirm` and an
-interactive confirmation at the prompt; `--json` mode never launches sessions.
+Paste the briefing into any harness, or let its agent read it through
+`wiki_search` with `mode="resume"`.
 
 Run `wikibricks doctor` (or `wikibricks doctor --json`) for a read-only offline
 health check across the database, migrations, configured clients, capture
@@ -407,7 +405,7 @@ wikibricks browse            # --port 9000 to change the port
   `Needs attention` first, alongside recent changes, runtime activity, and a
   link to `/digest` for the weekly summary.
 - `/projects` and `/project/<key>` scope handoffs, pages, sessions, meetings,
-  and copyable CLI continuation commands to one project, with an explicit
+  and a copyable resume command to one project, with an explicit
   unfiled section for unmapped sessions.
 - `/timeline` provides deterministic keyset-paginated activity across pages,
   handoffs, sessions, and meetings with project, harness, type, and UTC date

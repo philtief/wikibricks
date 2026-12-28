@@ -1163,7 +1163,7 @@ def test_single_group_review_partial_receipts_resolved_conflict_and_cli_confirma
 ):
     import json
 
-    from wikibricks import continuation
+    from wikibricks import cli
     from wikibricks.curation import ReviewPreviewError, preview_group, review_group, store_manifest
 
     local = SQLiteStore(tmp_path / "cli_review.db")
@@ -1284,7 +1284,7 @@ def test_single_group_review_partial_receipts_resolved_conflict_and_cli_confirma
     capsys.readouterr()
 
     # CLI: declined interactive confirmation makes zero writes
-    monkeypatch.setattr(continuation, "interactive_confirm", lambda _p="": False)
+    monkeypatch.setattr(cli, "interactive_confirm", lambda _p="": False)
     assert (
         cli_main(
             [
@@ -1306,7 +1306,7 @@ def test_single_group_review_partial_receipts_resolved_conflict_and_cli_confirma
     assert local.read_page("topics/a")["version"] == 1
 
     # CLI: confirmed interactive approval applies ONLY g_cli
-    monkeypatch.setattr(continuation, "interactive_confirm", lambda _p="": True)
+    monkeypatch.setattr(cli, "interactive_confirm", lambda _p="": True)
     assert (
         cli_main(
             [

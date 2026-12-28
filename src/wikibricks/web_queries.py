@@ -429,12 +429,6 @@ def project_detail_data(store: Any, project_key: str) -> dict[str, Any]:
                     "timestamp": normalize_utc_iso(row[6]),
                     "uses_import_time_fallback": bool(row[7]),
                     "omnigent_server": meta.get("omnigent_server"),
-                    "resumable": bool(
-                        row[2] == "omnigent"
-                        and meta.get("omnigent_server")
-                        and not meta.get("history_only")
-                        and not meta.get("archived")
-                    ),
                 }
                 if row[2] == "meeting-notes":
                     scoped_meetings.append(item)

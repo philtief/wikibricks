@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from wikibricks import continuation, mcp_server
+from wikibricks import cli, mcp_server
 from wikibricks.browse import route
 from wikibricks.capture import capture_local_tick
 from wikibricks.cli import main as cli_main
@@ -227,31 +227,11 @@ def test_v019_end_to_end_synthetic_journey(
     assert "Verify upgrade in Cursor" in mcp_resume["briefing"]
     assert "Other Service Secret" not in mcp_resume["briefing"]
 
-    # R02 + R03: Resume offline via CLI (including --continue-with preview without launching anything).
-    assert cli_main(["--database-path", str(db_path), "resume", "--project", "example-api", "--offline", "--json"]) == 0
+    # R02: Resume via CLI.
+    assert cli_main(["--database-path", str(db_path), "resume", "--project", "example-api", "--json"]) == 0
     cli_resume = json.loads(capsys.readouterr().out)
     assert cli_resume["project"]["project_key"] == "example-api"
     assert cli_resume["next_action"] == "Verify upgrade in Cursor"
-
-    assert (
-        cli_main(
-            [
-                "--database-path",
-                str(db_path),
-                "resume",
-                "--project",
-                "example-api",
-                "--continue-with",
-                "codex-native",
-                "--offline",
-                "--json",
-            ]
-        )
-        == 0
-    )
-    cont_preview = json.loads(capsys.readouterr().out)
-    assert cont_preview["can_launch"] is False
-    assert "Verify upgrade in Cursor" in cont_preview["briefing"]["briefing"]
 
     # R06 + R07: Open Today, project detail, timeline, and page evidence attribution.
     st_today, html_today = route(db_path, "/", {})
@@ -368,7 +348,7 @@ def test_v019_end_to_end_synthetic_journey(
     assert exc_info.value.code == "preview_changed"
 
     # Safely review sibling group g2 via CLI with interactive confirmation.
-    monkeypatch.setattr(continuation, "interactive_confirm", lambda _p="": True)
+    monkeypatch.setattr(cli, "interactive_confirm", lambda _p="": True)
     assert (
         cli_main(
             [

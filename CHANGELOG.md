@@ -30,14 +30,10 @@
   `wiki_read_full`, `wiki_index`, `wiki_write_page`, `wiki_promote_answer`),
   extending `wiki_search` with optional `project` and `mode="resume"` and
   `wiki_write_page` with `expected_version`, `source_paths`, and `harness`.
-- Standalone Cursor support and preview-first continuation: `wikibricks install`
-  detects standalone Cursor (`~/.cursor/mcp.json` and
-  `~/.cursor/skills/wikibricks-memory/SKILL.md`), preserves unrelated or
-  malformed entries, and distinguishes standalone `cursor` from Omnigent's
-  `cursor-native`. Added `wikibricks resume --continue-with` and `--reopen`
-  with mandatory preview before any launch, requiring both `--confirm` and an
-  interactive confirmation to launch (with `--json` mode never launching),
-  stdin briefing delivery, and copyable offline fallbacks.
+- Standalone Cursor support: `wikibricks install` detects standalone Cursor
+  (`~/.cursor/mcp.json` and `~/.cursor/skills/wikibricks-memory/SKILL.md`),
+  preserves unrelated or malformed entries, and distinguishes standalone
+  `cursor` from Omnigent's `cursor-native`.
 - Opt-in bounded incremental capture: added disabled-by-default `capture.local`
   and `capture.omnigent_server` configuration with per-source SQLite leases,
   bounded list pagination, overlap deduplication, cursor preservation, backoff
