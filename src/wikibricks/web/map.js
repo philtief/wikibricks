@@ -227,7 +227,9 @@
     }
 
     // Names: placed by importance; a name that would cover another one waits for a closer look.
-    const taken = [], marks = [];
+    const edge = canvas.getBoundingClientRect(), marks = [];
+    const taken = [...foot.children].map((part) => part.getBoundingClientRect()).filter((box) => box.width)
+      .map((box) => [box.left - edge.left, box.top - edge.top, box.right - edge.left, box.bottom - edge.top]); // the key and the buttons
     pages.forEach((page, i) => {
       const [x, y] = toScreen(page), r = dot(page) + 1;
       if (shown(x, y)) marks.push({ i, group: page.group, main: i === selected || near.has(i), box: [x - r, y - r, x + r, y + r] });
@@ -277,8 +279,10 @@
       const under = (lines) => middle + r + height * lines.length;
       const alone = (y) => groups.every((other) => { const [ox, oy] = toScreen(other); return other === group || Math.hypot(ox - x, oy - y) > other.r * 1.1 * view.k + 24; });
       const spots = names.flatMap((lines) => [[lines, middle - r - 5], ...(alone(under(lines)) ? [[lines, under(lines)]] : [])]);
-      for (const [lines, y] of spots) {
-        if (y > 12 && y < h - foot.offsetHeight - 14 && name(lines, x, y, `italic 400 ${height}px "Source Serif 4",serif`, colour["group-name"], colour.ground, { centred: true, avoid })) break;
+      // The largest groups always get a name, even if it has to cover a small dot next door.
+      const tries = [avoid, ...(index < 5 ? [[]] : [])].flatMap((dots) => spots.map((spot) => [...spot, dots]));
+      for (const [lines, y, dots] of tries) {
+        if (y > 12 && y < h - foot.offsetHeight - 14 && name(lines, x, y, `italic 400 ${height}px "Source Serif 4",serif`, colour["group-name"], colour.ground, { centred: true, avoid: dots })) break;
       }
     }
     for (const i of near) label(i, false, false);

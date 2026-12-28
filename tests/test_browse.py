@@ -552,6 +552,8 @@ def _work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SQLiteStore:
         ("Fix the importer", noon, "/w/shop"),
         ("Plan <b>launch</b>", noon - timedelta(days=1), "/w/shop"),
         ("Old plan", noon - timedelta(days=400), "/w/shop"),
+        ("First draft", noon - timedelta(days=60), "/w/paused"),
+        ("Second draft", noon - timedelta(days=61), "/w/paused"),
         ("\x7f\x7f\x7f", noon - timedelta(days=400), "/w/keys"),
     ]
     for number, (title, at, workspace) in enumerate(seeds):
@@ -598,6 +600,8 @@ def test_today_projects_and_timeline_show_work_by_what_and_when(tmp_path: Path, 
 
     projects_html = route(db, "/projects", {})[1]
     assert f"since={monday(today)}&amp;until={monday(today) + timedelta(days=6)}" in projects_html
+    active, quiet = projects_html.split("<summary>1 quiet project</summary>")  # folded away
+    assert "Fix the importer" in active and "First draft" not in active and "First draft" in quiet
 
     week = route(db, "/timeline", {})[1]
     assert week.count(">triage</a>") == 1 and "5 sessions" in week

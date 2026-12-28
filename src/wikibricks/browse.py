@@ -554,7 +554,7 @@ def _projects(store: _ReadOnlyStore) -> str:
     weeks, width = _weeks(), _CHART_WEEKS * 20
     weekly = {key: count_by(items, monday) for key, items in by_project.items()}
     most = max((count for counts in weekly.values() for count in counts.values()), default=1)
-    small, rows = [], {"Active in the last two weeks": [], "Quiet": []}
+    small, active, quiet = [], [], []
     for key, items in by_project.items():
         work = distinct(items)
         if len(work) < 2 or items[0].at.date() < weeks[0]:
@@ -574,26 +574,21 @@ def _projects(store: _ReadOnlyStore) -> str:
             if week in counts
         )
         alive = (date.today() - items[0].at.date()).days < 14
-        rows["Active in the last two weeks" if alive else "Quiet"].append(
+        (active if alive else quiet).append(
             f"<tr><th scope=\"row\">{_project_link(key, short_title(items[0].label or key))}</th>"
             f'<td class="lane"><svg viewBox="0 0 {width} 26" role="group" aria-label="Weeks with work">'
             f'<line x1="0" x2="{width}" y1="13" y2="13"/>{dots}</svg></td>'
             f"<td>{_page_link(items[0].path, _cut(items[0].title, 52))}"
             f'<span class="meta"> {escape(_when(items[0].at))}</span></td></tr>'
         )
-    chart = "".join(
-        f'<tbody><tr class="group"><th scope="rowgroup" colspan="3">{name} <span class="count">{len(found)}</span></th>'
-        f"</tr>{''.join(found)}</tbody>"
-        for name, found in rows.items()
-        if found
-    )
-    chart_html = (
-        '<div class="table"><table class="lanes"><thead><tr><th>Project</th>'
-        f'<th class="lane"><svg viewBox="0 0 {width} 18" aria-hidden="true">{_months(weeks, 20)}</svg></th>'
-        f"<th>Last worked on</th></tr></thead>{chart}</table></div>"
-        if chart
-        else "<p>No project with more than one piece of work in the last six months.</p>"
-    )
+
+    def chart(rows: list[str]) -> str:
+        return (
+            '<div class="table"><table class="lanes"><thead><tr><th>Project</th>'
+            f'<th class="lane"><svg viewBox="0 0 {width} 18" aria-hidden="true">{_months(weeks, 20)}</svg></th>'
+            f"<th>Last worked on</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
+        )
+
     small_html = "".join(
         f"<li>{_project_link(item.project or '', short_title(item.label or ''))} "
         f'<span class="meta">{escape(_when(item.at))}</span></li>'
@@ -602,7 +597,14 @@ def _projects(store: _ReadOnlyStore) -> str:
     body = (
         "<h1>Projects</h1><p>Each dot is a week with work in it, and a larger dot means more of it. "
         "Click one to see what you did.</p>"
-        + chart_html
+        + f'<h2>Active in the last two weeks <span class="count">{len(active)}</span></h2>'
+        + (chart(active) if active else "<p>No project with more than one piece of work in this time.</p>")
+        + (
+            f"<details><summary>{len(quiet)} quiet project{'' if len(quiet) == 1 else 's'}</summary>"
+            f"{chart(quiet)}</details>"
+            if quiet
+            else ""
+        )
         + (
             f"<details><summary>{len(small)} small or older projects</summary>"
             f'<ul class="columns">{small_html}</ul></details>'

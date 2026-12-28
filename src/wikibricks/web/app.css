@@ -161,7 +161,6 @@ ul.callout{list-style:none}
 .lanes tbody th{font-weight:600;border-color:var(--rule)}
 .lanes tbody th a{color:var(--ink);text-decoration:none}
 .lanes tbody th a:hover{text-decoration:underline}
-.lanes .group th{padding:1.6rem 0 .5rem;font-size:1.15rem;border-color:var(--line)}
 .lane svg,.calendar{display:block;width:100%;height:auto;overflow:visible}
 .lane line{stroke:var(--line);stroke-width:1}
 .lane circle,.calendar circle{fill:var(--session)}
