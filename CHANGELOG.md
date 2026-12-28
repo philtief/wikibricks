@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.19.0 - 2026-12-21
+## 0.19.0 - 2026-12-28
 
 - Sync failures are visible: `wikibricks sync lakebase` records every outcome,
   so `wikibricks doctor` reports an expired login or an unreachable archive even
