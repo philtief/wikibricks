@@ -32,6 +32,8 @@ sync:
   branch: production
   endpoint: primary
   database: wikibricks
+  workspace_url: null
+  job_id: null
 capture:
   interval_seconds: 300
   max_exports_per_tick: 20

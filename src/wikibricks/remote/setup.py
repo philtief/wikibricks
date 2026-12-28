@@ -102,7 +102,7 @@ def job_settings(
     }
 
 
-def update_sync_config(path: Path, values: dict[str, str]) -> bool:
+def update_sync_config(path: Path, values: dict[str, Any]) -> bool:
     """Set keys in the sync block of config.yml and keep every other line and comment."""
     text = path.read_text(encoding="utf-8") if path.exists() else "version: 1\n"
     current = (yaml.safe_load(text) or {}).get("sync") or {}
@@ -168,6 +168,16 @@ def _ensure_database(maintenance_url: str, database: str) -> bool:
     return True
 
 
+def find_job(workspace: Any) -> Any | None:
+    """Return the weekly job this user owns, whether setup or the bundle created it."""
+    user = workspace.current_user.me().user_name
+    for name in _JOB_NAMES:
+        for job in workspace.jobs.list(name=name):
+            if job.creator_user_name == user:
+                return job
+    return None
+
+
 def _deploy_job(workspace: Any, target: LakebaseTarget, *, model_endpoint: str, embedding_endpoint: str) -> int:
     from databricks.sdk.service.jobs import JobSettings
     from databricks.sdk.service.workspace import ImportFormat
@@ -186,12 +196,11 @@ def _deploy_job(workspace: Any, target: LakebaseTarget, *, model_endpoint: str, 
             embedding_endpoint=embedding_endpoint,
         )
     )
-    for job_name in _JOB_NAMES:
-        for job in workspace.jobs.list(name=job_name):
-            if job.creator_user_name == user:
-                settings.name = job_name
-                workspace.jobs.reset(job.job_id, settings)
-                return job.job_id
+    job = find_job(workspace)
+    if job is not None:
+        settings.name = job.settings.name
+        workspace.jobs.reset(job.job_id, settings)
+        return job.job_id
     return workspace.jobs.create(
         **{field: getattr(settings, field) for field in settings.__dataclass_fields__ if getattr(settings, field)}
     ).job_id
@@ -229,6 +238,8 @@ def setup_lakebase(
         "branch": target.branch,
         "endpoint": target.endpoint,
         "database": target.database,
+        "workspace_url": workspace.config.host,
+        "job_id": job_id,
     }
     return {
         "project": {"id": target.project, "created": created_project},

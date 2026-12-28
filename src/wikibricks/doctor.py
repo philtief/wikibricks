@@ -21,6 +21,7 @@ from wikibricks.capture import (
     SCHEDULER_STATE_KEY,
 )
 from wikibricks.config import WikiBricksConfig, load_config
+from wikibricks.remote.status import job_url
 from wikibricks.storage.targets import POSTGRES_NOT_LOCAL, is_postgres_target
 
 StatusCode = Literal["ok", "warning", "error", "unknown", "disabled"]
@@ -570,16 +571,26 @@ def _summarize_capture_source(
     }
 
 
-def _summarize_remote_job(state: Mapping[str, Any]) -> dict[str, Any]:
+def _summarize_remote_job(state: Mapping[str, Any], config: WikiBricksConfig) -> dict[str, Any]:
     """Describe the weekly Databricks job as the last sync saw it in the archive."""
     last_batch_at = state.get("last_batch_at")
     pending = int(state.get("pending_messages") or 0)
+    url = job_url(config)
     remedy = None
     if pending and last_batch_at is None:
         remedy = "The weekly Databricks job has not finished a batch yet; run `wikibricks setup lakebase`."
     elif pending and time.time() - datetime.fromisoformat(last_batch_at).timestamp() > _REMOTE_JOB_OVERDUE_SECONDS:
         remedy = f"The weekly Databricks job last finished a batch on {last_batch_at[:10]}; open its latest run."
-    return {"last_batch_at": last_batch_at, "pending_messages": pending, "remedy": remedy}
+        if url:
+            remedy = f"{remedy[:-1]}: {url}"
+    return {
+        "set_up": bool(config.sync_profile),
+        "url": url,
+        "last_batch_at": last_batch_at,
+        "pending_messages": pending,
+        "counted_at": state.get("counted_at"),
+        "remedy": remedy,
+    }
 
 
 def _summarize_sync_section(
@@ -617,7 +628,7 @@ def _summarize_sync_section(
         status = "unknown"
         remedy = "Configured remote sync has not recorded a completed run yet."
 
-    remote_job = _summarize_remote_job(sync_state.get("remote:maintenance") or {})
+    remote_job = _summarize_remote_job(sync_state.get("remote:maintenance") or {}, config)
     if status in ("ok", "warning") and remote_job["remedy"]:
         status, remedy = "warning", remote_job["remedy"]
 

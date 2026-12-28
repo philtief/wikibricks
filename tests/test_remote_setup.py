@@ -7,11 +7,17 @@ import pytest
 import yaml
 from databricks.sdk.errors import NotFound
 
+from wikibricks.config import load_config
 from wikibricks.remote import setup
 from wikibricks.remote.lakebase import LakebaseTarget
+from wikibricks.remote.status import job_url
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = LakebaseTarget("memory", "production", "primary", "wikibricks", "p")
+
+
+def _job(job_id, name, owner):
+    return SimpleNamespace(job_id=job_id, settings=SimpleNamespace(name=name), creator_user_name=owner)
 
 
 class FakeWorkspace:
@@ -30,7 +36,7 @@ class FakeWorkspace:
             upload=lambda path, content, *, format, overwrite: self.uploads.update({path: content}),
         )
         self.jobs = SimpleNamespace(
-            list=lambda name: [job for job in self.job_list if job.name == name],
+            list=lambda name: [job for job in self.job_list if job.settings.name == name],
             reset=lambda job_id, settings: self.resets.append((job_id, settings)),
             create=self._create_job,
         )
@@ -50,7 +56,7 @@ class FakeWorkspace:
 
     def _create_job(self, **settings):
         self.job_list.append(
-            SimpleNamespace(job_id=7, name=settings["name"], creator_user_name="me@example.test")
+            _job(7, settings["name"], "me@example.test")
         )
         return SimpleNamespace(job_id=7)
 
@@ -77,7 +83,10 @@ def test_setup_creates_everything_once_and_updates_it_on_the_next_run(tmp_path, 
     assert not second["project"]["created"] and not second["config"]["updated"]
     assert first["job"] == second["job"]
     assert [job_id for job_id, _ in workspace.resets] == [7]
-    assert yaml.safe_load((tmp_path / "config.yml").read_text())["sync"]["project"] == "memory"
+    # The app finds the job through these two values, for whoever ran setup in whatever workspace.
+    config = load_config(tmp_path / "config.yml", home=tmp_path, environ={})
+    assert (config.sync_project, config.sync_workspace_url, config.sync_job_id) == ("memory", "https://example.test", 7)
+    assert job_url(config) == first["job"]["url"]
 
 
 def test_setup_adopts_the_job_a_bundle_deployed_and_ignores_other_people(tmp_path, monkeypatch):
@@ -85,8 +94,8 @@ def test_setup_adopts_the_job_a_bundle_deployed_and_ignores_other_people(tmp_pat
     workspace = FakeWorkspace(
         projects=["projects/memory"],
         jobs=[
-            SimpleNamespace(job_id=1, name=setup.JOB_NAME, creator_user_name="you@example.test"),
-            SimpleNamespace(job_id=2, name=name, creator_user_name="me@example.test"),
+            _job(1, setup.JOB_NAME, "you@example.test"),
+            _job(2, name, "me@example.test"),
         ],
     )
 

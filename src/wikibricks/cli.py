@@ -405,9 +405,9 @@ def _command_setup_lakebase(args: argparse.Namespace) -> int:
     if not (find_spec("databricks") and find_spec("psycopg")):
         raise SystemExit("wikibricks setup lakebase needs the lakebase extra: install wikibricks[lakebase]")
 
-    from wikibricks.automation import record_remote_sync
+    from wikibricks.automation import REMOTE_JOB_CURSOR, record_remote_sync
     from wikibricks.config import load_config
-    from wikibricks.remote.lakebase import LakebaseTarget, sync_to_archive
+    from wikibricks.remote.lakebase import LakebaseTarget, curation_backlog, sync_to_archive
     from wikibricks.remote.setup import setup_lakebase
 
     target = LakebaseTarget(args.project, args.branch, args.endpoint, args.database, args.profile)
@@ -425,6 +425,7 @@ def _command_setup_lakebase(args: argparse.Namespace) -> int:
         result["sync"] = sync_to_archive(
             local, target.fresh_database_url(), limit=config.sync_batch_size, drain=True, max_batches=1000
         )
+        local.set_sync_cursor(REMOTE_JOB_CURSOR, curation_backlog(target.fresh_database_url()))
     _print_json(result)
     return 0
 

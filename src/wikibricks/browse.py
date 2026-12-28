@@ -24,11 +24,13 @@ from wikibricks.activity import (
     pages_changed,
     sessions_as_work,
 )
+from wikibricks.config import WikiBricksConfig, load_config
 from wikibricks.curation.digest import undigested_pages
 from wikibricks.curation.planning import list_pending_group_previews
 from wikibricks.doctor import build_doctor_report
 from wikibricks.map_data import map_data, short_title
 from wikibricks.projects import build_project_catalog
+from wikibricks.remote.status import remote_job_status
 from wikibricks.storage.sqlite_store import SQLiteStore
 from wikibricks.web_queries import (
     list_projects_summary,
@@ -48,7 +50,12 @@ _DAY_LINES = 6
 _PROJECT_LINES = 25
 _MAX_JOURNAL_DAYS = 92
 _WEB = Path(__file__).with_name("web")
-_TYPES = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".woff2": "font/woff2"}
+_TYPES = {
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".woff2": "font/woff2",
+}
 _STATIC = {
     f"/static/{file.relative_to(_WEB).as_posix()}": (file, _TYPES[file.suffix])
     for file in _WEB.rglob("*")
@@ -56,7 +63,7 @@ _STATIC = {
 }
 # Everything a page loads ships in this package; nothing comes from the internet.
 _POLICY = (
-    "default-src 'none'; style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; "
+    "default-src 'none'; style-src 'self'; script-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; "
     "form-action 'self'; base-uri 'none'"
 )
 
@@ -271,8 +278,10 @@ def _layout(
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         f"<title>{escape(title)} · WikiBricks</title>"
+        '<link rel="icon" href="/static/icon.svg" type="image/svg+xml">'
         '<link rel="stylesheet" href="/static/app.css">'
         + ('<script src="/static/map.js" defer></script>' if on_map else "")
+        + ('<script src="/static/remote.js" defer></script>' if "data-remote=" in body else "")
         + '</head><body><a class="skip-link" href="#main">Skip to content</a>'
         '<header class="bar"><a class="brand" href="/">WikiBricks</a>'
         '<form class="find" action="/search" role="search">'
@@ -417,10 +426,13 @@ def _today(store: _ReadOnlyStore, *, database_path: str | Path) -> str:
         for items in quiet[:_QUIET_PROJECTS]
     )
 
-    attention = _attention(build_doctor_report(database_path, integrity=False), review)
+    doctor = build_doctor_report(database_path, integrity=False)
+    remote = doctor["sync"]["remote_job"]["set_up"]
+    attention = _attention(doctor, review)
     body = (
         "<h1>Today</h1>"
         + (f'<ul class="callout">{attention}</ul>' if attention else "")
+        + ('<p class="meta" data-remote="/remote?line=1">Remote curation: asking Databricks…</p>' if remote else "")
         + '<div class="today">'
         + _section("Pick up where you left off", None, recent_html)
         + "<div>"
@@ -866,6 +878,84 @@ def _timeline(store: _ReadOnlyStore, query: dict[str, list[str]]) -> str:
     return _layout("Timeline", body, active_nav="timeline", pending_review=pending)
 
 
+def _duration(milliseconds: int) -> str:
+    minutes = max(1, round(milliseconds / 60000))
+    hours, rest = divmod(minutes, 60)
+    return " ".join(part for part in (f"{hours} h" if hours else "", f"{rest} min" if rest else "") if part)
+
+
+def _schedule(status: dict[str, Any]) -> str:
+    """Say a weekly cron schedule in words, and show any other one as it is."""
+    schedule, zone = status["schedule"], status.get("timezone") or ""
+    if schedule is None:
+        return "It has no schedule."
+    if schedule == "paused":
+        return "Its schedule is paused."
+    weekly = re.fullmatch(r"0 (\d+) (\d+) \? \* (\w{3})", schedule)
+    days = {f"{date(2024, 1, day):%a}".upper(): f"{date(2024, 1, day):%A}" for day in range(1, 8)}
+    if weekly and weekly[3] in days:
+        return f"It runs every {days[weekly[3]]} at {int(weekly[2]):02}:{int(weekly[1]):02} {zone}."
+    return f"Its schedule is {schedule} {zone}."
+
+
+def _run_line(run: dict[str, Any], now: datetime) -> str:
+    started = datetime.fromtimestamp(run["started_ms"] / 1000).astimezone()
+    if run["ended_ms"]:
+        took = _duration(run["ended_ms"] - run["started_ms"])
+        return f"{run['state']}, started {_when(started)}, took {took}"
+    if run["state"] == "queued":
+        return f"queued, started {_when(started)}"
+    return f"running, started {_when(started)}, {_duration(int((now - started).total_seconds() * 1000))} so far"
+
+
+def _remote(config: WikiBricksConfig, *, line_only: bool) -> str:
+    """Render what Databricks says about the job; remote.js puts it into Health and Today."""
+    if not config.sync_profile:
+        return ""
+    status = remote_job_status(config)
+    runs, now = status["runs"], datetime.now().astimezone()
+    if line_only:
+        text = status["problem"] or (f"Last run {_run_line(runs[0], now)}." if runs else "The job has not run yet.")
+        if runs and not runs[0]["ended_ms"]:
+            text = f"{_run_line(runs[0], now)}."
+        return f'Remote curation: {escape(text)} <a href="/health#remote">Details</a>'
+    link = f' <a href="{escape(status["url"])}">Open the job in Databricks</a>' if status["url"] else ""
+    if status["problem"]:
+        return f"<p>{escape(status['problem'])}{link}</p>"
+    rows = ""
+    for run in runs:
+        started = datetime.fromtimestamp(run["started_ms"] / 1000).astimezone()
+        ended = run["ended_ms"] or now.timestamp() * 1000
+        style = {"finished": "ok", "failed": "err", "timed out": "err"}.get(run["state"], "")
+        rows += (
+            f'<tr><td><a href="{escape(run["url"] or "")}">{escape(_when(started))}</a></td>'
+            f'<td><span class="chip {style}">{escape(run["state"])}</span></td>'
+            f"<td>{_duration(int(ended - run['started_ms']))}{'' if run['ended_ms'] else ' so far'}</td></tr>"
+        )
+    table = f'<div class="table"><table><tr><th>Started</th><th>Result</th><th>Time</th></tr>{rows}</table></div>'
+    return f"<p>{escape(_schedule(status))}{link}</p>" + (table if rows else "<p>The job has not run yet.</p>")
+
+
+def _remote_section(sync: dict[str, Any]) -> str:
+    """Show what this machine knows and leave a place for the answer from Databricks."""
+    job = sync["remote_job"]
+    if not job["set_up"]:
+        return (
+            '<div class="card"><p>Not set up, and local memory works without it. To archive your history and get '
+            "weekly cleanup proposals, run <code>wikibricks setup lakebase --profile PROFILE</code>.</p></div>"
+        )
+    waiting = (
+        f"{job['pending_messages']:,} messages were waiting for the job at the last sync "
+        f"({_datetime_short(job['counted_at'])})."
+        if job["counted_at"]
+        else "The next sync counts the messages that wait for the job."
+    )
+    return (
+        f'<div class="card"><p>{waiting}</p>'
+        '<div data-remote="/remote" aria-live="polite">Asking Databricks…</div></div>'
+    )
+
+
 def _health(database_path: str | Path, *, check_integrity: bool = False) -> str:
     report = build_doctor_report(database_path, integrity=check_integrity)
     pending_groups = int(report["review"]["pending_groups"])
@@ -974,6 +1064,7 @@ def _health(database_path: str | Path, *, check_integrity: bool = False) -> str:
         + _section("Clients and MCP registration", len(clients["clients"]), clients_html)
         + _section("Incremental capture", None, cap_html)
         + _section("Sync and maintenance", None, sync_html)
+        + _section("Remote curation", None, _remote_section(sync), section_id="remote")
         + _section("Review backlog", rev["pending_groups"], review_html)
         + _section("Observed activity and optional tools", None, activity_html)
     )
@@ -1440,6 +1531,8 @@ def route(database_path: str | Path, path: str, query: dict[str, list[str]]) -> 
     """Return the status and HTML for one read-only GET request."""
     if path == "/health":
         return 200, _health(database_path, check_integrity="1" in query.get("integrity", []))
+    if path == "/remote":  # a fragment for remote.js, and the only page that needs a connection
+        return 200, _remote(load_config(), line_only="line" in query)
     store = _ReadOnlyStore(database_path)
     if path in ("/", "/graph"):  # /graph was the address of the map before 0.20.0
         return 200, _map(store)

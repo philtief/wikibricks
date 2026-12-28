@@ -6,6 +6,7 @@ import hashlib
 import json
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -365,6 +366,7 @@ def curation_backlog(remote_url: str) -> dict[str, Any]:
     return {
         "last_batch_at": last_batch_at.isoformat() if last_batch_at else None,
         "pending_messages": int(pending),
+        "counted_at": datetime.now(timezone.utc).isoformat(),
     }
 
 

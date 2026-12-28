@@ -35,6 +35,8 @@ _ALLOWED = {
         "branch": None,
         "endpoint": None,
         "database": None,
+        "workspace_url": None,
+        "job_id": None,
     },
     "capture": {
         "interval_seconds": None,
@@ -81,6 +83,8 @@ class WikiBricksConfig:
     sync_branch: str
     sync_endpoint: str
     sync_database: str
+    sync_workspace_url: str | None = None
+    sync_job_id: int | None = None
     projects: Mapping[str, Mapping[str, Any]] = None  # type: ignore[assignment]
     daily_before: tuple[str, ...] = ()
     daily_after: tuple[str, ...] = ()
@@ -387,6 +391,12 @@ def load_config(
     sync_branch = _string(value["sync"]["branch"], "sync.branch")
     sync_endpoint = _string(value["sync"]["endpoint"], "sync.endpoint")
     sync_database = _string(value["sync"]["database"], "sync.database")
+    sync_workspace_url = _string(value["sync"]["workspace_url"], "sync.workspace_url", optional=True)
+    if sync_workspace_url and not sync_workspace_url.startswith("https://"):
+        raise ValueError("sync.workspace_url must start with https://")
+    sync_job_id = value["sync"]["job_id"]
+    if sync_job_id is not None:
+        sync_job_id = _integer(sync_job_id, "sync.job_id", minimum=1, maximum=2**63 - 1)
     assert sync_branch is not None
     assert sync_endpoint is not None
     assert sync_database is not None
@@ -493,6 +503,8 @@ def load_config(
         sync_branch=sync_branch,
         sync_endpoint=sync_endpoint,
         sync_database=sync_database,
+        sync_workspace_url=sync_workspace_url.rstrip("/") if sync_workspace_url else None,
+        sync_job_id=sync_job_id,
         projects=validated_projects,
         daily_before=tuple(_string_list(value["daily"]["before"], "daily.before")),
         daily_after=tuple(_string_list(value["daily"]["after"], "daily.after")),
