@@ -12,7 +12,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from wikibricks.storage.sqlite_store import SQLiteStore
 
 if TYPE_CHECKING:
-    from wikibricks.postgres_store import PostgresStore
+    pass
 
 SYNC_SCHEMA_VERSION = 2
 
@@ -90,12 +90,11 @@ def _row_dict(cursor: Any, row: tuple[Any, ...]) -> dict[str, Any]:
 
 
 def _resolve_event(
-    store: PostgresStore | SQLiteStore,
+    store: SQLiteStore,
     row: dict[str, Any],
     *,
     replica_id: UUID,
 ) -> ArchiveEvent:
-    placeholder = "?" if isinstance(store, SQLiteStore) else "%s"
     with store.connection() as conn:
         if row["entity_kind"] == "page_version":
             cursor = conn.execute(
@@ -106,7 +105,7 @@ def _resolve_event(
                 "v.chunk_index AS chunk_index, v.created_by AS created_by, "
                 "v.created_at AS created_at, v.curation_patch_id AS curation_patch_id "
                 "FROM page_versions v JOIN pages p ON p.page_id = v.page_id "
-                f"WHERE v.version_id = {placeholder}",
+                "WHERE v.version_id = ?",
                 (row["version_id"],),
             )
             payload_row = cursor.fetchone()
@@ -124,7 +123,7 @@ def _resolve_event(
                 "FROM session_event_versions v "
                 "JOIN session_events e ON e.event_id = v.event_id "
                 "JOIN sessions s ON s.session_id = e.session_id "
-                f"WHERE v.version_id = {placeholder}",
+                "WHERE v.version_id = ?",
                 (row["version_id"],),
             )
             payload_row = cursor.fetchone()
@@ -137,7 +136,7 @@ def _resolve_event(
                 "result_version_id AS result_version_id, "
                 "local_content_hash AS local_content_hash, details AS details, "
                 "applied_at AS applied_at FROM curation_receipts "
-                f"WHERE patch_id = {placeholder}",
+                "WHERE patch_id = ?",
                 (row["version_id"],),
             )
             payload_row = cursor.fetchone()
@@ -167,7 +166,7 @@ def _resolve_event(
 
 
 def build_batch(
-    store: PostgresStore | SQLiteStore,
+    store: SQLiteStore,
     *,
     limit: int = 1000,
 ) -> SyncBatch | None:
@@ -294,7 +293,7 @@ def _push_batch(batch: SyncBatch, remote_url: str) -> dict[str, Any]:
 
 
 def sync_to_archive(
-    local: PostgresStore | SQLiteStore,
+    local: SQLiteStore,
     remote_url: str,
     *,
     limit: int = 1000,
@@ -344,7 +343,7 @@ def sync_to_archive(
 
 
 def pull_curation_patches(
-    local: PostgresStore | SQLiteStore,
+    local: SQLiteStore,
     remote_url: str,
 ) -> dict[str, int]:
     """Copy immutable patch manifests into the local inbox without applying them."""

@@ -44,28 +44,17 @@ def _timestamp(conn: Any) -> str | datetime:
     return value.isoformat() if isinstance(conn, sqlite3.Connection) else value
 
 
-def get_or_create_replica_id(store: PostgresStore | SQLiteStore) -> UUID:
+def get_or_create_replica_id(store: SQLiteStore) -> UUID:
     store.migrate()
     candidate = uuid4()
-    if isinstance(store, SQLiteStore):
-        with store.connection(write=True) as conn:
-            conn.execute(
-                "INSERT INTO sync_replicas (singleton, replica_id) "
-                "VALUES (1, ?) ON CONFLICT (singleton) DO NOTHING",
-                (str(candidate),),
-            )
-            row = conn.execute(
-                "SELECT replica_id FROM sync_replicas WHERE singleton = 1"
-            ).fetchone()
-            return UUID(str(row[0]))
-    with store.connection() as conn, conn.transaction():
+    with store.connection(write=True) as conn:
         conn.execute(
             "INSERT INTO sync_replicas (singleton, replica_id) "
-            "VALUES (true, %s) ON CONFLICT (singleton) DO NOTHING",
-            (candidate,),
+            "VALUES (1, ?) ON CONFLICT (singleton) DO NOTHING",
+            (str(candidate),),
         )
         row = conn.execute(
-            "SELECT replica_id FROM sync_replicas WHERE singleton"
+            "SELECT replica_id FROM sync_replicas WHERE singleton = 1"
         ).fetchone()
         return UUID(str(row[0]))
 
@@ -137,19 +126,16 @@ def publish_manifest(
 
 
 def store_manifest(
-    store: PostgresStore | SQLiteStore,
+    store: SQLiteStore,
     manifest: dict[str, Any],
 ) -> bool:
     checked = validate_manifest(manifest)
-    if isinstance(store, SQLiteStore):
-        with store.connection(write=True) as conn:
-            return _insert_manifest(conn, checked, received=True)
-    with store.connection() as conn, conn.transaction():
+    with store.connection(write=True) as conn:
         return _insert_manifest(conn, checked, received=True)
 
 
 def pull_manifests(
-    local: PostgresStore | SQLiteStore,
+    local: SQLiteStore,
     remote: PostgresStore,
     *,
     replica_id: UUID,
@@ -177,17 +163,15 @@ def pull_manifests(
 
 
 def patches_for_run(
-    conn: Connection,
+    conn: sqlite3.Connection,
     run_id: UUID,
 ) -> list[dict[str, Any]]:
-    sqlite = isinstance(conn, sqlite3.Connection)
-    placeholder = "?" if sqlite else "%s"
     rows = conn.execute(
         "SELECT patch_id, group_id, position, operation, path, base_version_id, "
         "base_content_hash, proposed_hash, proposal, evidence_ids, reason, "
-        f"risk_class FROM curation_patches WHERE run_id = {placeholder} "
+        "risk_class FROM curation_patches WHERE run_id = ? "
         "ORDER BY group_id, position",
-        (str(run_id) if sqlite else run_id,),
+        (str(run_id),),
     ).fetchall()
     if not rows:
         raise KeyError(f"unknown curation run: {run_id}")
@@ -230,20 +214,15 @@ def patches_for_run(
 
 
 def page_state(
-    conn: Connection,
+    conn: sqlite3.Connection,
     path: str,
-    *,
-    lock: bool,
 ) -> dict[str, Any] | None:
-    sqlite = isinstance(conn, sqlite3.Connection)
-    suffix = " FOR UPDATE OF p" if lock and not sqlite else ""
-    placeholder = "?" if sqlite else "%s"
     row = conn.execute(
         "SELECT p.page_id, p.path, p.status, p.superseded_by_page_id, "
         "v.version_id, v.version, v.title, v.page_type, v.content, "
         "v.content_text, v.tags, v.source_ids, v.parent_id, v.chunk_index, "
         "v.content_hash FROM pages p JOIN page_versions v "
-        f"ON v.version_id = p.current_version_id WHERE p.path = {placeholder}" + suffix,
+        "ON v.version_id = p.current_version_id WHERE p.path = ?",
         (path,),
     ).fetchone()
     if not row:
@@ -257,14 +236,10 @@ def page_state(
         "version": row[5],
         "title": row[6],
         "page_type": row[7],
-        "content": json.loads(row[8]) if sqlite else row[8],
+        "content": json.loads(row[8]),
         "content_text": row[9],
-        "tags": json.loads(row[10]) if sqlite else list(row[10] or []),
-        "source_ids": (
-            json.loads(row[11])
-            if sqlite and row[11] is not None
-            else (list(row[11]) if row[11] is not None else None)
-        ),
+        "tags": json.loads(row[10]),
+        "source_ids": json.loads(row[11]) if row[11] is not None else None,
         "parent_id": str(row[12]) if row[12] else None,
         "chunk_index": row[13],
         "content_hash": row[14],
@@ -272,44 +247,35 @@ def page_state(
 
 
 def target_page(
-    conn: Connection,
+    conn: sqlite3.Connection,
     target_path: str,
-    *,
-    lock: bool,
 ) -> dict[str, Any] | None:
-    state = page_state(conn, target_path, lock=lock)
+    state = page_state(conn, target_path)
     return state if state and state["status"] == "active" else None
 
 
 def receipt_count(
-    conn: Connection,
+    conn: sqlite3.Connection,
     patches: list[dict[str, Any]],
 ) -> int:
-    if isinstance(conn, sqlite3.Connection):
-        ids = [patch["patch_id"] for patch in patches]
-        placeholders = ",".join("?" for _ in ids)
-        row = conn.execute(
-            f"SELECT count(*) FROM curation_receipts WHERE patch_id IN ({placeholders})",
-            ids,
-        ).fetchone()
-    else:
-        ids = [UUID(patch["patch_id"]) for patch in patches]
-        row = conn.execute(
-            "SELECT count(*) FROM curation_receipts WHERE patch_id = ANY(%s)",
-            (ids,),
-        ).fetchone()
+    ids = [patch["patch_id"] for patch in patches]
+    placeholders = ",".join("?" for _ in ids)
+    row = conn.execute(
+        f"SELECT count(*) FROM curation_receipts WHERE patch_id IN ({placeholders})",
+        ids,
+    ).fetchone()
     return int(row[0])
 
 
 def insert_receipt(
-    conn: Connection,
+    conn: sqlite3.Connection,
     run_id: UUID,
     patch: dict[str, Any],
     *,
     status: str,
     result_version_id: UUID | None,
 ) -> None:
-    local = page_state(conn, patch["path"], lock=False)
+    local = page_state(conn, patch["path"])
     local_hash = local["content_hash"] if local else None
     payload = {
         "run_id": str(run_id),
@@ -320,89 +286,46 @@ def insert_receipt(
         ),
         "local_content_hash": local_hash,
     }
-    if isinstance(conn, sqlite3.Connection):
-        timestamp = datetime.now(timezone.utc).isoformat()
-        conn.execute(
-            "INSERT INTO curation_receipts "
-            "(patch_id, run_id, status, result_version_id, local_content_hash, details, applied_at) "
-            "VALUES (?, ?, ?, ?, ?, '{}', ?) ON CONFLICT (patch_id) DO NOTHING",
-            (
-                patch["patch_id"],
-                str(run_id),
-                status,
-                str(result_version_id) if result_version_id else None,
-                local_hash,
-                timestamp,
-            ),
-        )
-        conn.execute(
-            "INSERT INTO sync_outbox "
-            "(event_id, entity_kind, entity_id, version_id, payload_hash, created_at) "
-            "VALUES (?, 'curation_receipt', ?, ?, ?, ?) "
-            "ON CONFLICT (event_id) DO NOTHING",
-            (
-                str(uuid5(NAMESPACE_URL, f"wikibricks:curation-receipt:{patch['patch_id']}")),
-                str(run_id),
-                patch["patch_id"],
-                content_hash(payload),
-                timestamp,
-            ),
-        )
-        return
-
-    from psycopg.types.json import Jsonb
-
+    timestamp = datetime.now(timezone.utc).isoformat()
     conn.execute(
         "INSERT INTO curation_receipts "
-        "(patch_id, run_id, status, result_version_id, local_content_hash, "
-        "details) VALUES (%s, %s, %s, %s, %s, %s) "
-        "ON CONFLICT (patch_id) DO NOTHING",
+        "(patch_id, run_id, status, result_version_id, local_content_hash, details, applied_at) "
+        "VALUES (?, ?, ?, ?, ?, '{}', ?) ON CONFLICT (patch_id) DO NOTHING",
         (
-            UUID(patch["patch_id"]),
-            run_id,
+            patch["patch_id"],
+            str(run_id),
             status,
-            result_version_id,
+            str(result_version_id) if result_version_id else None,
             local_hash,
-            Jsonb({}),
+            timestamp,
         ),
     )
     conn.execute(
         "INSERT INTO sync_outbox "
-        "(event_id, entity_kind, entity_id, version_id, payload_hash) "
-        "VALUES (%s, 'curation_receipt', %s, %s, %s) "
+        "(event_id, entity_kind, entity_id, version_id, payload_hash, created_at) "
+        "VALUES (?, 'curation_receipt', ?, ?, ?, ?) "
         "ON CONFLICT (event_id) DO NOTHING",
         (
-            uuid5(
-                NAMESPACE_URL,
-                f"wikibricks:curation-receipt:{patch['patch_id']}",
-            ),
-            run_id,
-            UUID(patch["patch_id"]),
+            str(uuid5(NAMESPACE_URL, f"wikibricks:curation-receipt:{patch['patch_id']}")),
+            str(run_id),
+            patch["patch_id"],
             content_hash(payload),
+            timestamp,
         ),
     )
 
 
-def mark_run_applied(conn: Connection, run_id: UUID) -> None:
-    if isinstance(conn, sqlite3.Connection):
-        conn.execute(
-            "UPDATE curation_runs SET applied_at = ? WHERE run_id = ? "
-            "AND NOT EXISTS (SELECT 1 FROM curation_patches p "
-            "LEFT JOIN curation_receipts r USING (patch_id) "
-            "WHERE p.run_id = ? AND r.patch_id IS NULL)",
-            (datetime.now(timezone.utc).isoformat(), str(run_id), str(run_id)),
-        )
-        return
+def mark_run_applied(conn: sqlite3.Connection, run_id: UUID) -> None:
     conn.execute(
-        "UPDATE curation_runs SET applied_at = now() WHERE run_id = %s "
+        "UPDATE curation_runs SET applied_at = ? WHERE run_id = ? "
         "AND NOT EXISTS (SELECT 1 FROM curation_patches p "
         "LEFT JOIN curation_receipts r USING (patch_id) "
-        "WHERE p.run_id = %s AND r.patch_id IS NULL)",
-        (run_id, run_id),
+        "WHERE p.run_id = ? AND r.patch_id IS NULL)",
+        (datetime.now(timezone.utc).isoformat(), str(run_id), str(run_id)),
     )
 
 
-def list_conflicts(store: PostgresStore | SQLiteStore) -> list[dict[str, Any]]:
+def list_conflicts(store: SQLiteStore) -> list[dict[str, Any]]:
     store.migrate()
     with store.connection() as conn:
         rows = conn.execute(
@@ -427,7 +350,7 @@ def list_conflicts(store: PostgresStore | SQLiteStore) -> list[dict[str, Any]]:
 
 
 def pending_review_runs(
-    store: PostgresStore | SQLiteStore,
+    store: SQLiteStore,
     *,
     migrate: bool = True,
 ) -> list[dict[str, Any]]:
@@ -445,14 +368,12 @@ def pending_review_runs(
     ]
 
 
-def run_metadata(conn: Connection, run_id: UUID) -> dict[str, Any]:
+def run_metadata(conn: sqlite3.Connection, run_id: UUID) -> dict[str, Any]:
     """Return read-only metadata for a curation run, raising KeyError if unknown."""
-    sqlite = isinstance(conn, sqlite3.Connection)
-    placeholder = "?" if sqlite else "%s"
     row = conn.execute(
         "SELECT run_id, manifest_hash, published_at, received_at, applied_at "
-        f"FROM curation_runs WHERE run_id = {placeholder}",
-        (str(run_id) if sqlite else run_id,),
+        "FROM curation_runs WHERE run_id = ?",
+        (str(run_id),),
     ).fetchone()
     if not row:
         raise KeyError(f"unknown curation run: {run_id}")
@@ -466,7 +387,7 @@ def run_metadata(conn: Connection, run_id: UUID) -> dict[str, Any]:
 
 
 def group_patches(
-    conn: Connection,
+    conn: sqlite3.Connection,
     run_id: UUID,
     group_id: UUID,
 ) -> list[dict[str, Any]]:
@@ -484,27 +405,19 @@ def group_patches(
 
 
 def group_receipts(
-    conn: Connection,
+    conn: sqlite3.Connection,
     patches: list[dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
     """Return existing curation receipts keyed by patch_id."""
     if not patches:
         return {}
-    if isinstance(conn, sqlite3.Connection):
-        ids = [patch["patch_id"] for patch in patches]
-        placeholders = ",".join("?" for _ in ids)
-        rows = conn.execute(
-            "SELECT patch_id, status, result_version_id, local_content_hash, applied_at "
-            f"FROM curation_receipts WHERE patch_id IN ({placeholders})",
-            ids,
-        ).fetchall()
-    else:
-        ids = [UUID(patch["patch_id"]) for patch in patches]
-        rows = conn.execute(
-            "SELECT patch_id, status, result_version_id, local_content_hash, applied_at "
-            "FROM curation_receipts WHERE patch_id = ANY(%s)",
-            (ids,),
-        ).fetchall()
+    ids = [patch["patch_id"] for patch in patches]
+    placeholders = ",".join("?" for _ in ids)
+    rows = conn.execute(
+        "SELECT patch_id, status, result_version_id, local_content_hash, applied_at "
+        f"FROM curation_receipts WHERE patch_id IN ({placeholders})",
+        ids,
+    ).fetchall()
     return {
         str(row[0]): {
             "patch_id": str(row[0]),
@@ -518,19 +431,17 @@ def group_receipts(
 
 
 def conflict_for_group(
-    conn: Connection,
+    conn: sqlite3.Connection,
     run_id: UUID,
     group_id: UUID,
 ) -> dict[str, Any] | None:
     """Return any recorded conflict row for (run_id, group_id), or None."""
-    sqlite = isinstance(conn, sqlite3.Connection)
-    placeholder = "?" if sqlite else "%s"
     row = conn.execute(
         "SELECT conflict_id, status, resolution, details, created_at, resolved_at "
-        f"FROM curation_conflicts WHERE run_id = {placeholder} AND group_id = {placeholder}",
+        "FROM curation_conflicts WHERE run_id = ? AND group_id = ?",
         (
-            str(run_id) if sqlite else run_id,
-            str(group_id) if sqlite else group_id,
+            str(run_id),
+            str(group_id),
         ),
     ).fetchone()
     if not row:

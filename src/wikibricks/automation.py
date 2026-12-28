@@ -22,7 +22,7 @@ from wikibricks.config import WikiBricksConfig, load_config
 from wikibricks.storage.sqlite_store import SQLiteStore
 
 if TYPE_CHECKING:
-    from wikibricks.postgres_store import PostgresStore
+    pass
 
 _LOGGER = logging.getLogger(__name__)
 _LOCK_NAME = "wikibricks:background-automation"
@@ -128,7 +128,7 @@ def _single_runner(store: SQLiteStore, *, now: float | None = None) -> Iterator[
         yield acquired
 
 
-def _pending_run_ids(store: PostgresStore) -> list[Any]:
+def _pending_run_ids(store: SQLiteStore) -> list[Any]:
     with store.connection() as conn:
         return [
             row[0]
@@ -141,7 +141,7 @@ def _pending_run_ids(store: PostgresStore) -> list[Any]:
 
 
 def run_remote_cycle(
-    local: PostgresStore | SQLiteStore,
+    local: SQLiteStore,
     config: WikiBricksConfig,
     *,
     remote_url_factory: Callable[[Any], str] | None = None,
@@ -188,7 +188,7 @@ def run_remote_cycle(
     }
 
 
-def apply_pending_runs(local: PostgresStore | SQLiteStore, *, policy: str) -> dict[str, Any]:
+def apply_pending_runs(local: SQLiteStore, *, policy: str) -> dict[str, Any]:
     """Apply downloaded runs; a conflicting group keeps the local page."""
     from wikibricks.curation import apply_run, resolve_conflict
 

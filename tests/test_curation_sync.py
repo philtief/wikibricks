@@ -960,7 +960,6 @@ def test_preflight_rejects_forced_update_on_superseded_page_and_allows_intragrou
         statuses, conflicts = preflight_group(
             conn,
             [update_superseded],
-            lock=False,
             force=True,
         )
     assert statuses == ["conflict"]

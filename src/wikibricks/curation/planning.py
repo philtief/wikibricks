@@ -6,7 +6,7 @@ import difflib
 import sqlite3
 from collections import Counter
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from uuid import UUID
 
 from wikibricks.curation.protocol import content_hash
@@ -21,11 +21,6 @@ from wikibricks.curation.repository import (
     target_page,
 )
 from wikibricks.storage.sqlite_store import SQLiteStore
-
-if TYPE_CHECKING:
-    from psycopg import Connection
-
-    from wikibricks.postgres_store import PostgresStore
 
 
 def grouped(
@@ -61,26 +56,24 @@ def _conflict_detail(
 
 
 def _link_exists(
-    conn: Connection,
+    conn: sqlite3.Connection,
     source: dict[str, Any],
     target: dict[str, Any],
     link_type: str,
 ) -> bool:
-    placeholder = "?" if isinstance(conn, sqlite3.Connection) else "%s"
     row = conn.execute(
         "SELECT 1 FROM links WHERE source_page_id = "
-        f"{placeholder} AND target_page_id = {placeholder} "
-        f"AND link_type = {placeholder}",
+        "? AND target_page_id = ? "
+        "AND link_type = ?",
         (source["page_id"], target["page_id"], link_type),
     ).fetchone()
     return row is not None
 
 
 def preflight_group(
-    conn: Connection,
+    conn: sqlite3.Connection,
     patches: list[dict[str, Any]],
     *,
-    lock: bool,
     force: bool = False,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     statuses = []
@@ -93,7 +86,7 @@ def preflight_group(
     created_in_group: set[str] = set()
     for patch in patches:
         operation = patch["operation"]
-        local = page_state(conn, patch["path"], lock=lock)
+        local = page_state(conn, patch["path"])
         if operation == "create_page":
             if local is None:
                 statuses.append("applicable")
@@ -115,7 +108,7 @@ def preflight_group(
             continue
         target_path = patch["proposal"].get("target_path")
         target = (
-            target_page(conn, target_path, lock=lock)
+            target_page(conn, target_path)
             if target_path
             else None
         )
@@ -143,9 +136,8 @@ def preflight_group(
                 )
             continue
         if operation == "add_alias":
-            placeholder = "?" if isinstance(conn, sqlite3.Connection) else "%s"
             alias = conn.execute(
-                f"SELECT target_page_id FROM page_aliases WHERE alias_path = {placeholder}",
+                "SELECT target_page_id FROM page_aliases WHERE alias_path = ?",
                 (patch["path"],),
             ).fetchone()
             if alias and target and str(alias[0]) == target["page_id"]:
@@ -231,7 +223,7 @@ def preflight_group(
 
 
 def plan_run(
-    store: PostgresStore | SQLiteStore,
+    store: SQLiteStore,
     run_id: UUID,
     *,
     policy: str = "safe",
@@ -254,7 +246,6 @@ def plan_run(
                 patch_statuses, details = preflight_group(
                     conn,
                     items,
-                    lock=False,
                 )
                 if details:
                     status = "conflict"
@@ -353,18 +344,17 @@ def _affected_paths(patches: list[dict[str, Any]]) -> list[str]:
 
 
 def _current_affected_states(
-    conn: Connection,
+    conn: sqlite3.Connection,
     patches: list[dict[str, Any]],
 ) -> tuple[dict[str, dict[str, Any] | None], list[dict[str, Any]]]:
     """Read current local state for every path touched by the group."""
     states_by_path: dict[str, dict[str, Any] | None] = {}
     fingerprints: list[dict[str, Any]] = []
-    placeholder = "?" if isinstance(conn, sqlite3.Connection) else "%s"
     for path in _affected_paths(patches):
-        state = page_state(conn, path, lock=False)
+        state = page_state(conn, path)
         states_by_path[path] = state
         alias_row = conn.execute(
-            f"SELECT target_page_id FROM page_aliases WHERE alias_path = {placeholder}",
+            "SELECT target_page_id FROM page_aliases WHERE alias_path = ?",
             (path,),
         ).fetchone()
         fingerprints.append(
@@ -475,7 +465,7 @@ def _patch_preview_entry(
 
 
 def preview_curation_group(
-    conn: Connection,
+    conn: sqlite3.Connection,
     run_id: UUID,
     group_id: UUID,
 ) -> dict[str, Any]:
@@ -496,7 +486,6 @@ def preview_curation_group(
     patch_statuses, preflight_conflicts = preflight_group(
         conn,
         patches,
-        lock=False,
         force=False,
     )
 
@@ -598,7 +587,7 @@ def preview_curation_group(
 
 
 def preview_group(
-    store: PostgresStore | SQLiteStore,
+    store: SQLiteStore,
     run_id: UUID,
     group_id: UUID,
 ) -> dict[str, Any]:
@@ -607,15 +596,14 @@ def preview_group(
         return preview_curation_group(conn, run_id, group_id)
 
 
-def list_pending_group_previews(conn: Connection) -> dict[str, Any]:
+def list_pending_group_previews(conn: sqlite3.Connection) -> dict[str, Any]:
     """Return all pending (run_id, group_id) previews split into ready vs stale/conflicting."""
-    if isinstance(conn, sqlite3.Connection):
-        has_tables = conn.execute(
-            "SELECT count(*) FROM sqlite_master WHERE type = 'table' "
-            "AND name IN ('curation_runs', 'curation_patches', 'curation_receipts', 'curation_conflicts')"
-        ).fetchone()
-        if not has_tables or int(has_tables[0]) < 4:
-            return {"ready": [], "stale_or_conflicting": [], "total_pending": 0}
+    has_tables = conn.execute(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' "
+        "AND name IN ('curation_runs', 'curation_patches', 'curation_receipts', 'curation_conflicts')"
+    ).fetchone()
+    if not has_tables or int(has_tables[0]) < 4:
+        return {"ready": [], "stale_or_conflicting": [], "total_pending": 0}
     rows = conn.execute(
         "SELECT DISTINCT p.run_id, p.group_id, r.published_at "
         "FROM curation_patches p "
