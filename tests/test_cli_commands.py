@@ -337,6 +337,10 @@ def test_sync_lakebase_apply_patches_applies_low_risk_and_lists_review(
         "wikibricks.remote.lakebase.pull_curation_patches",
         lambda local, url: {"received_runs": 0, "received_patches": 0},
     )
+    monkeypatch.setattr(
+        "wikibricks.remote.lakebase.curation_backlog",
+        lambda url: {"last_batch_at": "2026-12-27T04:48:00+00:00", "pending_messages": 7},
+    )
 
     arguments = ("sync", "lakebase", "--profile", "p", "--project", "m", "--apply-patches")
     assert run_cli(database, *arguments) == 0
@@ -344,6 +348,7 @@ def test_sync_lakebase_apply_patches_applies_low_risk_and_lists_review(
     assert run_cli(database, *arguments) == 0
     second = json.loads(capsys.readouterr().out)
 
+    assert store.get_sync_cursor("remote:maintenance")["pending_messages"] == 7
     assert store.read_page("topics/contoso")["title"] == "Contoso, updated remotely"
     assert store.read_page("topics/contoso-merged") is None
     assert [run["run_id"] for run in first["applied"]["runs"]] == [manifest["run_id"]]
@@ -707,3 +712,24 @@ def test_checkpoint_validation_rejects_dumps_oversize_and_links_only_pages(
     assert brief["status"] == "ok"
     assert brief["summary"] == "Clean handoff with session source"
     assert brief["next_action"] is None
+
+
+def test_setup_lakebase_runs_the_first_sync_and_records_it(tmp_path, monkeypatch, capsys):
+    database = tmp_path / "wiki.db"
+    monkeypatch.setattr("wikibricks.remote.lakebase.LakebaseTarget.fresh_database_url", lambda self: "remote")
+    calls = {}
+    monkeypatch.setattr(
+        "wikibricks.remote.setup.setup_lakebase",
+        lambda target, **options: calls.update(target=target, **options) or {"job": {"id": 7}},
+    )
+    monkeypatch.setattr(
+        "wikibricks.remote.lakebase.sync_to_archive",
+        lambda local, url, **options: {"status": "drained"},
+    )
+
+    assert run_cli(database, "setup", "lakebase", "--profile", "p") == 0
+
+    assert calls["target"].project == "wikibricks"
+    assert calls["config_path"] == Path.home() / ".wikibricks" / "config.yml"
+    assert json.loads(capsys.readouterr().out) == {"job": {"id": 7}, "sync": {"status": "drained"}}
+    assert SQLiteStore(database).get_sync_cursor("automation:lakebase-sync")["last_status"] == "ok"

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -429,3 +431,23 @@ def test_doctor_manifest_client_note_matches_count(tmp_path: Path):
     assert clients["pi"]["observed_sessions"] == 0
     assert clients["pi"]["note"].startswith("Configured via install manifest; no sessions observed yet")
     assert "activity observed" not in clients["pi"]["note"]
+
+
+def test_doctor_reports_an_overdue_weekly_remote_job(tmp_path: Path):
+    store = SQLiteStore(tmp_path / "wiki.db")
+    store.migrate()
+    config = replace(load_config(), database_path=store.database_path, sync_profile="p", sync_project="w")
+    now = time.time()
+    store.set_sync_cursor("automation:lakebase-sync", {"last_success_at": now, "last_status": "ok"})
+
+    def report(days_ago: int, pending: int) -> dict:
+        last = datetime.fromtimestamp(now - days_ago * 86400, timezone.utc).isoformat()
+        store.set_sync_cursor("remote:maintenance", {"last_batch_at": last, "pending_messages": pending})
+        return build_doctor_report(store.database_path, config=config)
+
+    assert report(2, 40)["sync"]["status"] == "ok"
+    assert report(20, 0)["sync"]["status"] == "ok"  # nothing to read, so no batch is fine
+    overdue = report(20, 40)
+    assert overdue["sync"]["status"] == "warning"
+    assert "last finished a batch" in overdue["sync"]["remedy"]
+    assert "remote_job_unread_messages=40" in render_doctor_text(overdue)

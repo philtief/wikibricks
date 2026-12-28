@@ -3,13 +3,13 @@ version: 1
 selection:
   max_replicas_per_run: 10
   # Each batch is one model call; a run reads up to this many batches per replica.
-  max_batches_per_replica: 24
+  max_batches_per_replica: 40
   max_events_per_replica: 500
   max_input_chars: 200000
   # A longer message is cut to this many characters before the model reads it.
   max_event_chars: 2000
   # No batch starts after this many seconds, leaving headroom below the job's 5400 s timeout.
-  max_run_seconds: 2700
+  max_run_seconds: 4200
   max_current_pages: 200
 
 publishing:

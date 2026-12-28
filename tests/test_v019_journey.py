@@ -234,11 +234,10 @@ def test_v019_end_to_end_synthetic_journey(
     assert cli_resume["next_action"] == "Verify upgrade in Cursor"
 
     # R06 + R07: Open Today, project detail, timeline, and page evidence attribution.
-    st_today, html_today = route(db_path, "/", {})
+    st_today, html_today = route(db_path, "/today", {})
     assert st_today == 200
-    assert html_today.index("Continue working") < html_today.index("Totals:")
+    assert "Pick up where you left off" in html_today
     assert "Verify upgrade in Cursor" in html_today
-    assert "claude-native" in html_today
 
     st_proj, html_proj = route(db_path, "/project/example-api", {})
     assert st_proj == 200
@@ -258,22 +257,10 @@ def test_v019_end_to_end_synthetic_journey(
     assert st_tl == 200
     assert "Plan backward-compatible upgrade" in html_tl
 
-    # R08: Filter focused project graph (scoped, zero cross-project bleed).
-    st_g, html_g = route(
-        db_path,
-        "/graph",
-        {
-            "project": ["example-api"],
-            "focus": ["topics/example-api"],
-            "depth": ["2"],
-            "changed_since": ["2026-12-15"],
-        },
-    )
-    assert st_g == 200
-    assert "<svg" in html_g and "</svg>" in html_g
-    graph_body = html_g.rsplit("</form>", 1)[1]
-    assert "Example API Runbook" in graph_body
-    assert "Other Service Secret" not in graph_body
+    # R08: The map lists the project's pages.
+    st_map, html_map = route(db_path, "/", {})
+    assert st_map == 200
+    assert 'data-page="topics/example-api/runbook"' in html_map
 
     # R09: Store 2-group curation run -> preview g1 -> intervening edit blocks g1 -> safely approve sibling g2!
     s_arch = store.current_page_state("topics/example-api")

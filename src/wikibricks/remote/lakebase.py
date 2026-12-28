@@ -16,6 +16,15 @@ if TYPE_CHECKING:
 
 SYNC_SCHEMA_VERSION = 2
 
+# A user or assistant message whose text no earlier archive event of the same replica holds.
+# Matches the predicate of archive_events_message_text_idx.
+FIRST_COPY_OF_MESSAGE = (
+    "e.payload->>'kind' IN ('user', 'assistant') AND NOT EXISTS (SELECT 1 FROM archive_events seen "
+    "WHERE seen.replica_id = e.replica_id AND seen.payload->>'kind' IN ('user', 'assistant') "
+    "AND md5(seen.payload->>'content') = md5(e.payload->>'content') "
+    "AND seen.local_sequence < e.local_sequence)"
+)
+
 
 @dataclass(frozen=True, slots=True)
 class ArchiveEvent:
@@ -339,6 +348,23 @@ def sync_to_archive(
         "status": "synced",
         "batch_id": batch.manifest["batch_id"],
         "acknowledged": acknowledged,
+    }
+
+
+def curation_backlog(remote_url: str) -> dict[str, Any]:
+    """Return when the weekly job last finished a batch and how many new messages wait for it."""
+    from wikibricks.postgres_store import PostgresStore
+
+    with PostgresStore(remote_url).connection() as conn:
+        last_batch_at = conn.execute("SELECT max(completed_at) FROM remote_maintenance_runs").fetchone()[0]
+        pending = conn.execute(
+            "SELECT count(*) FROM archive_events e WHERE " + FIRST_COPY_OF_MESSAGE + " "
+            "AND e.local_sequence > coalesce((SELECT max(run.input_watermark) "
+            "FROM remote_maintenance_runs run WHERE run.replica_id = e.replica_id), 0)"
+        ).fetchone()[0]
+    return {
+        "last_batch_at": last_batch_at.isoformat() if last_batch_at else None,
+        "pending_messages": int(pending),
     }
 
 

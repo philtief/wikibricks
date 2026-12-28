@@ -1212,7 +1212,7 @@ wheels = [
 
 [[package]]
 name = "wikibricks"
-version = "0.19.0"
+version = "0.20.0"
 source = { editable = "." }
 dependencies = [
     { name = "mcp" },
@@ -1235,7 +1235,7 @@ postgres-migration = [
 
 [package.metadata]
 requires-dist = [
-    { name = "databricks-sdk", marker = "extra == 'lakebase'", specifier = ">=0.44.0" },
+    { name = "databricks-sdk", marker = "extra == 'lakebase'", specifier = ">=0.85.0" },
     { name = "jsonschema", marker = "extra == 'dev'", specifier = ">=4.0" },
     { name = "mcp", specifier = ">=1.0,<2" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'lakebase'", specifier = "==3.2.13" },

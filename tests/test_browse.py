@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import threading
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 import pytest
 
+from wikibricks.activity import monday
+from wikibricks.map_data import detect_groups, map_data
 from wikibricks.models import SessionEvent, SessionRecord
 from wikibricks.storage.sqlite_store import SQLiteStore
 
@@ -72,7 +75,8 @@ def test_browse_shows_digest_search_pages_and_sessions_read_only(tmp_path: Path)
     session_path = store.list_pages("meeting-notes")[0]["path"]
     # Reads succeed while another process holds the write lock.
     with store.connection(write=True):
-        status, home = route(store.database_path, "/", {})
+        status, home = route(store.database_path, "/today", {})
+        timeline = route(store.database_path, "/timeline", {})[1]
         search = route(store.database_path, "/search", {"q": ["Contoso"]})[1]
         with_sessions = route(store.database_path, "/search", {"q": ["Contoso"], "sessions": ["1"]})[1]
         page = route(store.database_path, "/page/topics/contoso", {})[1]
@@ -81,7 +85,7 @@ def test_browse_shows_digest_search_pages_and_sessions_read_only(tmp_path: Path)
 
     assert status == 200
     assert "Contoso chose Lakebase." in home and 'href="/page/topics/contoso"' in home
-    assert "Contoso weekly sync" in home
+    assert "Contoso weekly sync" in timeline
     assert 'href="/page/topics/contoso"' in search and session_path not in search
     assert "Contoso chose Lakebase." in search and "Key points" not in search  # the card, not a snippet
     assert session_path in with_sessions
@@ -104,6 +108,18 @@ def test_browser_serves_localhost_only_with_a_strict_policy(tmp_path: Path):
         with opener.open(f"{base}/page/topics/contoso") as response:
             assert response.status == 200
             assert response.headers["Content-Security-Policy"].startswith("default-src 'none'")
+            assert "unsafe" not in response.headers["Content-Security-Policy"]
+        for path, content_type in [
+            ("/static/app.css", "text/css; charset=utf-8"),
+            ("/static/map.js", "text/javascript; charset=utf-8"),
+            ("/static/fonts/source-sans-3-latin.woff2", "font/woff2"),
+            ("/map.json", "application/json"),
+        ]:
+            with opener.open(f"{base}{path}") as response:
+                assert response.headers["Content-Type"] == content_type and response.read()
+        with pytest.raises(HTTPError) as outside:
+            opener.open(f"{base}/static/../browse.py")
+        assert outside.value.code == 404
         with pytest.raises(HTTPError) as rejected:
             opener.open(Request(f"{base}/", headers={"Host": "attacker.example"}))
         assert rejected.value.code == 403
@@ -168,8 +184,7 @@ def test_browse_page_renders_link_confidence_tiers_and_contradictions(tmp_path: 
 
     assert status_alpha == 200
     assert status_conflict == 200
-    # Header navigation includes /graph link
-    assert 'href="/graph"' in alpha_html
+    assert 'href="/?page=topics%2Falpha"' in alpha_html
     # Link type and confidence tier chips appear on outgoing and incoming links
     assert "extends" in alpha_html and "EXTRACTED" in alpha_html
     assert "cites" in alpha_html and "AMBIGUOUS" in alpha_html
@@ -178,52 +193,6 @@ def test_browse_page_renders_link_confidence_tiers_and_contradictions(tmp_path: 
     assert "callout" in alpha_html and "contradicts" in alpha_html
     assert 'href="/page/topics/conflict"' in alpha_html
     assert "callout" in conflict_html and 'href="/page/topics/alpha"' in conflict_html
-
-
-def test_browse_graph_renders_svg_hubs_bridges_clusters_and_near_duplicates(tmp_path: Path):
-    from wikibricks.browse import route
-
-    store = _graph_store(tmp_path)
-    status, html = route(store.database_path, "/graph", {})
-
-    assert status == 200
-    assert "<svg" in html and "</svg>" in html
-    assert "Graph overview" in html
-    assert "Hub pages" in html and "Alpha Hub" in html
-    assert "Bridge pages" in html and "Bridge Topic" in html
-    assert "Topic clusters" in html and "cohesion" in html
-    assert "Near-duplicate candidates" in html
-    assert 'href="/page/topics/lakebase-sync"' in html
-    assert 'href="/page/topics/lakebase-syncs"' in html
-
-
-def test_browse_graph_falls_back_to_pure_python_svg_without_graphviz(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    from wikibricks import browse
-
-    store = _graph_store(tmp_path)
-    monkeypatch.setattr(browse, "_find_dot", lambda: None)
-
-    status, html = browse.route(store.database_path, "/graph", {})
-
-    assert status == 200
-    assert "<svg" in html and "</svg>" in html
-    assert 'href="/page/topics/alpha"' in html
-    assert "Hub pages" in html and "Bridge pages" in html
-
-
-def test_browse_graph_handles_store_with_no_links(tmp_path: Path):
-    from wikibricks.browse import route
-
-    store = SQLiteStore(tmp_path / "empty.db")
-    store.migrate()
-    store.write_page("topics/solo", "Solo", {"summary": "Alone.", "body": "Alone."})
-
-    status, html = route(store.database_path, "/graph", {})
-
-    assert status == 200
-    assert "<svg" in html and "</svg>" in html
 
 
 def test_today_dashboard_projects_health_and_empty_state(tmp_path: Path):
@@ -236,10 +205,11 @@ def test_today_dashboard_projects_health_and_empty_state(tmp_path: Path):
     # 1. Empty initialized DB renders usefully without Omnigent
     empty_db = tmp_path / "empty.db"
     SQLiteStore(empty_db).migrate()
-    st_empty, html_empty = route(empty_db, "/", {})
+    st_empty, html_empty = route(empty_db, "/today", {})
     assert st_empty == 200
-    assert "No projects recorded yet" in html_empty
-    assert 'href="/digest"' in html_empty
+    assert "No sessions recorded yet" in html_empty
+    assert "Nothing recorded in these days" in route(empty_db, "/timeline", {})[1]
+    assert "No project with more than one piece of work" in route(empty_db, "/projects", {})[1]
     assert 'href="#main"' in html_empty  # keyboard skip link
 
     # 2. Populated multi-harness store
@@ -300,21 +270,14 @@ def test_today_dashboard_projects_health_and_empty_state(tmp_path: Path):
         )
     )
 
-    st_today, today_html = route(db, "/", {})
+    st_today, today_html = route(db, "/today", {})
     assert st_today == 200
-    # Continue working & Needs attention come BEFORE aggregate totals
-    assert today_html.index("Continue working") < today_html.index("Totals:")
-    assert today_html.index("Needs attention") < today_html.index("Totals:")
+    # The last pieces of work, with the last question and the saved next step
+    assert "Pick up where you left off" in today_html and "You last asked: Check schema" in today_html
+    assert today_html.count("Next step: Verify upgrade path") == 1
+    assert 'href="/project/example-api"' in today_html
     # XSS escaping on project label
     assert "&lt;unsafe&gt;" in today_html and "<unsafe>" not in today_html
-    # Direct links to project & evidence (<= 2 selections from Today)
-    assert 'href="/project/example-api#evidence"' in today_html
-    assert "Keep schema backward-compatible" in today_html
-    assert "Verify upgrade path" in today_html
-    # Distinct session counts by actual runtime (cursor vs cursor-native vs unknown)
-    assert "cursor-native" in today_html
-    assert "cursor" in today_html
-    assert "unknown" in today_html
 
     # Projects & unfiled discovery
     st_projs, projs_html = route(db, "/projects", {})
@@ -356,31 +319,25 @@ def test_today_dashboard_projects_health_and_empty_state(tmp_path: Path):
         server.server_close()
 
 
-def test_timeline_equal_timestamp_pagination_filters_and_evidence_attribution(tmp_path: Path):
+def test_page_shows_the_evidence_behind_it(tmp_path: Path):
     from wikibricks.browse import route
     from wikibricks.client import WikiClient
     from wikibricks.projects import register_project
-    from wikibricks.web_queries import query_timeline
 
     db = tmp_path / "evidence.db"
     store = SQLiteStore(db)
     store.migrate()
     register_project(store, project_key="proj-e", label="Proj E", topic_path="topics/proj-e")
-
-    # Seed 35 sessions with the EXACT SAME UTC timestamp to verify deterministic keyset pagination.
-    same_ts = "2026-12-19T12:00:00+00:00"
-    for idx in range(35):
-        store.ingest_session(
-            SessionRecord(
-                harness="codex",
-                external_id=f"eq-{idx:02d}",
-                user_id="dev",
-                started_at=same_ts,
-                updated_at=same_ts,
-                metadata={"title": f"Equal Session {idx:02d}"},
-                events=[SessionEvent("1", "user", f"Work item {idx:02d}")],
-            )
+    store.ingest_session(
+        SessionRecord(
+            harness="codex",
+            external_id="eq-00",
+            user_id="dev",
+            started_at="2026-12-19T12:00:00+00:00",
+            metadata={"title": "Equal Session 00"},
+            events=[SessionEvent("1", "user", "Work item 00")],
         )
+    )
 
     # Seed a decision page citing one available session + one pruned/missing source + one inferred link.
     store.write_page(
@@ -407,32 +364,6 @@ def test_timeline_equal_timestamp_pagination_filters_and_evidence_attribution(tm
     # Record a search query to confirm search is NEVER treated as authorship evidence.
     WikiClient(db).search("Decision Page search sentinel")
 
-    with store.connection() as conn:
-        page1 = query_timeline(conn, event_type="session", page_size=30)
-        assert len(page1["items"]) == 30
-        assert page1["has_more"] is True
-        cur = page1["next_cursor"]
-        page2 = query_timeline(
-            conn,
-            event_type="session",
-            before_ts=cur["before_ts"],
-            before_type=cur["before_type"],
-            before_id=cur["before_id"],
-            page_size=30,
-        )
-        assert len(page2["items"]) == 5
-        assert page2["has_more"] is False
-
-    ids_p1 = [item["stable_id"] for item in page1["items"]]
-    ids_p2 = [item["stable_id"] for item in page2["items"]]
-    assert len(set(ids_p1) & set(ids_p2)) == 0  # Zero repeated rows!
-    assert len(set(ids_p1) | set(ids_p2)) == 35  # Zero skipped rows!
-
-    st_tl, tl_html = route(db, "/timeline", {"type": ["session"], "harness": ["codex"]})
-    assert st_tl == 200
-    assert "Older events" in tl_html
-    assert "source time" in tl_html
-
     # Check 'How did we learn this?' evidence attribution on /page/topics/proj-e
     st_page, page_html = route(db, "/page/topics/proj-e", {})
     assert st_page == 200
@@ -445,211 +376,6 @@ def test_timeline_equal_timestamp_pagination_filters_and_evidence_attribution(tm
     assert "Related Inferred" in page_html
     assert "Decision Page search sentinel" not in page_html  # Search never treated as authorship!
     assert "Work item 00" not in page_html  # Raw transcript hidden by default!
-
-
-def test_focused_graph_bounds_40_nodes_blocks_cross_project_hub_and_preserves_scope(tmp_path: Path):
-    from wikibricks.browse import route
-    from wikibricks.projects import register_project
-    from wikibricks.web_queries import MAX_FOCUSED_GRAPH_NODES, focused_graph_data
-
-    db = tmp_path / "dense_graph.db"
-    store = SQLiteStore(db)
-    store.migrate()
-    register_project(store, project_key="proj-a", label="Project A", topic_path="topics/proj-a")
-    register_project(store, project_key="proj-b", label="Project B", topic_path="topics/proj-b")
-
-    store.write_page("topics/proj-a", "Proj A Root", {"summary": "Root A", "body": "Root A"})
-    store.write_page("topics/proj-b", "Proj B Dense Hub", {"summary": "Hub B", "body": "Hub B"})
-
-    # 55 pages inside Project A + 10 pages inside Project B
-    edges = [
-        {
-            "source_path": "topics/proj-a",
-            "target_path": "topics/proj-b",
-            "link_type": "related",
-            "origin": "manual",
-        }
-    ]
-    for idx in range(55):
-        p = f"topics/proj-a/node-{idx:02d}"
-        store.write_page(p, f"Proj A Node {idx:02d}", {"summary": f"A{idx}", "body": f"A{idx}"})
-        edges.append({"source_path": "topics/proj-a", "target_path": p, "link_type": "extends", "origin": "manual"})
-    for idx in range(10):
-        p = f"topics/proj-b/secret-{idx:02d}"
-        store.write_page(p, f"Proj B Secret {idx:02d}", {"summary": f"B{idx}", "body": f"B{idx}"})
-        edges.append({"source_path": "topics/proj-b", "target_path": p, "link_type": "extends", "origin": "manual"})
-    store.commit_edges(edges)
-
-    with store.connection() as conn:
-        data = focused_graph_data(conn, project="proj-a", focus="topics/proj-a", depth=99)
-
-    assert data["filters"]["depth"] == 2  # Clamped to 1..2
-    assert len(data["nodes"]) == MAX_FOCUSED_GRAPH_NODES == 40
-    assert data["truncated"] is True
-    assert data["omitted_count"] > 0
-    # Dense hub in Project B NEVER bypasses project scope!
-    returned_paths = {n["path"] for n in data["nodes"]}
-    assert "topics/proj-b" not in returned_paths
-    assert not any(p.startswith("topics/proj-b/") for p in returned_paths)
-
-    st, html = route(db, "/graph", {"project": ["proj-a"], "focus": ["topics/proj-a"], "depth": ["2"]})
-    assert st == 200
-    assert "Graph truncated at 40 nodes" in html
-    graph_body = html.rsplit("</form>", 1)[1]
-    assert "Proj B Dense Hub" not in graph_body
-    assert "Proj B Secret" not in graph_body
-
-    # Attempting to focus a page outside the selected project returns clean out-of-scope notice.
-    st_oos, html_oos = route(db, "/graph", {"project": ["proj-a"], "focus": ["topics/proj-b"]})
-    assert st_oos == 200
-    assert "outside project" in html_oos
-    assert "Proj B Secret" not in html_oos.rsplit("</form>", 1)[1]
-
-
-def test_focused_graph_edge_dates_freshness_renderers_parity_and_cycles(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    from wikibricks import browse
-    from wikibricks.projects import register_project
-    from wikibricks.web_queries import focused_graph_data
-
-    db = tmp_path / "dates_graph.db"
-    store = SQLiteStore(db)
-    store.migrate()
-    register_project(
-        store,
-        project_key="proj-x",
-        label="Project X",
-        topic_path="topics/proj-x",
-        workspace_root="/work/proj-x",
-    )
-
-    store.ingest_session(
-        SessionRecord(
-            harness="omnigent",
-            external_id="gx-1",
-            user_id="dev",
-            workspace="/work/proj-x",
-            started_at="2026-12-18T10:00:00+00:00",
-            updated_at="2026-12-18T10:00:00+00:00",
-            metadata={"title": "Cursor Native Session", "omnigent_harness": "cursor-native"},
-            events=[SessionEvent("1", "user", "Check graph")],
-        )
-    )
-    store.write_page(
-        "topics/proj-x",
-        "Center Decision",
-        {"summary": "Main center node", "body": "Center body"},
-        source_ids=["session:gx-1"],
-    )
-    store.write_page("topics/proj-x/old-peer", "Old Peer", {"summary": "Old", "body": "Old"})
-    store.write_page("topics/proj-x/new-peer", "New Peer", {"summary": "New", "body": "New"})
-    store.write_page("topics/proj-x/stale-peer", "Stale Peer", {"summary": "Stale", "body": "Stale"})
-    store.write_page("topics/proj-x/conflict-peer", "Conflict Peer", {"summary": "Conflict", "body": "Conflict"})
-
-    raw_edges = [
-        ("topics/proj-x", "topics/proj-x/old-peer", "extends", "manual"),
-        ("topics/proj-x", "topics/proj-x/new-peer", "cites", "manual"),
-        ("topics/proj-x", "topics/proj-x/stale-peer", "related", "local-curator"),
-        ("topics/proj-x", "topics/proj-x/conflict-peer", "contradicts", "local-curator"),
-        # Add a cycle: old-peer -> new-peer -> topics/proj-x
-        ("topics/proj-x/old-peer", "topics/proj-x/new-peer", "related", "manual"),
-        ("topics/proj-x/new-peer", "topics/proj-x", "related", "manual"),
-    ]
-    store.commit_edges(
-        [
-            {"source_path": src, "target_path": tgt, "link_type": lt, "origin": orig}
-            for src, tgt, lt, orig in raw_edges
-        ]
-    )
-
-    # Set deterministic timestamps:
-    # - old-peer edge is OLD (2026-01-10), then old-peer page is EDITED recently (2026-12-20)!
-    # - new-peer edge is genuinely NEW (2026-12-19).
-    # - stale-peer page is >90 days old (2025-01-01) and its edge date is absent (empty -> unknown).
-    with store.connection(write=True) as conn:
-        conn.execute(
-            "UPDATE links SET created_at = '2026-01-10T00:00:00+00:00' "
-            "WHERE target_page_id = (SELECT page_id FROM pages WHERE path = 'topics/proj-x/old-peer')"
-        )
-        conn.execute(
-            "UPDATE links SET created_at = '2026-12-19T10:00:00+00:00' "
-            "WHERE source_page_id = (SELECT page_id FROM pages WHERE path = 'topics/proj-x') "
-            "AND target_page_id = (SELECT page_id FROM pages WHERE path = 'topics/proj-x/new-peer')"
-        )
-        conn.execute(
-            "UPDATE links SET created_at = '' "
-            "WHERE target_page_id = (SELECT page_id FROM pages WHERE path = 'topics/proj-x/stale-peer')"
-        )
-        conn.execute(
-            "UPDATE pages SET updated_at = '2025-01-01T00:00:00+00:00' "
-            "WHERE path = 'topics/proj-x/stale-peer'"
-        )
-        conn.execute(
-            "UPDATE page_versions SET created_at = '2025-01-01T00:00:00+00:00' "
-            "WHERE page_id = (SELECT page_id FROM pages WHERE path = 'topics/proj-x/stale-peer')"
-        )
-    # Edit old-peer AFTER changed_since: must NOT turn its old edge into [NEW]!
-    store.write_page("topics/proj-x/old-peer", "Old Peer", {"summary": "Edited recently", "body": "Edited"})
-
-    with store.connection() as conn:
-        data = focused_graph_data(
-            conn,
-            project="proj-x",
-            focus="topics/proj-x",
-            depth=2,
-            changed_since="2026-12-15",
-        )
-
-    edge_map = {(e["source_path"], e["target_path"], e["link_type"]): e for e in data["edges"]}
-    old_edge = edge_map[("topics/proj-x", "topics/proj-x/old-peer", "extends")]
-    new_edge = edge_map[("topics/proj-x", "topics/proj-x/new-peer", "cites")]
-    unk_edge = edge_map[("topics/proj-x", "topics/proj-x/stale-peer", "related")]
-    conf_edge = edge_map[("topics/proj-x", "topics/proj-x/conflict-peer", "contradicts")]
-
-    assert old_edge["is_new"] is False and old_edge["date_known"] is True
-    assert new_edge["is_new"] is True and new_edge["date_known"] is True
-    assert unk_edge["is_new"] is False and unk_edge["date_known"] is False
-    assert conf_edge["confidence_tier"] == "CONTRADICTS"
-
-    node_map = {n["path"]: n for n in data["nodes"]}
-    assert node_map["topics/proj-x/stale-peer"]["freshness"] == "stale"
-    assert node_map["topics/proj-x/old-peer"]["freshness"] == "updated"
-
-    # Verify BOTH Graphviz (if installed) and fallback SVG renderers expose the exact same scoped recentering links!
-    query_params = {
-        "project": ["proj-x"],
-        "focus": ["topics/proj-x"],
-        "depth": ["2"],
-        "changed_since": ["2026-12-15"],
-    }
-    st_default, html_default = browse.route(db, "/graph", query_params)
-    monkeypatch.setattr(browse, "_find_dot", lambda: None)
-    st_fallback, html_fallback = browse.route(db, "/graph", query_params)
-
-    for st_val, html_val in ((st_default, html_default), (st_fallback, html_fallback)):
-        assert st_val == 200
-        assert "<svg" in html_val and "</svg>" in html_val
-        assert "[EXPLICIT]" in html_val
-        assert "[INFERRED]" in html_val
-        assert "[CONTRADICTS]" in html_val
-        assert "[NEW]" in html_val
-        assert "edge date unknown" in html_val
-        assert "[STALE" in html_val
-        # Recentering links preserve filters for Back/Forward navigation
-        assert "project=proj-x" in html_val
-        assert "depth=2" in html_val
-        assert "changed_since=2026-12-15" in html_val
-        assert "focus=topics%2Fproj-x%2Fold-peer" in html_val
-        # Selected-node evidence panel and accessible list present
-        assert "How did we learn this?" in html_val
-        assert "Accessible graph list" in html_val
-        assert "Cursor Native Session" in html_val
-
-    # Harness filter narrows to cursor-native evidence
-    st_h, html_h = browse.route(db, "/graph", {"project": ["proj-x"], "harness": ["cursor-native"]})
-    assert st_h == 200
-    assert "Cursor Native Session" in html_h
 
 
 def _traced_sql(monkeypatch) -> list[str]:
@@ -679,7 +405,7 @@ def test_today_and_health_skip_integrity_check_unless_requested(tmp_path: Path, 
     monkeypatch.setenv("HOME", str(tmp_path))
 
     statements = _traced_sql(monkeypatch)
-    status, today_html = route(db, "/", {})
+    status, today_html = route(db, "/today", {})
     assert status == 200
     assert not _has_integrity_sql(statements)
 
@@ -713,6 +439,174 @@ def test_today_builds_project_catalog_once(tmp_path: Path, monkeypatch):
         return real_build(*args, **kwargs)
 
     monkeypatch.setattr(projects_module, "_build_catalog", counting_build)
-    status, _html = route(db, "/", {})
+    status, _html = route(db, "/today", {})
     assert status == 200
     assert len(calls) == 1
+
+
+def test_groups_follow_the_links_and_ignore_the_order_of_pages():
+    left, right = ["a", "b", "c", "d"], ["w", "x", "y", "z"]
+    links = [(p, q) for side in (left, right) for i, p in enumerate(side) for q in side[i + 1 :]] + [("d", "w")]
+
+    groups = detect_groups([*left, *right, "alone"], links)
+
+    assert {groups[n] for n in left} == {groups["a"]}
+    assert {groups[n] for n in right} == {groups["w"]} != {groups["a"]}
+    assert groups["alone"] not in (groups["a"], groups["w"])
+
+
+def test_map_holds_pages_links_groups_and_the_sessions_behind_a_topic(tmp_path: Path):
+    from wikibricks.browse import route
+
+    store = _graph_store(tmp_path)
+    store.write_page("_meta/index", "Index", {"summary": "s", "body": "b"}, page_type="synthesis")
+    for part in ("plan", "review"):
+        store.write_page(f"topics/twin-{part}", f"Twin: {part}", {"summary": "s", "body": "b"}, page_type="concept")
+    store.ingest_session(
+        SessionRecord(
+            harness="codex",
+            external_id="s2",
+            user_id="u",
+            started_at="2026-11-01T10:00:00+00:00",
+            metadata={"title": "Filed nowhere"},
+            events=[SessionEvent("e1", "user", "Hello")],
+        )
+    )
+    session = store.ingest_session(
+        SessionRecord(
+            harness="codex",
+            external_id="s1",
+            user_id="u",
+            started_at="2026-12-01T10:00:00+00:00",
+            metadata={"title": "Alpha question"},
+            events=[SessionEvent("e1", "user", "What about alpha?")],
+        )
+    )
+    with store.connection() as conn, conn:
+        session_id, session_path = conn.execute(
+            "SELECT session_id, page_path FROM sessions WHERE title = 'Alpha question'"
+        ).fetchone()
+        conn.execute(
+            "INSERT INTO session_topics (session_id, page_path, origin, created_at) VALUES (?, ?, 'test', ?)",
+            (session_id, "topics/alpha", "2026-12-01T10:00:00+00:00"),
+        )
+        data = map_data(conn)
+
+    assert session
+    index = {page["path"]: i for i, page in enumerate(data["pages"])}
+    assert "_meta/index" not in index and session_path not in index
+    alpha = data["pages"][index["topics/alpha"]]
+    assert (alpha["title"], alpha["summary"]) == ("Alpha Hub", "Main alpha hub.")
+    assert alpha["group"] == data["pages"][index["topics/alpha-one"]]["group"]
+    assert data["pages"][index["topics/lakebase-sync"]]["group"] is None  # no links yet
+    assert "Alpha Hub" in [group["name"] for group in data["groups"]]
+    assert [index["topics/conflict"], index["topics/alpha"], "contradicts"] in data["links"]
+    labels = [page["label"] for page in data["pages"]]
+    assert {"Twin: plan", "Twin: review"} <= set(labels) and len(set(labels)) == len(labels)
+    assert [(s["title"], s["page"]) for s in data["sessions"][1:]] == [("Filed nowhere", None)]  # search still finds it
+    assert "1 of 2 sessions" in route(store.database_path, "/", {})[1]
+    assert data["sessions"][:1] == [
+        {
+            "page": index["topics/alpha"],
+            "path": session_path,
+            "title": "Alpha question",
+            "harness": "codex",
+            "date": "2026-12-01",
+        }
+    ]
+
+
+def test_map_of_an_empty_store_is_empty(tmp_path: Path):
+    store = SQLiteStore(tmp_path / "empty.db")
+    store.migrate()
+    with store.connection() as conn:
+        data = map_data(conn)
+    assert (data["pages"], data["links"], data["groups"], data["sessions"]) == ([], [], [], [])
+
+
+def test_map_page_lists_every_page_as_text_and_keeps_the_old_address(tmp_path: Path):
+    from wikibricks.browse import route
+
+    store = _graph_store(tmp_path)
+    empty = SQLiteStore(tmp_path / "empty.db")
+    empty.migrate()
+    status, html = route(store.database_path, "/", {})
+
+    assert status == 200
+    assert html.count("<details ") == html.count("</details>") > 1
+    for page in store.list_pages("topics/"):
+        assert f'href="/page/{page["path"]}" data-page="{page["path"]}"' in html
+    assert "style=" not in html and "<style" not in html  # the policy would block it
+    assert route(store.database_path, "/graph", {"focus": ["topics/alpha"]}) == (200, html)
+    assert "Nothing on the map yet" in route(empty.database_path, "/", {})[1]
+    assert "Try fewer words" in route(empty.database_path, "/search", {"q": ["nowhere"], "sessions": ["1"]})[1]
+
+
+def _work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SQLiteStore:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    store = SQLiteStore(tmp_path / "work.db")
+    store.migrate()
+    noon = datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0)
+    seeds = [
+        *[(f"triage ({at:%Y-%m-%d %H:%M})", at, "/w/ops") for at in (noon - timedelta(hours=h) for h in range(5))],
+        ("Fix the importer", noon, "/w/shop"),
+        ("Plan <b>launch</b>", noon - timedelta(days=1), "/w/shop"),
+        ("Old plan", noon - timedelta(days=400), "/w/shop"),
+        ("First draft", noon - timedelta(days=60), "/w/paused"),
+        ("Second draft", noon - timedelta(days=61), "/w/paused"),
+        ("\x7f\x7f\x7f", noon - timedelta(days=400), "/w/keys"),
+    ]
+    for number, (title, at, workspace) in enumerate(seeds):
+        store.ingest_session(
+            SessionRecord(
+                harness="codex",
+                external_id=f"s{number}",
+                user_id="u",
+                workspace=workspace,
+                started_at=at.isoformat(),
+                updated_at=at.isoformat(),
+                metadata={"title": title},
+                events=[
+                    SessionEvent("1", "user", f"question {number}"),
+                    SessionEvent("2", "user", "<task-notification>done</task-notification>"),
+                ],
+            )
+        )
+    return store
+
+
+def test_repeated_runs_of_a_job_count_as_one_piece_of_work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from wikibricks.activity import count_by, distinct, last_question, sessions_as_work
+
+    store = _work(tmp_path, monkeypatch)
+    with store.connection() as conn:
+        sessions = sessions_as_work(conn)
+        importer = next(work for work in sessions if work.title == "Fix the importer")
+        assert last_question(conn, importer.session_id) == "question 5"  # what the harness added is skipped
+
+    triage = [work for work in distinct(sessions) if work.title == "triage"]
+    assert [(work.runs, work.scheduled) for work in triage] == [(5, True)]
+    assert count_by(sessions, lambda day: day)[date.today()] == 2
+    assert any(work.title.startswith("Untitled session") for work in sessions)  # its title has no visible character
+
+
+def test_today_projects_and_timeline_show_work_by_what_and_when(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from wikibricks.browse import route
+
+    db = _work(tmp_path, monkeypatch).database_path
+    today, yesterday = date.today(), date.today() - timedelta(days=1)
+    today_html = route(db, "/today", {})[1]
+    assert "Fix the importer" in today_html and "triage" not in today_html  # nobody has to pick up a scheduled run
+
+    projects_html = route(db, "/projects", {})[1]
+    assert f"since={monday(today)}&amp;until={monday(today) + timedelta(days=6)}" in projects_html
+    active, quiet = projects_html.split("<summary>1 quiet project</summary>")  # folded away
+    assert "Fix the importer" in active and "First draft" not in active and "First draft" in quiet
+
+    week = route(db, "/timeline", {})[1]
+    assert week.count(">triage</a>") == 1 and "5 sessions" in week
+    assert "Plan &lt;b&gt;launch&lt;/b&gt;" in week and "Old plan" not in week
+    day = route(db, "/timeline", {"since": [str(yesterday)], "until": [str(yesterday)]})[1]
+    assert "launch" in day and "Fix the importer" not in day
+    for bad in ({"since": ["x"]}, {"until": ["2026-99-99"]}, {"since": [str(today)], "until": [str(yesterday)]}):
+        assert route(db, "/timeline", bad)[0] == 200

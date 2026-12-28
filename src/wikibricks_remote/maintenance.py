@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 from uuid import UUID, uuid5
 
@@ -13,6 +14,7 @@ from psycopg.types.json import Jsonb
 
 from wikibricks.curation import build_manifest, publish_manifest
 from wikibricks.postgres_store import PostgresStore
+from wikibricks.remote.lakebase import FIRST_COPY_OF_MESSAGE
 from wikibricks_remote.proposals import _canonical_json, archive_page, build_patches, drop_invalid_groups
 from wikibricks_remote.resources import (
     RemotePolicy,
@@ -74,20 +76,20 @@ def _bounded_evidence(
     """Return the next batch of messages and newest page versions, and the watermark it reaches.
 
     Tool calls, tool output, lifecycle events and receipts are most of the archive and carry
-    no curated knowledge. The batch skips them, and so does the watermark.
+    no curated knowledge. The batch skips them and repeated text, and so does the watermark.
     """
     rows = conn.execute(
         "SELECT event_id, local_sequence, entity_kind, entity_id, version_id, "
         "payload_hash, payload "
         "FROM archive_events e WHERE replica_id = %s AND local_sequence > %s "
         "AND local_sequence <= %s AND ("
-        "(entity_kind = 'session_event_version' AND payload->>'kind' = ANY(%s)) "
+        "(entity_kind = 'session_event_version' AND " + FIRST_COPY_OF_MESSAGE + ") "
         "OR (entity_kind = 'page_version' AND NOT EXISTS (SELECT 1 FROM archive_events newer "
         "WHERE newer.replica_id = e.replica_id AND newer.entity_kind = 'page_version' "
         "AND newer.payload->>'path' = e.payload->>'path' "
         "AND newer.local_sequence > e.local_sequence AND newer.local_sequence <= %s))) "
         "ORDER BY local_sequence LIMIT %s",
-        (replica_id, after, through, list(_MESSAGE_KINDS), through, policy.max_events_per_replica),
+        (replica_id, after, through, through, policy.max_events_per_replica),
     ).fetchall()
     evidence: list[dict[str, Any]] = []
     used = 0
@@ -193,7 +195,6 @@ def _record_run(
 # a page's base version, a search document) invites it to cite the wrong field.
 _UNCITABLE_EVIDENCE = frozenset({"entity_id", "version_id", "payload_hash"})
 _UNCITABLE_PAGE = frozenset({"base_version_id", "base_content_hash"})
-_MESSAGE_KINDS = ("user", "assistant")
 # A message as the model reads it: its text and where it came from.
 _MODEL_MESSAGE_FIELDS = frozenset(
     {"kind", "content", "harness", "workspace", "session_external_id", "source_created_at", "metadata"}
@@ -226,6 +227,17 @@ def _model_view(request: dict[str, Any], max_event_chars: int) -> dict[str, Any]
     return view
 
 
+_MODEL_ERRORS = (ValueError, RuntimeError, TimeoutError)
+
+
+def _propose(proposer: Proposer, view: dict[str, Any]) -> dict[str, Any]:
+    """Ask twice: the reply varies between calls, so a retry absorbs a cut-off answer."""
+    try:
+        return proposer(load_prompt(), view, load_schema())
+    except _MODEL_ERRORS:
+        return proposer(load_prompt(), view, load_schema())
+
+
 def run_maintenance(
     store: PostgresStore,
     *,
@@ -243,6 +255,7 @@ def run_maintenance(
         "no_changes": 0,
         "dropped_groups": 0,
         "batches": 0,
+        "split_batches": 0,
         "pending_sequences": 0,
         "replica_ids": [],
     }
@@ -294,6 +307,7 @@ def _run_maintenance_locked(
     result["status"] = "idle" if not candidates else "completed"
     deadline = time.monotonic() + policy.max_run_seconds
     for replica_id, previous_watermark, available_watermark in candidates:
+        batch_policy = policy
         for _ in range(policy.max_batches_per_replica):
             if time.monotonic() >= deadline:
                 break
@@ -305,7 +319,7 @@ def _run_maintenance_locked(
                     replica_id=replica_id,
                     after=previous_watermark,
                     through=available_watermark,
-                    policy=policy,
+                    policy=batch_policy,
                 )
                 pages = _current_pages(
                     conn,
@@ -359,10 +373,16 @@ def _run_maintenance_locked(
             if evidence:
                 view = _model_view(request, policy.max_event_chars)
                 try:
-                    raw_result = proposer(load_prompt(), view, load_schema())
-                except (ValueError, RuntimeError):
-                    # The reply varies between calls; one retry absorbs a cut-off answer.
-                    raw_result = proposer(load_prompt(), view, load_schema())
+                    raw_result = _propose(proposer, view)
+                except _MODEL_ERRORS:
+                    if batch_policy is not policy:
+                        if result["batches"]:
+                            break  # Finished batches are saved; the next run starts here.
+                        raise
+                    # A shorter window needs a shorter answer.
+                    batch_policy = replace(policy, max_input_chars=max(1, policy.max_input_chars // 4))
+                    result["split_batches"] += 1
+                    continue
             evidence_ids = {item["evidence_id"] for item in evidence}
             dropped = drop_invalid_groups(
                 raw_result,
@@ -408,6 +428,7 @@ def _run_maintenance_locked(
                 report=search_report,
             )
             result["batches"] += 1
+            batch_policy = policy
             result["proposals"] += len(patches)
             previous_watermark = watermark
             if watermark >= available_watermark:

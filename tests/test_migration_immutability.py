@@ -26,6 +26,9 @@ RELEASED_MIGRATIONS = {
     f"{LOCAL_MIGRATIONS}/0008_projects.sql": (
         "5d12f62a252f3f23956e25d9206f3c9d0786d8057989fea94d100c5b2aba18e3"
     ),
+    f"{LOCAL_MIGRATIONS}/0009_archive_message_text.sql": (
+        "62fb4f2535382060ef187e06c4230d6f213817a4765b6b0453b89384ae9b736e"
+    ),
     f"{SQLITE_MIGRATIONS}/0001_core.sql": "622f8257f4a8dd9d5db3419ae30f3484f77566094dd416f33f13974d3ca18e8e",
     f"{SQLITE_MIGRATIONS}/0002_sync.sql": "70e60dd7f65b11df52feb20e1a411cd88485a1d2a45de6daae74cb6781eb17cc",
     f"{SQLITE_MIGRATIONS}/0003_backfill_late_tables.sql": (

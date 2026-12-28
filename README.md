@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/philtief/wikibricks/releases/tag/v0.19.0">Release v0.19.0</a> ·
+  <a href="https://github.com/philtief/wikibricks/releases/tag/v0.20.0">Release v0.20.0</a> ·
   <a href="CHANGELOG.md">Changelog</a> ·
   <a href="#install">Install</a> ·
   <a href="#project-handoffs-and-resume">Resume</a> ·
@@ -76,7 +76,7 @@ WikiBricks requires Python 3.10 or newer. SQLite is included with Python, so
 there is no local database service to install.
 
 ```bash
-uv tool install https://github.com/philtief/wikibricks/releases/download/v0.19.0/wikibricks-0.19.0-py3-none-any.whl
+uv tool install https://github.com/philtief/wikibricks/releases/download/v0.20.0/wikibricks-0.20.0-py3-none-any.whl
 wikibricks install
 ```
 
@@ -130,7 +130,7 @@ client, run:
 
 ```bash
 claude --version
-uv tool install https://github.com/philtief/wikibricks/releases/download/v0.19.0/wikibricks-0.19.0-py3-none-any.whl
+uv tool install https://github.com/philtief/wikibricks/releases/download/v0.20.0/wikibricks-0.20.0-py3-none-any.whl
 wikibricks install
 claude mcp get wikibricks
 ```
@@ -165,7 +165,7 @@ brew tap omnigent-ai/tap
 brew install omnigent-ai/tap/omnigent
 omnigent --version
 
-uv tool install https://github.com/philtief/wikibricks/releases/download/v0.19.0/wikibricks-0.19.0-py3-none-any.whl
+uv tool install https://github.com/philtief/wikibricks/releases/download/v0.20.0/wikibricks-0.20.0-py3-none-any.whl
 wikibricks install
 ```
 
@@ -292,11 +292,10 @@ pending review), `1` on actionable errors, and `2` on invalid CLI usage.
 ### Knowledge graph and confidence (Graphify)
 
 <p align="center">
-  <img src="docs/images/knowledge-graph.svg" alt="Knowledge graph view: communities, hubs, bridges, near-duplicates, contradictions, and edge confidence" width="100%">
+  <img src="docs/images/map.png" alt="The WikiBricks map: groups of linked topics, with one topic selected and its connections in red" width="100%">
 </p>
 
-The image is an illustrative example. Run `wikibricks browse` and open `/graph`
-for your own wiki.
+The picture shows a made-up wiki. Run `wikibricks browse` to see your own.
 
 Knowledge-graph recall, edge confidence tiers, and deterministic topology
 analytics follow patterns from
@@ -430,25 +429,25 @@ only when every page in the run failed.
 wikibricks browse            # --port 9000 to change the port
 ```
 
-- The `/` Today view puts active project handoffs (`Continue working`) and
-  `Needs attention` first, alongside recent changes, runtime activity, and a
-  link to `/digest` for the weekly summary.
-- `/projects` and `/project/<key>` scope handoffs, pages, sessions, meetings,
-  and a copyable resume command to one project, with an explicit
-  unfiled section for unmapped sessions.
-- `/timeline` provides deterministic keyset-paginated activity across pages,
-  handoffs, sessions, and meetings with project, harness, type, and UTC date
-  filters.
-- `/graph` shows a global overview by default and switches to a focused,
-  40-node-bounded project graph when filtered, with link-driven recentering,
-  honest edge dates, a selected-node evidence panel, parity between Graphviz
-  and fallback SVG renderers, and an accessible list view.
+- `/` is a map of everything you know. Linked pages form groups, and the small
+  dots around a page are its sessions. Search or click a dot to see its summary,
+  its connections and its sessions, then follow them from topic to topic. Zoom in
+  for more names. The list of groups holds the same pages as text. Sessions that
+  are not filed under a page yet are not drawn, but search finds them.
+- `/today` shows where you left off: your last pieces of work with the last thing
+  you asked in each, what the wiki learned this week and which pages it linked,
+  and busy projects that have gone quiet. `/digest` has the weekly summary.
+- `/projects` draws the last 26 weeks of each project as a row of dots. Click a
+  dot to read that week. `/project/<key>` holds the handoff, pages, sessions,
+  meetings and a copyable resume command of one project.
+- `/timeline` is a calendar of dots, one for each day. Click a day to read what
+  you did, by project. Repeated runs of a scheduled job take one line.
 - `/review` separates ready curation groups from stale or conflicting proposals,
   rendering escaped unified diffs and single-group `wikibricks sync review` CLI
   commands.
 - `/health` renders the same read-only offline diagnostic report as
   `wikibricks doctor --json`.
-- Search shows a page by its summary. Sessions are hidden unless you include them.
+- Search covers pages and sessions, and shows a page by its summary.
 - A page shows its summary, any active contradiction callout, the rendered body,
   a "How did we learn this?" evidence section separating explicit citations from
   inferred associations (and preserving pruned or absent references), links in
@@ -456,7 +455,8 @@ wikibricks browse            # --port 9000 to change the port
 - A session shows its user and assistant messages; tool output opens on request.
 
 The browser opens the database read-only and never writes. It answers requests
-only for its own host name, and its pages run no scripts.
+only for its own host name. Its one script, the styles and the fonts ship with
+WikiBricks, so nothing loads from the internet.
 
 ## Optional Lakebase curation
 
@@ -464,24 +464,24 @@ Local memory does not need Lakebase. Configure it only when you want a remote
 archive and a weekly cleanup pass. Vectors are disposable remote indexes. They
 are never copied to SQLite or required by an agent harness.
 
-Reinstall WikiBricks with the Lakebase extra. Omnigent remains unchanged:
+You need a Databricks workspace and a CLI login (`databricks auth login
+--profile PROFILE`). Install WikiBricks with the Lakebase extra, then run one
+command:
 
 ```bash
-uv tool install --force "wikibricks[lakebase] @ https://github.com/philtief/wikibricks/releases/download/v0.19.0/wikibricks-0.19.0-py3-none-any.whl"
+uv tool install --force "wikibricks[lakebase] @ https://github.com/philtief/wikibricks/releases/download/v0.20.0/wikibricks-0.20.0-py3-none-any.whl"
+wikibricks setup lakebase --profile PROFILE
 ```
 
-Create `~/.wikibricks/config.yml`:
+It checks that the model endpoints answer, creates the Lakebase project and
+database if they are missing, creates the weekly job under your own user, writes
+the connection to `~/.wikibricks/config.yml`, and runs the first sync. The
+project uses 0.5 to 2 compute units and suspends after five idle minutes. You can
+run the command again: it updates what is there, including the job after an
+upgrade. `wikibricks setup lakebase --help` lists the names you can change.
 
-```yaml
-version: 1
-sync:
-  interval_hours: 168
-  profile: PROFILE
-  project: PROJECT
-  branch: production
-  endpoint: primary
-  database: wikibricks
-```
+`wikibricks doctor` shows when the job last finished a batch and how many
+messages it has not read yet. It warns when the job is overdue.
 
 The local scheduler pushes immutable versions to Lakebase and pulls published
 curation manifests. The Databricks job reads the archive and writes data-only
@@ -509,7 +509,7 @@ embedding by content hash.
 
 Lakebase Search is a beta feature and must be enabled in the Lakebase project
 settings. Enabling it restarts project compute and cannot be reversed. The
-bundle does not enable it. Without both search extensions, the job uses the
+setup does not enable it. Without both search extensions, the job uses the
 existing bounded curator and publishes the same guarded manifests. If an
 enabled embedding or search call fails, the job records no processed watermark
 and retries the evidence on its next run.
@@ -519,16 +519,14 @@ match. If the page changed locally, the local version wins and WikiBricks
 records `keep_local`. Pull and apply are idempotent, and each patch group is
 transactional. Remote errors never block local capture, recall, or writes.
 
-Every bundle target is paused by default:
+To develop the job itself, use the bundle, which deploys it paused:
 
 ```bash
 databricks bundle validate --strict -t staging --profile PROFILE
 databricks bundle deploy -t staging --profile PROFILE
 ```
 
-The deployment creates one paused weekly serverless task. Lakebase Autoscaling
-can suspend when idle, and the embedding endpoint is called only for new content
-within the policy limits in
+The embedding endpoint is called only for new content, within the policy limits in
 `src/wikibricks_remote/resources/remote-policy.yml`.
 
 The full protocol is in [`docs/curation-sync.md`](docs/curation-sync.md).

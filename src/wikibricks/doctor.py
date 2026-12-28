@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
+import time
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError
@@ -25,6 +26,7 @@ from wikibricks.storage.targets import POSTGRES_NOT_LOCAL, is_postgres_target
 StatusCode = Literal["ok", "warning", "error", "unknown", "disabled"]
 
 _EXPECTED_SQLITE_MIGRATIONS = 6
+_REMOTE_JOB_OVERDUE_SECONDS = 9 * 86400  # weekly, plus two days for the sync to notice
 _CLIENT_CONFIG_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("cursor", "json", ".cursor/mcp.json", "mcpServers"),
     ("claude", "json", ".claude.json", "mcpServers"),
@@ -568,6 +570,18 @@ def _summarize_capture_source(
     }
 
 
+def _summarize_remote_job(state: Mapping[str, Any]) -> dict[str, Any]:
+    """Describe the weekly Databricks job as the last sync saw it in the archive."""
+    last_batch_at = state.get("last_batch_at")
+    pending = int(state.get("pending_messages") or 0)
+    remedy = None
+    if pending and last_batch_at is None:
+        remedy = "The weekly Databricks job has not finished a batch yet; run `wikibricks setup lakebase`."
+    elif pending and time.time() - datetime.fromisoformat(last_batch_at).timestamp() > _REMOTE_JOB_OVERDUE_SECONDS:
+        remedy = f"The weekly Databricks job last finished a batch on {last_batch_at[:10]}; open its latest run."
+    return {"last_batch_at": last_batch_at, "pending_messages": pending, "remedy": remedy}
+
+
 def _summarize_sync_section(
     *,
     config: WikiBricksConfig,
@@ -603,6 +617,10 @@ def _summarize_sync_section(
         status = "unknown"
         remedy = "Configured remote sync has not recorded a completed run yet."
 
+    remote_job = _summarize_remote_job(sync_state.get("remote:maintenance") or {})
+    if status in ("ok", "warning") and remote_job["remedy"]:
+        status, remedy = "warning", remote_job["remedy"]
+
     return {
         "status": status,
         "configured": configured,
@@ -613,6 +631,7 @@ def _summarize_sync_section(
         "next_retry_at": next_retry,
         "last_error_category": last_error_cat,
         "remedy": remedy,
+        "remote_job": remote_job,
         "local_maintenance": {
             "status": (
                 "error"
@@ -899,7 +918,9 @@ def render_doctor_text(report: Mapping[str, Any]) -> str:
         f"[sync] {sync['status']} (configured={sync['configured']}, "
         f"pending_outbox={sync['pending_outbox']}, "
         f"last_success={sync.get('last_success_at') or 'none'}, "
-        f"local_maintenance={sync['local_maintenance']['status']})"
+        f"local_maintenance={sync['local_maintenance']['status']}, "
+        f"remote_job_last_batch={sync['remote_job']['last_batch_at'] or 'none'}, "
+        f"remote_job_unread_messages={sync['remote_job']['pending_messages']})"
     )
     if sync.get("remedy"):
         lines.append(f"  remedy: {sync['remedy']}")

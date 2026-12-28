@@ -332,46 +332,45 @@ class LakebaseHybridSearch:
             for row in rows
         ]
 
-    @staticmethod
-    def _current_page_where() -> str:
-        return (
-            "d.replica_id = %s AND d.document_kind = 'page' "
-            "AND d.local_sequence <= %s "
-            "AND d.local_sequence = (SELECT max(newer.local_sequence) "
-            "FROM remote_search_documents newer WHERE newer.replica_id = d.replica_id "
-            "AND newer.document_kind = 'page' AND newer.page_path = d.page_path "
-            "AND newer.local_sequence <= %s) "
-            "AND NOT EXISTS (SELECT 1 FROM archive_events receipt "
-            "JOIN curation_patches patch ON patch.patch_id = "
-            "(receipt.payload->>'patch_id')::uuid "
-            "WHERE receipt.replica_id = d.replica_id "
-            "AND receipt.entity_kind = 'curation_receipt' "
-            "AND receipt.local_sequence <= %s "
-            "AND receipt.payload->>'status' IN ('applied', 'merged') "
-            "AND patch.operation = 'supersede_page' AND patch.path = d.page_path) "
-        )
+    def _current_page_documents(self, replica_id: UUID, watermark: int) -> list[UUID]:
+        """Return the chunks of every current page: newest version, not superseded.
+
+        This reads the receipts in the archive, so call it once per batch.
+        """
+        with self.store.connection() as conn:
+            rows = conn.execute(
+                "WITH newest AS (SELECT page_path, max(local_sequence) AS local_sequence "
+                "FROM remote_search_documents WHERE replica_id = %s AND document_kind = 'page' "
+                "AND local_sequence <= %s GROUP BY page_path), "
+                "superseded AS (SELECT patch.path FROM archive_events receipt "
+                "JOIN curation_patches patch ON patch.patch_id = (receipt.payload->>'patch_id')::uuid "
+                "WHERE receipt.replica_id = %s AND receipt.entity_kind = 'curation_receipt' "
+                "AND receipt.local_sequence <= %s "
+                "AND receipt.payload->>'status' IN ('applied', 'merged') "
+                "AND patch.operation = 'supersede_page') "
+                "SELECT d.document_id FROM remote_search_documents d "
+                "JOIN newest USING (page_path, local_sequence) "
+                "WHERE d.replica_id = %s AND d.document_kind = 'page' "
+                "AND d.page_path NOT IN (SELECT path FROM superseded) ORDER BY d.document_id",
+                (replica_id, watermark, replica_id, watermark, replica_id),
+            ).fetchall()
+        return [row[0] for row in rows]
 
     def _vector_paths(
         self,
-        replica_id: UUID,
-        watermark: int,
+        documents: list[UUID],
         query: dict[str, Any],
         maximum: int,
     ) -> list[str]:
-        where = self._current_page_where()
         with self.store.connection() as conn:
             rows = conn.execute(
-                "SELECT d.page_path FROM remote_search_documents d WHERE "
-                + where
-                + "AND d.embedding_model = %s AND d.embedding IS NOT NULL "
+                "SELECT d.page_path FROM remote_search_documents d WHERE d.document_id = ANY(%s) "
+                "AND d.embedding_model = %s AND d.embedding IS NOT NULL "
                 "AND d.page_path IS DISTINCT FROM %s "
                 "ORDER BY d.embedding <=> %s::vector, "
                 "d.page_path, d.chunk_index LIMIT %s",
                 (
-                    replica_id,
-                    watermark,
-                    watermark,
-                    watermark,
+                    documents,
                     self.embedding_model,
                     query["page_path"],
                     json.dumps(
@@ -385,12 +384,10 @@ class LakebaseHybridSearch:
 
     def _keyword_paths(
         self,
-        replica_id: UUID,
-        watermark: int,
+        documents: list[UUID],
         query: dict[str, Any],
         maximum: int,
     ) -> list[str]:
-        where = self._current_page_where()
         score = (
             "d.content_tsv <@> to_bm25query("
             f"to_tsvector('english', %s), '{_BM25_INDEX}')"
@@ -400,17 +397,13 @@ class LakebaseHybridSearch:
                 "SELECT page_path, score FROM ("
                 "SELECT d.page_path, "
                 + score
-                + " AS score, d.chunk_index FROM remote_search_documents d WHERE "
-                + where
-                + "AND d.page_path IS DISTINCT FROM %s "
+                + " AS score, d.chunk_index FROM remote_search_documents d "
+                "WHERE d.document_id = ANY(%s) AND d.page_path IS DISTINCT FROM %s "
                 "ORDER BY score, d.page_path, d.chunk_index LIMIT %s"
                 ") ranked WHERE score < 0 ORDER BY score, page_path, chunk_index",
                 (
                     query["content_text"],
-                    replica_id,
-                    watermark,
-                    watermark,
-                    watermark,
+                    documents,
                     query["page_path"],
                     maximum,
                 ),
@@ -461,18 +454,17 @@ class LakebaseHybridSearch:
         vector_matches = 0
         keyword_matches = 0
         candidate_limit = pages_per_query * 4
+        documents = self._current_page_documents(replica_id, watermark) if queries else []
         for query in queries:
             if query["page_path"] and query["page_path"] not in page_order:
                 page_order.append(query["page_path"])
             vector_paths = self._vector_paths(
-                replica_id,
-                watermark,
+                documents,
                 query,
                 candidate_limit,
             )
             keyword_paths = self._keyword_paths(
-                replica_id,
-                watermark,
+                documents,
                 query,
                 candidate_limit,
             )

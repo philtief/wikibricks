@@ -26,6 +26,7 @@ _LOCK_NAME = "wikibricks:background-automation"
 REMOTE_LOCK_NAME = "wikibricks:automation:lakebase-sync"
 _LOCAL_CURSOR = "automation:local-maintenance"
 _REMOTE_CURSOR = "automation:lakebase-sync"
+REMOTE_JOB_CURSOR = "remote:maintenance"
 
 
 def _due(store: Any, target: str, interval_hours: int, now: float) -> bool:
@@ -149,6 +150,7 @@ def run_remote_cycle(
 
     from wikibricks.remote.lakebase import (
         LakebaseTarget,
+        curation_backlog,
         pull_curation_patches,
         sync_to_archive,
     )
@@ -177,6 +179,7 @@ def run_remote_cycle(
         else target.fresh_database_url()
     )
     pulled = pull_curation_patches(local, database_url)
+    local.set_sync_cursor(REMOTE_JOB_CURSOR, curation_backlog(database_url))
     return {
         "status": "complete",
         "archive": archive,
