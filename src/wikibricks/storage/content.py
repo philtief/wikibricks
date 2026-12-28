@@ -18,6 +18,19 @@ NO_DECAY_TAGS = frozenset({"no-decay", "evergreen"})
 VALID_FRESHNESS_MODES = frozenset({None, "annotate", "rerank"})
 
 
+class VersionConflictError(RuntimeError):
+    """Raised when an optimistic-concurrency page write sees a different current version."""
+
+    def __init__(self, path: str, *, expected_version: int, actual_version: int) -> None:
+        self.path = path
+        self.expected_version = expected_version
+        self.actual_version = actual_version
+        super().__init__(
+            f"version conflict for {path}: expected version {expected_version}, "
+            f"current version is {actual_version}"
+        )
+
+
 def canonical_hash(value: Any) -> str:
     encoded = json.dumps(
         value,

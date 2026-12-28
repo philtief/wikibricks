@@ -40,24 +40,6 @@ def test_wiki_client_consults_config_file_when_no_args_or_env_vars(
     client = WikiClient()
 
     assert client.database_path == db_file
-    assert client.database_url is None
-
-
-def test_wiki_client_consults_config_database_url_when_set(
-    tmp_path: Path,
-    postgres_url: str,
-    monkeypatch: pytest.MonkeyPatch,
-):
-    config_file = tmp_path / "config.yml"
-    config_file.write_text(f"database:\n  url: \"{postgres_url}\"\n")
-    monkeypatch.delenv("WIKIBRICKS_DATABASE_URL", raising=False)
-    monkeypatch.delenv("WIKIBRICKS_DATABASE_PATH", raising=False)
-    monkeypatch.setenv("WIKIBRICKS_CONFIG", str(config_file))
-
-    client = WikiClient()
-
-    assert client.database_url == postgres_url
-    assert client.database_path is None
 
 
 def test_promote_answer_skips_session_links_without_fk_error(tmp_path: Path):
@@ -203,3 +185,19 @@ def test_wiki_client_trust_metadata_write_pages_read_and_search(tmp_path: Path):
     reranked = client.search("clienttrust", num_results=5, freshness="rerank", as_of=as_of)
     assert [hit["path"] for hit in reranked] == ["topics/fresh-client", "topics/stale-client"]
 
+
+@pytest.mark.parametrize("source", ["argument", "environment", "config"])
+def test_a_postgres_url_is_refused_with_the_migration_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+):
+    url = "postgresql://localhost/wikibricks"
+    config_file = tmp_path / "config.yml"
+    config_file.write_text(f'database:\n  url: "{url}"\n' if source == "config" else "{}\n")
+    monkeypatch.setenv("WIKIBRICKS_CONFIG", str(config_file))
+    monkeypatch.delenv("WIKIBRICKS_DATABASE_PATH", raising=False)
+    monkeypatch.delenv("WIKIBRICKS_DATABASE_URL", raising=False)
+    if source == "environment":
+        monkeypatch.setenv("WIKIBRICKS_DATABASE_URL", url)
+
+    with pytest.raises(RuntimeError, match="wikibricks migrate-postgres"):
+        WikiClient(url) if source == "argument" else WikiClient()

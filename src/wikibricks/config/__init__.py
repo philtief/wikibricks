@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import logging
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -10,6 +12,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
+
+_LOGGER = logging.getLogger(__name__)
 
 _ALLOWED = {
     "version": None,
@@ -32,6 +36,29 @@ _ALLOWED = {
         "endpoint": None,
         "database": None,
     },
+    "capture": {
+        "interval_seconds": None,
+        "max_exports_per_tick": None,
+        "max_list_pages_per_tick": None,
+        "max_tick_seconds": None,
+        "request_timeout_seconds": None,
+        "export_timeout_seconds": None,
+        "local": {
+            "enabled": None,
+            "db_path": None,
+            "user_id": None,
+            "since_days": None,
+        },
+        "omnigent_server": {
+            "enabled": None,
+            "server": None,
+            "profile": None,
+            "user_id": None,
+            "since_days": None,
+        },
+    },
+    "daily": {"before": None, "after": None},
+    "projects": None,
 }
 
 
@@ -54,6 +81,44 @@ class WikiBricksConfig:
     sync_branch: str
     sync_endpoint: str
     sync_database: str
+    projects: Mapping[str, Mapping[str, Any]] = None  # type: ignore[assignment]
+    daily_before: tuple[str, ...] = ()
+    daily_after: tuple[str, ...] = ()
+    capture_interval_seconds: int = 300
+    capture_max_exports_per_tick: int = 20
+    capture_max_list_pages_per_tick: int = 5
+    capture_max_tick_seconds: int = 120
+    capture_request_timeout_seconds: int = 15
+    capture_export_timeout_seconds: int = 60
+    capture_local_enabled: bool = False
+    capture_local_db_path: Path | None = None
+    capture_local_user_id: str | None = None
+    capture_local_since_days: int = 0
+    capture_omnigent_server_enabled: bool = False
+    capture_omnigent_server: str | None = None
+    capture_omnigent_server_profile: str | None = None
+    capture_omnigent_server_user_id: str | None = None
+    capture_omnigent_server_since_days: int = 0
+
+    def __post_init__(self) -> None:
+        if self.projects is None:
+            object.__setattr__(self, "projects", {})
+
+
+# Read once per process: an upgrade replaces the file on disk, and a running process
+# with the old key whitelist must keep the defaults it was built for.
+_DEFAULTS_CACHE: dict[str, Any] | None = None
+
+
+def _packaged_defaults() -> dict[str, Any]:
+    global _DEFAULTS_CACHE
+    if _DEFAULTS_CACHE is None:
+        defaults = files("wikibricks.config").joinpath("defaults.yml")
+        value = yaml.safe_load(defaults.read_text(encoding="utf-8"))
+        if not isinstance(value, dict):
+            raise RuntimeError("packaged defaults.yml must contain a mapping")
+        _DEFAULTS_CACHE = value
+    return copy.deepcopy(_DEFAULTS_CACHE)
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
@@ -76,6 +141,16 @@ def _merge(target: dict[str, Any], source: Mapping[str, Any]) -> None:
             target[key] = value
 
 
+_WARNED_KEYS: set[str] = set()
+
+
+def _warn_unknown_key(path: str) -> None:
+    """Ignore keys from a newer version, so an upgrade cannot break running servers."""
+    if path not in _WARNED_KEYS:
+        _WARNED_KEYS.add(path)
+        _LOGGER.warning("ignoring unknown WikiBricks configuration key: %s", path)
+
+
 def _validate_keys(
     value: Mapping[str, Any],
     allowed: Mapping[str, Any],
@@ -84,7 +159,8 @@ def _validate_keys(
     for key, nested in value.items():
         path = f"{prefix}.{key}" if prefix else str(key)
         if key not in allowed:
-            raise ValueError(f"unknown configuration key: {path}")
+            _warn_unknown_key(path)
+            continue
         child_allowed = allowed[key]
         if child_allowed is not None:
             if not isinstance(nested, Mapping):
@@ -160,6 +236,36 @@ def _environment_overlay(environ: Mapping[str, str]) -> dict[str, Any]:
         "WIKIBRICKS_SYNC_ENDPOINT": ("sync", "endpoint", str),
         "WIKIBRICKS_SYNC_DATABASE": ("sync", "database", str),
     }
+    nested_mappings: dict[str, tuple[tuple[str, ...], Any]] = {
+        "WIKIBRICKS_CAPTURE_INTERVAL_SECONDS": (("capture", "interval_seconds"), int),
+        "WIKIBRICKS_CAPTURE_MAX_EXPORTS_PER_TICK": (("capture", "max_exports_per_tick"), int),
+        "WIKIBRICKS_CAPTURE_MAX_LIST_PAGES_PER_TICK": (("capture", "max_list_pages_per_tick"), int),
+        "WIKIBRICKS_CAPTURE_MAX_TICK_SECONDS": (("capture", "max_tick_seconds"), int),
+        "WIKIBRICKS_CAPTURE_LOCAL_ENABLED": (("capture", "local", "enabled"), str),
+        "WIKIBRICKS_CAPTURE_LOCAL_DB_PATH": (("capture", "local", "db_path"), str),
+        "WIKIBRICKS_CAPTURE_LOCAL_USER_ID": (("capture", "local", "user_id"), str),
+        "WIKIBRICKS_CAPTURE_LOCAL_SINCE_DAYS": (("capture", "local", "since_days"), int),
+        "WIKIBRICKS_CAPTURE_OMNIGENT_SERVER_ENABLED": (
+            ("capture", "omnigent_server", "enabled"),
+            str,
+        ),
+        "WIKIBRICKS_CAPTURE_OMNIGENT_SERVER": (
+            ("capture", "omnigent_server", "server"),
+            str,
+        ),
+        "WIKIBRICKS_CAPTURE_OMNIGENT_PROFILE": (
+            ("capture", "omnigent_server", "profile"),
+            str,
+        ),
+        "WIKIBRICKS_CAPTURE_OMNIGENT_USER_ID": (
+            ("capture", "omnigent_server", "user_id"),
+            str,
+        ),
+        "WIKIBRICKS_CAPTURE_OMNIGENT_SINCE_DAYS": (
+            ("capture", "omnigent_server", "since_days"),
+            int,
+        ),
+    }
     for name, (section, key, convert) in mappings.items():
         if name not in environ:
             continue
@@ -169,6 +275,18 @@ def _environment_overlay(environ: Mapping[str, str]) -> dict[str, Any]:
         except ValueError as exc:
             raise ValueError(f"{name} has an invalid value") from exc
         result.setdefault(section, {})[key] = value
+    for name, (path_keys, convert) in nested_mappings.items():
+        if name not in environ:
+            continue
+        raw = environ[name]
+        try:
+            value = convert(raw)
+        except ValueError as exc:
+            raise ValueError(f"{name} has an invalid value") from exc
+        cursor = result
+        for part in path_keys[:-1]:
+            cursor = cursor.setdefault(part, {})
+        cursor[path_keys[-1]] = value
     return result
 
 
@@ -179,10 +297,7 @@ def load_config(
     environ: Mapping[str, str] | None = None,
 ) -> WikiBricksConfig:
     active_environment = os.environ if environ is None else environ
-    defaults = files("wikibricks.config").joinpath("defaults.yml")
-    value = yaml.safe_load(defaults.read_text(encoding="utf-8"))
-    if not isinstance(value, dict):
-        raise RuntimeError("packaged defaults.yml must contain a mapping")
+    value = _packaged_defaults()
 
     user_home = Path(home) if home is not None else Path.home()
     user_path = user_home / ".wikibricks" / "config.yml"
@@ -275,6 +390,91 @@ def load_config(
     assert sync_branch is not None
     assert sync_endpoint is not None
     assert sync_database is not None
+    validated_projects = _validate_projects(value.get("projects"))
+    capture = value["capture"]
+    capture_interval_seconds = _integer(
+        capture["interval_seconds"],
+        "capture.interval_seconds",
+        minimum=1,
+        maximum=86400,
+    )
+    capture_max_exports_per_tick = _integer(
+        capture["max_exports_per_tick"],
+        "capture.max_exports_per_tick",
+        minimum=1,
+        maximum=1000,
+    )
+    capture_max_list_pages_per_tick = _integer(
+        capture["max_list_pages_per_tick"],
+        "capture.max_list_pages_per_tick",
+        minimum=1,
+        maximum=100,
+    )
+    capture_max_tick_seconds = _integer(
+        capture["max_tick_seconds"],
+        "capture.max_tick_seconds",
+        minimum=1,
+        maximum=3600,
+    )
+    capture_request_timeout_seconds = _integer(
+        capture["request_timeout_seconds"],
+        "capture.request_timeout_seconds",
+        minimum=1,
+        maximum=300,
+    )
+    capture_export_timeout_seconds = _integer(
+        capture["export_timeout_seconds"],
+        "capture.export_timeout_seconds",
+        minimum=1,
+        maximum=600,
+    )
+    capture_local = capture["local"]
+    capture_local_enabled = _boolean(capture_local["enabled"], "capture.local.enabled")
+    raw_local_db = _string(capture_local["db_path"], "capture.local.db_path", optional=True)
+    if raw_local_db is None:
+        capture_local_db_path = None
+    elif raw_local_db.startswith("~/"):
+        capture_local_db_path = user_home / raw_local_db[2:]
+    else:
+        capture_local_db_path = Path(raw_local_db).expanduser()
+    capture_local_user_id = _string(
+        capture_local["user_id"], "capture.local.user_id", optional=True
+    )
+    capture_local_since_days = _integer(
+        capture_local["since_days"],
+        "capture.local.since_days",
+        minimum=0,
+        maximum=3650,
+    )
+    if capture_local_enabled and not capture_local_user_id:
+        raise ValueError("capture.local.user_id is required when capture.local.enabled is true")
+
+    capture_server = capture["omnigent_server"]
+    capture_server_enabled = _boolean(
+        capture_server["enabled"], "capture.omnigent_server.enabled"
+    )
+    capture_server_url = _string(
+        capture_server["server"], "capture.omnigent_server.server", optional=True
+    )
+    capture_server_profile = _string(
+        capture_server["profile"], "capture.omnigent_server.profile", optional=True
+    )
+    capture_server_user_id = _string(
+        capture_server["user_id"], "capture.omnigent_server.user_id", optional=True
+    )
+    capture_server_since_days = _integer(
+        capture_server["since_days"],
+        "capture.omnigent_server.since_days",
+        minimum=0,
+        maximum=3650,
+    )
+    if capture_server_enabled and not (
+        capture_server_url and capture_server_profile and capture_server_user_id
+    ):
+        raise ValueError(
+            "capture.omnigent_server requires explicit server, profile, and user_id when enabled"
+        )
+
     return WikiBricksConfig(
         database_path=resolved_database_path,
         database_url=database_url,
@@ -293,7 +493,82 @@ def load_config(
         sync_branch=sync_branch,
         sync_endpoint=sync_endpoint,
         sync_database=sync_database,
+        projects=validated_projects,
+        daily_before=tuple(_string_list(value["daily"]["before"], "daily.before")),
+        daily_after=tuple(_string_list(value["daily"]["after"], "daily.after")),
+        capture_interval_seconds=capture_interval_seconds,
+        capture_max_exports_per_tick=capture_max_exports_per_tick,
+        capture_max_list_pages_per_tick=capture_max_list_pages_per_tick,
+        capture_max_tick_seconds=capture_max_tick_seconds,
+        capture_request_timeout_seconds=capture_request_timeout_seconds,
+        capture_export_timeout_seconds=capture_export_timeout_seconds,
+        capture_local_enabled=capture_local_enabled,
+        capture_local_db_path=capture_local_db_path,
+        capture_local_user_id=capture_local_user_id,
+        capture_local_since_days=capture_local_since_days,
+        capture_omnigent_server_enabled=capture_server_enabled,
+        capture_omnigent_server=capture_server_url,
+        capture_omnigent_server_profile=capture_server_profile,
+        capture_omnigent_server_user_id=capture_server_user_id,
+        capture_omnigent_server_since_days=capture_server_since_days,
     )
+
+
+def _validate_projects(raw: Any) -> dict[str, dict[str, Any]]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise ValueError("projects must be a mapping")
+    allowed_fields = {
+        "label",
+        "workspaces",
+        "topic_path",
+        "omnigent_server",
+        "omnigent_project_id",
+    }
+    validated: dict[str, dict[str, Any]] = {}
+    for key, entry in raw.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("projects keys must be non-empty strings")
+        clean_key = key.strip()
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"projects.{clean_key} must be a mapping")
+        for field_name in entry:
+            if field_name not in allowed_fields:
+                _warn_unknown_key(f"projects.{clean_key}.{field_name}")
+        label = _string(entry.get("label"), f"projects.{clean_key}.label", optional=True) or clean_key
+        workspaces = (
+            _string_list(entry["workspaces"], f"projects.{clean_key}.workspaces")
+            if entry.get("workspaces") is not None
+            else []
+        )
+        topic_path = _string(
+            entry.get("topic_path"),
+            f"projects.{clean_key}.topic_path",
+            optional=True,
+        )
+        og_server = _string(
+            entry.get("omnigent_server"),
+            f"projects.{clean_key}.omnigent_server",
+            optional=True,
+        )
+        og_id = _string(
+            entry.get("omnigent_project_id"),
+            f"projects.{clean_key}.omnigent_project_id",
+            optional=True,
+        )
+        if bool(og_server) != bool(og_id):
+            raise ValueError(
+                f"projects.{clean_key} must specify both omnigent_server and omnigent_project_id"
+            )
+        validated[clean_key] = {
+            "label": label,
+            "workspaces": tuple(workspaces),
+            "topic_path": topic_path,
+            "omnigent_server": og_server,
+            "omnigent_project_id": og_id,
+        }
+    return validated
 
 
 __all__ = ["WikiBricksConfig", "load_config"]

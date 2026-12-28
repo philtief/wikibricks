@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
-from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
+from tests.conftest import create_archive_database
 from wikibricks.cli import main as cli_main
 from wikibricks.curation_sync import (
     apply_run,
@@ -18,16 +19,10 @@ from wikibricks.curation_sync import (
     pull_manifests,
     resolve_conflict,
 )
-from wikibricks.maintenance import curate_database, initialize_database
+from wikibricks.maintenance import curate_database
 from wikibricks.postgres_store import PostgresStore
 from wikibricks.remote.lakebase import pull_curation_patches, sync_to_archive
 from wikibricks.storage.sqlite_store import SQLiteStore
-
-
-def _database_url(base_url: str, database: str) -> str:
-    params = conninfo_to_dict(base_url)
-    params["dbname"] = database
-    return make_conninfo(**params)
 
 
 def test_curation_package_supports_stable_public_imports():
@@ -63,9 +58,7 @@ def test_curation_package_supports_stable_public_imports():
 
 @pytest.fixture(scope="module")
 def curation_remote_url(postgres_url: str) -> str:
-    target = _database_url(postgres_url, "wikibricks_curation_remote_test")
-    initialize_database(target)
-    return target
+    return create_archive_database(postgres_url, "wikibricks_curation_remote_test")
 
 
 def _proposal(title: str, body: str, *, tags: list[str] | None = None) -> dict:
@@ -162,12 +155,13 @@ def test_remote_update_becomes_a_versioned_local_write_and_is_idempotent(
 
 
 def test_applied_page_hash_matches_the_exact_remote_proposal(
-    postgres_url: str,
+    tmp_path: Path,
     curation_remote_url: str,
 ):
-    local = PostgresStore(postgres_url)
+    local = SQLiteStore(tmp_path / "local.db")
     remote = PostgresStore(curation_remote_url)
-    _reset(local, remote)
+    local.migrate()
+    _reset(remote)
     local.write_page(
         "topics/exact-proposal",
         "Exact proposal",
@@ -471,12 +465,13 @@ def test_cleanup_group_rolls_back_when_one_participant_changed(
 
 
 def test_failed_group_commit_is_retryable_without_partial_page_changes(
-    postgres_url: str,
+    tmp_path: Path,
     curation_remote_url: str,
 ):
-    local = PostgresStore(postgres_url)
+    local = SQLiteStore(tmp_path / "local.db")
     remote = PostgresStore(curation_remote_url)
-    _reset(local, remote)
+    local.migrate()
+    _reset(remote)
     local.write_page("topics/retry", "Retry", {"summary": "Retry", "body": "base"})
     base = local.current_page_state("topics/retry")
     patch = create_patch(
@@ -503,9 +498,9 @@ def test_failed_group_commit_is_retryable_without_partial_page_changes(
     assert len(local.history("topics/retry")) == 2
 
 
-def test_manifest_hash_detects_tampering(postgres_url: str):
-    store = PostgresStore(postgres_url)
-    _reset(store)
+def test_manifest_hash_detects_tampering(tmp_path: Path):
+    store = SQLiteStore(tmp_path / "local.db")
+    store.migrate()
     replica_id = get_or_create_replica_id(store)
     patch = create_patch(
         operation="create_page",
@@ -536,12 +531,13 @@ def test_cleanup_operations_cannot_bypass_high_risk_review():
 
 
 def test_applied_patch_receipt_returns_through_the_normal_archive_outbox(
-    postgres_url: str,
+    tmp_path: Path,
     curation_remote_url: str,
 ):
-    local = PostgresStore(postgres_url)
+    local = SQLiteStore(tmp_path / "local.db")
     remote = PostgresStore(curation_remote_url)
-    _reset(local, remote)
+    local.migrate()
+    _reset(remote)
     local.write_page("topics/receipt", "Receipt", {"summary": "Receipt", "body": "base"})
     base = local.current_page_state("topics/receipt")
     patch = create_patch(
@@ -574,13 +570,14 @@ def test_applied_patch_receipt_returns_through_the_normal_archive_outbox(
 
 
 def test_explicit_pull_and_local_cli_plan_apply_without_a_remote_dependency_during_apply(
-    postgres_url: str,
+    tmp_path: Path,
     curation_remote_url: str,
     capsys: pytest.CaptureFixture[str],
 ):
-    local = PostgresStore(postgres_url)
+    local = SQLiteStore(tmp_path / "local.db")
     remote = PostgresStore(curation_remote_url)
-    _reset(local, remote)
+    local.migrate()
+    _reset(remote)
     local.write_page("topics/cli", "CLI", {"summary": "CLI", "body": "base"})
     base = local.current_page_state("topics/cli")
     replica_id = get_or_create_replica_id(local)
@@ -601,15 +598,15 @@ def test_explicit_pull_and_local_cli_plan_apply_without_a_remote_dependency_duri
         "received_patches": 1,
     }
     assert cli_main(
-        ["--database-url", postgres_url, "sync", "plan", manifest["run_id"]]
+        ["--database-path", str(tmp_path / "local.db"), "sync", "plan", manifest["run_id"]]
     ) == 0
     planned = capsys.readouterr().out
     assert '"applicable": 1' in planned
 
     assert cli_main(
         [
-            "--database-url",
-            postgres_url,
+            "--database-path",
+            str(tmp_path / "local.db"),
             "sync",
             "apply",
             manifest["run_id"],
@@ -623,12 +620,13 @@ def test_explicit_pull_and_local_cli_plan_apply_without_a_remote_dependency_duri
 
 
 def test_create_patch_never_overwrites_an_existing_local_page(
-    postgres_url: str,
+    tmp_path: Path,
     curation_remote_url: str,
 ):
-    local = PostgresStore(postgres_url)
+    local = SQLiteStore(tmp_path / "local.db")
     remote = PostgresStore(curation_remote_url)
-    _reset(local, remote)
+    local.migrate()
+    _reset(remote)
     replica_id = get_or_create_replica_id(local)
     patch = create_patch(
         operation="create_page",
@@ -658,12 +656,13 @@ def test_create_patch_never_overwrites_an_existing_local_page(
 
 
 def test_merged_resolution_records_the_existing_local_merge_after_a_defer(
-    postgres_url: str,
+    tmp_path: Path,
     curation_remote_url: str,
 ):
-    local = PostgresStore(postgres_url)
+    local = SQLiteStore(tmp_path / "local.db")
     remote = PostgresStore(curation_remote_url)
-    _reset(local, remote)
+    local.migrate()
+    _reset(remote)
     local.write_page("topics/merged", "Merged", {"summary": "Merged", "body": "base"})
     base = local.current_page_state("topics/merged")
     patch = create_patch(
@@ -706,12 +705,13 @@ def test_merged_resolution_records_the_existing_local_merge_after_a_defer(
 
 
 def test_concurrent_apply_creates_only_one_page_version_and_one_receipt(
-    postgres_url: str,
+    tmp_path: Path,
     curation_remote_url: str,
 ):
-    local = PostgresStore(postgres_url)
+    local = SQLiteStore(tmp_path / "local.db")
     remote = PostgresStore(curation_remote_url)
-    _reset(local, remote)
+    local.migrate()
+    _reset(remote)
     local.write_page("topics/concurrent", "Concurrent", {"summary": "Concurrent", "body": "base"})
     base = local.current_page_state("topics/concurrent")
     patch = create_patch(
@@ -727,7 +727,7 @@ def test_concurrent_apply_creates_only_one_page_version_and_one_receipt(
     run_id = UUID(manifest["run_id"])
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(lambda _: apply_run(PostgresStore(postgres_url), run_id), range(2)))
+        results = list(pool.map(lambda _: apply_run(SQLiteStore(tmp_path / "local.db"), run_id), range(2)))
 
     assert {next(iter(result["counts"])) for result in results} == {"applied", "already_processed"}
     assert len(local.history("topics/concurrent")) == 2
@@ -960,9 +960,370 @@ def test_preflight_rejects_forced_update_on_superseded_page_and_allows_intragrou
         statuses, conflicts = preflight_group(
             conn,
             [update_superseded],
-            lock=False,
             force=True,
         )
     assert statuses == ["conflict"]
     assert len(conflicts) == 1
     assert conflicts[0]["reason"] == "target page is not active"
+
+
+def test_single_group_review_safety_concurrent_edit_replay_defer_and_run_completion(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    from wikibricks import mcp_server
+    from wikibricks.browse import route
+    from wikibricks.curation import (
+        ReviewPreviewError,
+        preview_group,
+        review_group,
+        store_manifest,
+    )
+
+    local = SQLiteStore(tmp_path / "review.db")
+    local.migrate()
+    local.write_page("topics/one", "Topic One", {"summary": "v1 one", "body": "Initial body one."})
+    local.write_page("topics/two", "Topic Two", {"summary": "v1 two", "body": "Initial body two."})
+    s1 = local.current_page_state("topics/one")
+    s2 = local.current_page_state("topics/two")
+    assert s1 and s2
+
+    g1 = uuid4()
+    g2 = uuid4()
+    g3_dep = uuid4()
+    replica_id = get_or_create_replica_id(local)
+    manifest = build_manifest(
+        replica_id=replica_id,
+        input_watermark=1,
+        patches=[
+            create_patch(
+                operation="update_page",
+                path="topics/one",
+                proposal=_proposal("Topic One", "Updated body one <script>x</script>."),
+                base_version_id=s1["version_id"],
+                base_content_hash=s1["content_hash"],
+                group_id=g1,
+                position=0,
+                evidence_ids=["session:ev-1"],
+                reason="Refine topic one",
+                risk_class="medium",
+            ),
+            create_patch(
+                operation="add_link",
+                path="topics/one",
+                proposal={"target_path": "topics/two", "link_type": "supports"},
+                base_version_id=s1["version_id"],
+                base_content_hash=s1["content_hash"],
+                group_id=g1,
+                position=1,
+                evidence_ids=["session:ev-1"],
+                reason="Link one to two",
+                risk_class="medium",
+            ),
+            create_patch(
+                operation="update_page",
+                path="topics/two",
+                proposal=_proposal("Topic Two", "Updated body two."),
+                base_version_id=s2["version_id"],
+                base_content_hash=s2["content_hash"],
+                group_id=g2,
+                position=0,
+                evidence_ids=["session:ev-2"],
+                reason="Refine topic two",
+                risk_class="high",
+            ),
+            # Incomplete dependency: links to missing target page
+            create_patch(
+                operation="add_link",
+                path="topics/two",
+                proposal={"target_path": "topics/missing-target", "link_type": "related"},
+                base_version_id=s2["version_id"],
+                base_content_hash=s2["content_hash"],
+                group_id=g3_dep,
+                position=0,
+                evidence_ids=["session:ev-3"],
+                reason="Dependent link with missing target",
+                risk_class="medium",
+            ),
+        ],
+    )
+    store_manifest(local, manifest)
+    run_id = UUID(manifest["run_id"])
+
+    # 1. Read-only preview matches browser /review (escaped diff + structural change + separate stale section)
+    p1 = preview_group(local, run_id, g1)
+    p2 = preview_group(local, run_id, g2)
+    p3 = preview_group(local, run_id, g3_dep)
+    assert p1["state"] == "review_ready" and p1["can_approve"] is True
+    assert p2["state"] == "review_ready"
+    assert p3["state"] == "stale" and p3["is_stale_or_conflicting"] is True
+    assert "canonical target is missing or inactive" in p3["conflict_reasons"]
+
+    st_rev, html_rev = route(local.database_path, "/review", {})
+    assert st_rev == 200
+    assert p1["preview_id"] in html_rev
+    assert p2["preview_id"] in html_rev
+    assert p3["preview_id"] in html_rev
+    assert "&lt;script&gt;x&lt;/script&gt;" in html_rev and "<script>x</script>" not in html_rev
+    assert "[STRUCTURAL CHANGE]" in html_rev
+    assert "Add link [supports]: topics/one -&gt; topics/two" in html_rev
+    assert "Ready for review" in html_rev
+    assert "Stale &amp; conflicting proposals" in html_rev
+    assert "--policy all" not in html_rev
+    assert "--force" not in html_rev
+
+    # MCP _meta/curation-review recommends single-group review, NOT whole-run apply --policy all
+    monkeypatch.setenv("WIKIBRICKS_DATABASE_PATH", str(local.database_path))
+    tools = mcp_server._build_tools()
+    idx_pages = mcp_server.dispatch_tool("wiki_index", {}, tools=tools)
+    rev_meta = [p for p in idx_pages if p["path"] == "_meta/curation-review"][0]
+    assert "wikibricks sync review" in rev_meta["summary"]
+    assert "--policy all" not in rev_meta["summary"]
+
+    # 2. Mismatched preview_id is rejected on defer & approve; valid defer writes nothing
+    with pytest.raises(ReviewPreviewError) as bad_defer:
+        review_group(local, run_id, g1, action="defer", preview_id="deadbeef" * 3)
+    assert bad_defer.value.code == "preview_changed"
+
+    outbox_before = local.outbox_count()
+    deferred = review_group(local, run_id, g1, action="defer", preview_id=p1["preview_id"])
+    assert deferred["status"] == "deferred"
+    assert local.outbox_count() == outbox_before
+    assert local.read_page("topics/one")["version"] == 1
+
+    # 3. Rollback before commit leaves ZERO partial receipts or outbox events
+    with pytest.raises(RuntimeError, match="boom"):
+        review_group(
+            local,
+            run_id,
+            g1,
+            action="approve",
+            preview_id=p1["preview_id"],
+            failpoint=lambda _s: (_ for _ in ()).throw(RuntimeError("boom")),
+        )
+    assert local.read_page("topics/one")["version"] == 1
+    assert local.outbox_count() == outbox_before
+
+    # 4. Approving group 1 applies ONLY group 1; sibling group 2 stays pending; run applied_at stays NULL
+    approved = review_group(local, run_id, g1, action="approve", preview_id=p1["preview_id"])
+    assert approved["status"] == "applied" and approved["replayed"] is False
+    assert local.read_page("topics/one")["version"] == 2
+    assert local.read_page("topics/two")["version"] == 1  # Sibling untouched!
+    with local.connection() as conn:
+        applied_at = conn.execute(
+            "SELECT applied_at FROM curation_runs WHERE run_id = ?", (str(run_id),)
+        ).fetchone()[0]
+    assert applied_at is None
+
+    # 5. Repeated approval of group 1 is an idempotent replay (NO duplicate receipts or outbox events!)
+    outbox_after_g1 = local.outbox_count()
+    replayed = review_group(local, run_id, g1, action="approve", preview_id=p1["preview_id"])
+    assert replayed["status"] == "already_processed" and replayed["replayed"] is True
+    assert local.outbox_count() == outbox_after_g1
+
+    # 6. Incomplete dependency group 3 cannot be approved even with valid preview_id
+    with pytest.raises(ReviewPreviewError) as dep_err:
+        review_group(local, run_id, g3_dep, action="approve", preview_id=p3["preview_id"])
+    assert dep_err.value.code == "conflict"
+
+    # 7. Concurrent local edit to topics/two invalidates group 2's preview_id!
+    local.write_page("topics/two", "Topic Two", {"summary": "Local concurrent edit", "body": "User edit!"})
+    with pytest.raises(ReviewPreviewError) as stale_err:
+        review_group(local, run_id, g2, action="approve", preview_id=p2["preview_id"])
+    assert stale_err.value.code == "preview_changed"
+
+    # Fresh preview reflects stale state and new preview_id; approve still blocked, keep-local succeeds!
+    p2_fresh = preview_group(local, run_id, g2)
+    assert p2_fresh["preview_id"] != p2["preview_id"]
+    assert p2_fresh["state"] == "stale"
+    with pytest.raises(ReviewPreviewError) as still_conflict:
+        review_group(local, run_id, g2, action="approve", preview_id=p2_fresh["preview_id"])
+    assert still_conflict.value.code == "conflict"
+
+    kept = review_group(local, run_id, g2, action="keep-local", preview_id=p2_fresh["preview_id"])
+    assert kept["status"] == "kept_local" and kept["replayed"] is False
+    assert local.read_page("topics/two")["content"]["body"] == "User edit!"
+    # Replaying keep-local is idempotent
+    outbox_after_g2 = local.outbox_count()
+    assert review_group(local, run_id, g2, action="keep-local", preview_id=p2_fresh["preview_id"])["replayed"] is True
+    assert local.outbox_count() == outbox_after_g2
+
+    # Keep-local on group 3 finishes the run -> applied_at is now set!
+    p3_fresh = preview_group(local, run_id, g3_dep)
+    review_group(local, run_id, g3_dep, action="keep-local", preview_id=p3_fresh["preview_id"])
+    with local.connection() as conn:
+        applied_at_done = conn.execute(
+            "SELECT applied_at FROM curation_runs WHERE run_id = ?", (str(run_id),)
+        ).fetchone()[0]
+    assert applied_at_done is not None
+
+
+def test_single_group_review_partial_receipts_resolved_conflict_and_cli_confirmation(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    import json
+
+    from wikibricks import cli
+    from wikibricks.curation import ReviewPreviewError, preview_group, review_group, store_manifest
+
+    local = SQLiteStore(tmp_path / "cli_review.db")
+    local.migrate()
+    local.write_page("topics/a", "A", {"summary": "v1", "body": "v1"})
+    local.write_page("topics/b", "B", {"summary": "v1", "body": "v1"})
+    sa = local.current_page_state("topics/a")
+    sb = local.current_page_state("topics/b")
+    assert sa and sb
+
+    g_cli = uuid4()
+    g_partial = uuid4()
+    g_resolved = uuid4()
+    manifest = build_manifest(
+        replica_id=get_or_create_replica_id(local),
+        input_watermark=2,
+        patches=[
+            create_patch(
+                operation="update_page",
+                path="topics/a",
+                proposal=_proposal("A", "CLI approved body"),
+                base_version_id=sa["version_id"],
+                base_content_hash=sa["content_hash"],
+                group_id=g_cli,
+                position=0,
+                evidence_ids=["session:c1"],
+                reason="Update A",
+                risk_class="medium",
+            ),
+            create_patch(
+                operation="update_page",
+                path="topics/b",
+                proposal=_proposal("B", "Partial 1"),
+                base_version_id=sb["version_id"],
+                base_content_hash=sb["content_hash"],
+                group_id=g_partial,
+                position=0,
+                evidence_ids=["session:c2"],
+                reason="Partial group p1",
+                risk_class="medium",
+            ),
+            create_patch(
+                operation="add_link",
+                path="topics/b",
+                proposal={"target_path": "topics/a", "link_type": "related"},
+                base_version_id=sb["version_id"],
+                base_content_hash=sb["content_hash"],
+                group_id=g_partial,
+                position=1,
+                evidence_ids=["session:c2"],
+                reason="Partial group p2",
+                risk_class="medium",
+            ),
+            create_patch(
+                operation="update_page",
+                path="topics/b",
+                proposal=_proposal("B", "Already resolved conflict"),
+                base_version_id=sb["version_id"],
+                base_content_hash=sb["content_hash"],
+                group_id=g_resolved,
+                position=0,
+                evidence_ids=["session:c3"],
+                reason="Resolved conflict group",
+                risk_class="medium",
+            ),
+        ],
+    )
+    store_manifest(local, manifest)
+    run_id = UUID(manifest["run_id"])
+
+    # Simulate partial receipt on g_partial + already-resolved conflict row on g_resolved
+    first_partial_patch_id = [p["patch_id"] for p in manifest["patches"] if p["group_id"] == str(g_partial)][0]
+    with local.connection(write=True) as conn:
+        conn.execute(
+            "INSERT INTO curation_receipts(patch_id, run_id, status, details, applied_at) "
+            "VALUES (?, ?, 'applied', '{}', '2026-12-20T00:00:00+00:00')",
+            (first_partial_patch_id, str(run_id)),
+        )
+        conn.execute(
+            "INSERT INTO curation_conflicts(conflict_id, run_id, group_id, status, resolution, details) "
+            "VALUES (?, ?, ?, 'resolved', 'keep_local', '[]')",
+            (str(uuid4()), str(run_id), str(g_resolved)),
+        )
+
+    assert preview_group(local, run_id, g_partial)["state"] == "partial_receipts"
+    with pytest.raises(ReviewPreviewError) as part_err:
+        review_group(local, run_id, g_partial, action="approve", preview_id="any")
+    assert part_err.value.code == "partial_receipts"
+
+    with pytest.raises(ReviewPreviewError) as res_err:
+        review_group(local, run_id, g_resolved, action="keep-local", preview_id="any")
+    assert res_err.value.code == "already_resolved"
+
+    # CLI: preview works read-only and outputs JSON preview_id
+    rc = cli_main(
+        ["--database-path", str(local.database_path), "sync", "review", str(run_id), str(g_cli), "--json"]
+    )
+    assert rc == 0
+    cli_preview = json.loads(capsys.readouterr().out)
+    assert cli_preview["preview_id"] == preview_group(local, run_id, g_cli)["preview_id"]
+
+    # CLI: --action without --preview-id exits 2
+    assert (
+        cli_main(
+            [
+                "--database-path",
+                str(local.database_path),
+                "sync",
+                "review",
+                str(run_id),
+                str(g_cli),
+                "--action",
+                "approve",
+            ]
+        )
+        == 2
+    )
+    capsys.readouterr()
+
+    # CLI: declined interactive confirmation makes zero writes
+    monkeypatch.setattr(cli, "interactive_confirm", lambda _p="": False)
+    assert (
+        cli_main(
+            [
+                "--database-path",
+                str(local.database_path),
+                "sync",
+                "review",
+                str(run_id),
+                str(g_cli),
+                "--action",
+                "approve",
+                "--preview-id",
+                cli_preview["preview_id"],
+            ]
+        )
+        == 1
+    )
+    capsys.readouterr()
+    assert local.read_page("topics/a")["version"] == 1
+
+    # CLI: confirmed interactive approval applies ONLY g_cli
+    monkeypatch.setattr(cli, "interactive_confirm", lambda _p="": True)
+    assert (
+        cli_main(
+            [
+                "--database-path",
+                str(local.database_path),
+                "sync",
+                "review",
+                str(run_id),
+                str(g_cli),
+                "--action",
+                "approve",
+                "--preview-id",
+                cli_preview["preview_id"],
+                "--json",
+            ]
+        )
+        == 0
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "applied"
+    assert local.read_page("topics/a")["version"] == 2

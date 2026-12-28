@@ -5,18 +5,19 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/philtief/wikibricks/releases/tag/v0.18.0">Release v0.18.0</a> ·
+  <a href="https://github.com/philtief/wikibricks/releases/tag/v0.19.0">Release v0.19.0</a> ·
   <a href="CHANGELOG.md">Changelog</a> ·
   <a href="#install">Install</a> ·
+  <a href="#project-handoffs-and-resume">Resume</a> ·
   <a href="#knowledge-graph-and-confidence-graphify">Knowledge graph</a> ·
   <a href="#browse-the-wiki">Browse</a> ·
   <a href="#license">License</a>
 </p>
 
-WikiBricks gives Codex, Claude Code, Kimi, and other agent harnesses one local
-memory. Each client connects through MCP and reads or writes the same database.
-The shared WikiBricks skill tells the active agent when to recall and save
-context. There is no separate WikiBricks agent.
+WikiBricks gives Codex, Claude Code, Cursor, Kimi, and other agent harnesses one
+local memory. Each client connects through MCP and reads or writes the same
+database. The shared WikiBricks skill tells the active agent when to recall and
+save context. There is no separate WikiBricks agent.
 
 Omnigent is the primary interface for choosing a harness and managing sessions,
 but it is optional. A standalone Codex or Claude Code installation uses the
@@ -75,7 +76,7 @@ WikiBricks requires Python 3.10 or newer. SQLite is included with Python, so
 there is no local database service to install.
 
 ```bash
-uv tool install https://github.com/philtief/wikibricks/releases/download/v0.18.0/wikibricks-0.18.0-py3-none-any.whl
+uv tool install https://github.com/philtief/wikibricks/releases/download/v0.19.0/wikibricks-0.19.0-py3-none-any.whl
 wikibricks install
 ```
 
@@ -84,6 +85,44 @@ shared memory skill, and detects supported clients on `PATH`. If Omnigent is
 absent, it configures only the clients it finds. This is enough for a machine
 that has only Codex or only Claude Code.
 
+### Upgrade
+
+To upgrade, rerun the install command with the new release URL and `--force`,
+then run `wikibricks install` again. Running MCP servers keep the old version in
+memory until they restart, so restart or reconnect your MCP clients afterwards.
+A server that detects the upgrade answers tool calls with a restart notice.
+Version 0.18 and older stop on a configuration key they do not know, so add the
+new `daily` keys only after those servers have stopped. Later versions ignore
+unknown keys with a warning.
+
+Version 0.19.0 rebuilds the search index when the store is first opened, which
+takes about 20 seconds for a 3 GB store. Stop running `wikibricks-mcp` processes
+first, and run `wikibricks vacuum` afterwards to return the freed space.
+
+### Daily job
+
+```bash
+wikibricks install --daily
+```
+
+This schedules `wikibricks daily` with launchd on macOS and prints the crontab
+line on other systems. The scheduler calls it every hour, and it works once a
+day: it backs up to one of seven weekday slots in `~/.wikibricks/backups`,
+captures the enabled sources, curates, checks, syncs when `sync.profile` and
+`sync.project` are set, and vacuums once a week. An existing job with the same
+name is kept as `dev.wikibricks.daily.plist.bak`.
+
+List your own commands in `~/.wikibricks/config.yml`. They run through the
+shell, and a failing one is reported without stopping the rest:
+
+```yaml
+daily:
+  before:
+    - wikibricks import notes ~/.wikibricks/inbox/meetings --user-id "$USER"
+  after:
+    - wikibricks-curator digest --base-url https://WORKSPACE/ai-gateway/openai/v1 --profile PROFILE
+```
+
 ### Claude Code without Omnigent
 
 You do not need Omnigent to use WikiBricks. If Claude Code is your only agent
@@ -91,7 +130,7 @@ client, run:
 
 ```bash
 claude --version
-uv tool install https://github.com/philtief/wikibricks/releases/download/v0.18.0/wikibricks-0.18.0-py3-none-any.whl
+uv tool install https://github.com/philtief/wikibricks/releases/download/v0.19.0/wikibricks-0.19.0-py3-none-any.whl
 wikibricks install
 claude mcp get wikibricks
 ```
@@ -104,8 +143,11 @@ claude
 ```
 
 Claude Code starts the MCP server when it needs it. WikiBricks does not create
-an Omnigent configuration or require a background daemon. On a Codex-only
-machine, the same `wikibricks install` command detects and configures Codex.
+an Omnigent configuration or require a background daemon. On a Codex-only or
+standalone Cursor machine, the same `wikibricks install` command detects and
+configures that client (writing `~/.cursor/mcp.json` and
+`~/.cursor/skills/wikibricks-memory/SKILL.md` for standalone Cursor while
+preserving unrelated entries).
 
 To test unreleased changes from `main`, replace the release command with:
 
@@ -123,7 +165,7 @@ brew tap omnigent-ai/tap
 brew install omnigent-ai/tap/omnigent
 omnigent --version
 
-uv tool install https://github.com/philtief/wikibricks/releases/download/v0.18.0/wikibricks-0.18.0-py3-none-any.whl
+uv tool install https://github.com/philtief/wikibricks/releases/download/v0.19.0/wikibricks-0.19.0-py3-none-any.whl
 wikibricks install
 ```
 
@@ -202,16 +244,50 @@ embedding model or vector database is required.
 
 The MCP server exposes one fixed contract to Omnigent and direct clients:
 
-- `wiki_search` finds relevant pages and raw session evidence, expands 1-hop
-  graph links when direct matches are sparse, and flags active conflicts via
-  `contradicted_by`.
+- `wiki_search` finds relevant pages and raw session evidence, supports
+  optional `project` scoping and `mode="resume"` project briefings, expands
+  1-hop graph links when direct matches are sparse, and flags active conflicts
+  via `contradicted_by`.
 - `wiki_read_full` reads one page (including `outgoing_links`, `incoming_links`,
   and age-aware confidence metadata) or reconstructs one session.
 - `wiki_index` lists maintained pages.
-- `wiki_write_page` creates or updates a page.
+- `wiki_write_page` creates or updates a page, with optional `expected_version`
+  optimistic locking, `source_paths`, and `harness` metadata.
 - `wiki_promote_answer` saves an answer and links it to its source pages.
 
-Tool names and schemas do not change between harnesses.
+Tool names and schemas remain backward-compatible and do not change between
+harnesses.
+
+## Project handoffs and resume
+
+WikiBricks tracks project identity across workspace roots, Omnigent project
+metadata, and explicit project keys while keeping older unscoped workflows
+working. Save a guarded checkpoint from one harness and pick up in another
+offline:
+
+```bash
+wikibricks handoff --project my-project --stdin <<'JSON'
+{
+  "expected_version": 0,
+  "summary": "Finished migration compatibility check.",
+  "decisions": ["Keep schema migrations immutable"],
+  "open": ["Verify restore runbook"],
+  "next_action": "Run backup restore rehearsal in Cursor",
+  "harness": "claude-native"
+}
+JSON
+
+wikibricks resume --project my-project
+```
+
+Paste the briefing into any harness, or let its agent read it through
+`wiki_search` with `mode="resume"`.
+
+Run `wikibricks doctor` (or `wikibricks doctor --json`) for a read-only offline
+health check across the database, migrations, configured clients, capture
+state, remote backlog, and optional tools. It exits `0` when the local store is
+usable without actionable errors (including warnings for optional tools or
+pending review), `1` on actionable errors, and `2` on invalid CLI usage.
 
 ### Knowledge graph and confidence (Graphify)
 
@@ -252,11 +328,32 @@ does not call a model.
 These commands are available for diagnosis and recovery:
 
 ```bash
+wikibricks doctor
 wikibricks check
 wikibricks curate
 wikibricks backup ~/.wikibricks/backups/wikibricks.db
 wikibricks vacuum
 ```
+
+Incremental capture from local Omnigent SQLite (`capture.local`) or an Omnigent
+server (`capture.omnigent_server`) is disabled by default. To opt in, enable
+the desired source explicitly in `~/.wikibricks/config.yml` (set `enabled: false`
+to disable it again):
+
+```yaml
+capture:
+  interval_seconds: 300
+  local:
+    enabled: false
+  omnigent_server:
+    enabled: true
+    server: https://example.cloud.databricks.com/api/2.0/omnigent
+    profile: my-profile
+    user_id: alex
+```
+
+`enabled: true` requires `user_id`. The `omnigent_server` source also requires
+`server` and `profile`.
 
 `wikibricks backup` builds SQLite backups in a temporary file first and omits
 derived search data. A file ending in `.gz` is gzip-compressed. Restore detects
@@ -291,11 +388,14 @@ wikibricks-curator propose \
 
 Use `--dry-run` to print proposals without writing. Use `--no-apply` to store
 every run for inspection. `wiki_index` lists pending runs as
-`_meta/curation-review`. After reading them, run:
+`_meta/curation-review`. Review and apply one group at a time with preview
+verification:
 
 ```bash
-wikibricks sync plan RUN_ID
-wikibricks sync apply RUN_ID --policy all
+wikibricks sync review RUN_ID GROUP_ID
+wikibricks sync review RUN_ID GROUP_ID --action approve --preview-id PREVIEW_ID
+wikibricks sync review RUN_ID GROUP_ID --action keep-local --preview-id PREVIEW_ID
+wikibricks sync review RUN_ID GROUP_ID --action defer --preview-id PREVIEW_ID
 ```
 
 ### Readable pages
@@ -330,17 +430,29 @@ only when every page in the run failed.
 wikibricks browse            # --port 9000 to change the port
 ```
 
-- The home page lists the pages created or changed in the last seven days with
-  their summaries, the meetings imported, and the curation groups that wait for
-  review, with the commands to apply them.
-- The `/graph` view shows an inline SVG overview of the top hub and bridge pages
-  (rendered with Graphviz when installed, or a pure-Python SVG fallback), hub
-  and bridge lists, topic clusters with cohesion scores, and near-duplicate
-  candidates.
+- The `/` Today view puts active project handoffs (`Continue working`) and
+  `Needs attention` first, alongside recent changes, runtime activity, and a
+  link to `/digest` for the weekly summary.
+- `/projects` and `/project/<key>` scope handoffs, pages, sessions, meetings,
+  and a copyable resume command to one project, with an explicit
+  unfiled section for unmapped sessions.
+- `/timeline` provides deterministic keyset-paginated activity across pages,
+  handoffs, sessions, and meetings with project, harness, type, and UTC date
+  filters.
+- `/graph` shows a global overview by default and switches to a focused,
+  40-node-bounded project graph when filtered, with link-driven recentering,
+  honest edge dates, a selected-node evidence panel, parity between Graphviz
+  and fallback SVG renderers, and an accessible list view.
+- `/review` separates ready curation groups from stale or conflicting proposals,
+  rendering escaped unified diffs and single-group `wikibricks sync review` CLI
+  commands.
+- `/health` renders the same read-only offline diagnostic report as
+  `wikibricks doctor --json`.
 - Search shows a page by its summary. Sessions are hidden unless you include them.
 - A page shows its summary, any active contradiction callout, the rendered body,
-  the pages it links to and from with link-type and confidence-tier chips, and
-  its version history.
+  a "How did we learn this?" evidence section separating explicit citations from
+  inferred associations (and preserving pruned or absent references), links in
+  both directions with confidence chips, and version history.
 - A session shows its user and assistant messages; tool output opens on request.
 
 The browser opens the database read-only and never writes. It answers requests
@@ -355,7 +467,7 @@ are never copied to SQLite or required by an agent harness.
 Reinstall WikiBricks with the Lakebase extra. Omnigent remains unchanged:
 
 ```bash
-uv tool install --force "wikibricks[lakebase] @ https://github.com/philtief/wikibricks/releases/download/v0.18.0/wikibricks-0.18.0-py3-none-any.whl"
+uv tool install --force "wikibricks[lakebase] @ https://github.com/philtief/wikibricks/releases/download/v0.19.0/wikibricks-0.19.0-py3-none-any.whl"
 ```
 
 Create `~/.wikibricks/config.yml`:
@@ -530,8 +642,8 @@ wikibricks migrate-postgres \
   ~/.wikibricks/wikibricks.db
 ```
 
-PostgreSQL remains an optional compatibility backend. It is not required for a
-new local installation.
+The local store is always SQLite. PostgreSQL is used only for the optional
+Lakebase archive, and `database.url` is no longer accepted.
 
 ## Develop
 

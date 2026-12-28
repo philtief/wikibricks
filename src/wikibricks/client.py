@@ -11,7 +11,6 @@ from typing import Any
 
 from wikibricks.models import MemoryItem, MemoryPacket, MemoryQuery, SessionRecord
 from wikibricks.storage.sqlite_store import SQLiteStore
-from wikibricks.storage.targets import is_postgres_target
 
 
 def resolve_database_target(
@@ -45,16 +44,8 @@ class WikiClient:
             database_path,
             database_url=database_url,
         )
-        if is_postgres_target(configured):
-            from wikibricks.postgres_store import PostgresStore
-
-            self.store = PostgresStore(configured)
-            self.database_path = None
-            self.database_url = self.store.database_url
-        else:
-            self.store = SQLiteStore(configured)
-            self.database_path = self.store.database_path
-            self.database_url = None
+        self.store = SQLiteStore(configured)
+        self.database_path = self.store.database_path
         if migrate:
             self.store.migrate()
 
@@ -86,8 +77,9 @@ class WikiClient:
         path: str,
         *,
         as_of: str | None = None,
+        project: str | None = None,
     ) -> dict[str, Any] | None:
-        page = self.store.read_page(path, as_of=as_of)
+        page = self.store.read_page(path, as_of=as_of, project=project)
         if page:
             self._log("read", path=path)
         return page
@@ -113,15 +105,52 @@ class WikiClient:
         *,
         freshness: str | None = "annotate",
         as_of: str | None = None,
+        project: str | None = None,
     ) -> list[dict[str, Any]]:
         hits = self.store.search(
             query,
             num_results=num_results,
             freshness=freshness,
             as_of=as_of,
+            project=project,
         )
         self._log("search", query=query)
         return hits
+
+    def resume(
+        self,
+        project: str,
+        *,
+        query: str | None = None,
+        max_chars: int = 2000,
+        max_references: int = 5,
+        as_of: str | None = None,
+    ) -> dict[str, Any]:
+        from wikibricks.continuity import build_resume_briefing
+
+        result = build_resume_briefing(
+            self.store,
+            project=project,
+            query=query,
+            max_chars=max_chars,
+            max_references=max_references,
+            as_of=as_of,
+        )
+        self._log("resume", path=f"projects/{result.get('project_key') or project}", query=query)
+        return result
+
+    def handoff(
+        self,
+        project: str,
+        payload: dict[str, Any],
+        *,
+        created_by: str = "agent",
+    ) -> dict[str, Any]:
+        from wikibricks.continuity import save_handoff
+
+        result = save_handoff(self, project=project, payload=payload, created_by=created_by)
+        self._log("handoff", path=result["path"])
+        return result
 
     def ingest_session(self, record: SessionRecord):
         return self.store.ingest_session(record)
@@ -246,8 +275,15 @@ class WikiClient:
         path: str,
         depth: int = 1,
         link_types: list[str] | None = None,
+        *,
+        project: str | None = None,
     ) -> list[dict[str, Any]]:
-        return self.store.graph_neighbors(path, depth=depth, link_types=link_types)
+        return self.store.graph_neighbors(
+            path,
+            depth=depth,
+            link_types=link_types,
+            project=project,
+        )
 
     def materialize_index(self) -> str:
         from wikibricks.curation.graph_analysis import analyze_wiki_graph

@@ -30,6 +30,8 @@ _TABLES = (
     "curation_conflicts",
     "archive_pages",
     "session_topics",
+    "projects",
+    "session_projects",
 )
 
 

@@ -32,3 +32,25 @@ sync:
   branch: production
   endpoint: primary
   database: wikibricks
+capture:
+  interval_seconds: 300
+  max_exports_per_tick: 20
+  max_list_pages_per_tick: 5
+  max_tick_seconds: 120
+  request_timeout_seconds: 15
+  export_timeout_seconds: 60
+  local:
+    enabled: false
+    db_path: ~/.omnigent/chat.db
+    user_id: null
+    since_days: 0
+  omnigent_server:
+    enabled: false
+    server: null
+    profile: null
+    user_id: null
+    since_days: 0
+daily:
+  before: []
+  after: []
+projects: {}

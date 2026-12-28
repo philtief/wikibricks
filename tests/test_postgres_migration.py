@@ -1,16 +1,13 @@
 from __future__ import annotations
 
-from uuid import UUID
+from uuid import uuid4
 
-from psycopg.conninfo import conninfo_to_dict, make_conninfo
+import pytest
 
 from wikibricks.cli import main as cli_main
-from wikibricks.client import WikiClient
 from wikibricks.curation import (
-    apply_run,
     build_manifest,
     create_patch,
-    get_or_create_replica_id,
     list_conflicts,
     publish_manifest,
 )
@@ -66,7 +63,7 @@ def test_postgres_migration_preserves_memory_history_and_pending_work(
         reason="Exercise migration of unresolved work.",
     )
     manifest = build_manifest(
-        replica_id=get_or_create_replica_id(source),
+        replica_id=uuid4(),
         input_watermark=1,
         patches=[patch],
     )
@@ -77,7 +74,13 @@ def test_postgres_migration_preserves_memory_history_and_pending_work(
         {"summary": "Migration", "body": "local"},
         source_ids=["session:migration"],
     )
-    assert apply_run(source, UUID(manifest["run_id"]))["counts"] == {"conflict": 1}
+    # Seed the unresolved conflict directly: patches are only applied to SQLite stores now.
+    with source.connection() as conn:
+        conn.execute(
+            "INSERT INTO curation_conflicts (conflict_id, run_id, group_id, details) "
+            "VALUES (%s, %s, %s, '[]')",
+            (uuid4(), manifest["run_id"], patch["group_id"]),
+        )
 
     destination_path = tmp_path / "wikibricks.db"
     report = migrate_postgres(postgres_url, destination_path)
@@ -124,15 +127,6 @@ def test_cli_migrates_postgres_into_a_new_sqlite_file(postgres_url: str, tmp_pat
     )
 
 
-def test_keyword_postgres_dsn_is_never_treated_as_a_local_path(
-    postgres_url: str,
-    tmp_path,
-    monkeypatch,
-):
-    monkeypatch.chdir(tmp_path)
-    dsn = make_conninfo(**conninfo_to_dict(postgres_url))
-
-    client = WikiClient(dsn)
-
-    assert client.database_url == dsn
-    assert list(tmp_path.iterdir()) == []
+def test_keyword_postgres_dsn_is_never_treated_as_a_local_path():
+    with pytest.raises(RuntimeError, match="wikibricks migrate-postgres"):
+        SQLiteStore("host=/tmp user=me dbname=wikibricks")

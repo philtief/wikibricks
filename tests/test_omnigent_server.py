@@ -451,3 +451,433 @@ def test_export_handles_string_content_output_text_and_missing_item_ids() -> Non
         ("item-1", "assistant", "direct output_text answer"),
     ]
 
+
+def test_list_sessions_bounded_early_cutoff_requires_verified_descending_order() -> None:
+    import io
+    import urllib.error
+
+    from wikibricks.omnigent_server import list_sessions_bounded
+
+    pages_desc = {
+        None: {
+            "data": [{"id": "s3", "updated_at": 300}, {"id": "s2", "updated_at": 200}],
+            "last_id": "s2",
+            "has_more": True,
+        },
+        "s2": {
+            "data": [{"id": "s1", "updated_at": 100}],
+            "last_id": "s1",
+            "has_more": False,
+        },
+    }
+
+    def fake_open(pages: dict[str | None, dict[str, Any]], calls: list[str | None]):
+        def opener(req, timeout=None):
+            qs = req.full_url.split("?", 1)[1] if "?" in req.full_url else ""
+            after = None
+            for part in qs.split("&"):
+                if part.startswith("after="):
+                    after = part.split("=", 1)[1]
+            calls.append(after)
+            if after == "expired":
+                raise urllib.error.HTTPError(req.full_url, 410, "Gone", {}, None)
+            return io.BytesIO(json.dumps(pages[after]).encode("utf-8"))
+
+        return opener
+
+    # Strict descending with last_ts (200) < early_cutoff (250) stops after page 1.
+    calls: list[str | None] = []
+    res_desc = list_sessions_bounded(
+        "https://s.invalid",
+        "tok",
+        max_pages=5,
+        early_cutoff_updated_at=250,
+        opener=fake_open(pages_desc, calls),
+    )
+    assert calls == [None]
+    assert res_desc.ordering == "descending"
+    assert res_desc.has_more is False
+
+    # Equal timestamp (last_ts == 200 == early_cutoff) MUST NOT cut off early.
+    calls_eq: list[str | None] = []
+    res_eq = list_sessions_bounded(
+        "https://s.invalid",
+        "tok",
+        max_pages=5,
+        early_cutoff_updated_at=200,
+        opener=fake_open(pages_desc, calls_eq),
+    )
+    assert calls_eq == [None, "s2"]
+    assert len(res_eq.sessions) == 3
+
+    # Ascending order MUST NOT take an early cutoff.
+    pages_asc = {
+        None: {
+            "data": [{"id": "s1", "updated_at": 100}, {"id": "s2", "updated_at": 150}],
+            "last_id": "s2",
+            "has_more": True,
+        },
+        "s2": {
+            "data": [{"id": "s3", "updated_at": 300}],
+            "last_id": "s3",
+            "has_more": False,
+        },
+    }
+    calls_asc: list[str | None] = []
+    res_asc = list_sessions_bounded(
+        "https://s.invalid",
+        "tok",
+        max_pages=5,
+        early_cutoff_updated_at=250,
+        opener=fake_open(pages_asc, calls_asc),
+    )
+    assert calls_asc == [None, "s2"]
+    assert res_asc.ordering == "ascending"
+
+    # Expired continuation cursor returns expired_continuation=True.
+    res_exp = list_sessions_bounded(
+        "https://s.invalid",
+        "tok",
+        start_after="expired",
+        opener=fake_open(pages_desc, []),
+    )
+    assert res_exp.expired_continuation is True
+
+
+def test_incremental_server_capture_handles_pagination_midscan_item_expired_cursor_and_auth_recovery(
+    tmp_path: Path,
+) -> None:
+    import urllib.error
+    from dataclasses import replace
+
+    from wikibricks.capture import (
+        CAPTURE_STATE_OMNIGENT_SERVER,
+        LEASE_CAPTURE_OMNIGENT_SERVER,
+        capture_omnigent_server_tick,
+    )
+    from wikibricks.omnigent_server import ListSessionsPageResult
+
+    db = tmp_path / "capture.db"
+    store = SQLiteStore(db)
+    store.migrate()
+    secret_token = "SUPER_SECRET_TOKEN_999"
+    secret_url = "https://private-og.example.invalid"
+
+    base_cfg = replace(
+        load_config(home=tmp_path, environ={"WIKIBRICKS_DATABASE_PATH": str(db)}),
+        capture_omnigent_server_enabled=True,
+        capture_omnigent_server=secret_url,
+        capture_omnigent_server_profile="test-prof",
+        capture_omnigent_server_user_id="dev",
+        capture_interval_seconds=300,
+        capture_max_exports_per_tick=2,
+        capture_max_list_pages_per_tick=1,
+    )
+
+    # Disabled source issues zero requests.
+    disabled_calls = 0
+
+    def fail_if_called(*args, **kwargs):
+        nonlocal disabled_calls
+        disabled_calls += 1
+        raise AssertionError("disabled source must issue zero requests")
+
+    disabled_res = capture_omnigent_server_tick(
+        store,
+        replace(base_cfg, capture_omnigent_server_enabled=False),
+        now=1000.0,
+        list_bounded_fn=fail_if_called,
+        export_fn=fail_if_called,
+        token_fn=fail_if_called,
+    )
+    assert disabled_res == {"status": "disabled"}
+    assert disabled_calls == 0
+
+    # Multi-tick scan with new item arriving on page 1 mid-scan + equal-timestamp overlap.
+    page1_items = [{"id": "s1", "updated_at": 1000}, {"id": "s2", "updated_at": 1100}]
+    page2_items = [{"id": "s3", "updated_at": 1200}]
+
+    def fake_list(server, token, *, start_after=None, max_pages=1, **kwargs):
+        if start_after is None:
+            return ListSessionsPageResult(
+                sessions=list(page1_items),
+                pages_fetched=1,
+                has_more=True,
+                next_after="p2",
+                truncated=True,
+                ordering="ascending",
+            )
+        if start_after == "p2":
+            return ListSessionsPageResult(
+                sessions=list(page2_items),
+                pages_fetched=1,
+                has_more=False,
+                next_after=None,
+                truncated=False,
+                ordering="unknown",
+            )
+        return ListSessionsPageResult(
+            sessions=[],
+            pages_fetched=0,
+            has_more=False,
+            next_after=None,
+            truncated=False,
+            ordering="unknown",
+            expired_continuation=True,
+        )
+
+    exported_ids: list[str] = []
+
+    def fake_export(server, session_id, **kwargs):
+        exported_ids.append(session_id)
+        ts = next(
+            item["updated_at"]
+            for item in (page1_items + page2_items)
+            if item["id"] == session_id
+        )
+        return _lines(session_id, ts, user_text=f"work on {session_id}")
+
+    # Tick 1: fetches page 1, exports s1 and s2, leaves scan active (committed cursor NOT promoted yet!)
+    t1 = capture_omnigent_server_tick(
+        store,
+        base_cfg,
+        now=2000.0,
+        list_bounded_fn=fake_list,
+        export_fn=fake_export,
+        token_fn=lambda profile, **kw: secret_token,
+    )
+    assert t1["status"] == "in_progress"
+    assert t1["imported"] == 2
+    assert store.get_sync_cursor(f"omnigent-server:{secret_url}") == {}
+
+    # Mid-scan: new item s_mid arrives on page 1 with timestamp 1050 (< 1200)!
+    page1_items.append({"id": "s_mid", "updated_at": 1050})
+
+    # Tick 2: fetches page 2 (s3), exports s3, needs head verify on next tick (max_pages=1 used up)
+    t2 = capture_omnigent_server_tick(
+        store,
+        base_cfg,
+        now=2005.0,
+        list_bounded_fn=fake_list,
+        export_fn=fake_export,
+        token_fn=lambda profile, **kw: secret_token,
+    )
+    assert t2["status"] == "in_progress"
+    assert t2["imported"] == 1
+
+    # Tick 3: head check discovers s_mid without re-exporting s1/s2, promotes committed cursor to (1200, s3)!
+    t3 = capture_omnigent_server_tick(
+        store,
+        base_cfg,
+        now=2010.0,
+        list_bounded_fn=fake_list,
+        export_fn=fake_export,
+        token_fn=lambda profile, **kw: secret_token,
+    )
+    assert t3["status"] == "ok"
+    assert t3["imported"] == 1
+    assert exported_ids == ["s1", "s2", "s3", "s_mid"]
+    assert store.get_sync_cursor(f"omnigent-server:{secret_url}") == {
+        "updated_at": 1200,
+        "id": "s3",
+    }
+
+    # Equal-timestamp overlap: session "0-same-sec" arrives at updated_at == 1200 (< "s3" lexicographically!).
+    page2_items.append({"id": "0-same-sec", "updated_at": 1200})
+
+    def single_page_all(server, token, **kwargs):
+        return ListSessionsPageResult(
+            sessions=list(page1_items + page2_items),
+            pages_fetched=1,
+            has_more=False,
+            next_after=None,
+            truncated=False,
+            ordering="unknown",
+        )
+
+    t4 = capture_omnigent_server_tick(
+        store,
+        base_cfg,
+        now=2400.0,
+        list_bounded_fn=single_page_all,
+        export_fn=fake_export,
+        token_fn=lambda profile, **kw: secret_token,
+    )
+    assert t4["status"] == "ok"
+    assert t4["imported"] == 1
+    assert "0-same-sec" in exported_ids
+
+    # Repeated delivery of identical list does zero redundant exports.
+    t5 = capture_omnigent_server_tick(
+        store,
+        base_cfg,
+        now=2800.0,
+        list_bounded_fn=single_page_all,
+        export_fn=fake_export,
+        token_fn=lambda profile, **kw: secret_token,
+    )
+    assert t5["status"] == "ok"
+    assert t5["imported"] == 0
+
+    # Auth failure records sanitized auth_required category, never leaks token/URL, backs off, and recovers.
+    def auth_fail(server, token, **kwargs):
+        raise urllib.error.HTTPError(f"{secret_url}/v1/sessions?token={secret_token}", 401, "Unauthorized", {}, None)
+
+    t6 = capture_omnigent_server_tick(
+        store,
+        base_cfg,
+        now=3200.0,
+        list_bounded_fn=auth_fail,
+        export_fn=fake_export,
+        token_fn=lambda profile, **kw: secret_token,
+    )
+    assert t6["status"] == "error"
+    assert t6["error_category"] == "auth_required"
+    assert t6["action_required"] is True
+    state_json = json.dumps(store.get_sync_cursor(CAPTURE_STATE_OMNIGENT_SERVER))
+    assert secret_token not in state_json
+    assert secret_url not in state_json
+    assert store.get_sync_cursor(CAPTURE_STATE_OMNIGENT_SERVER)["last_success_at"] == 2800.0
+
+    # Backoff prevents retry storm at now=3500 (< 3200 + 1800).
+    t7 = capture_omnigent_server_tick(
+        store,
+        base_cfg,
+        now=3500.0,
+        list_bounded_fn=fail_if_called,
+        export_fn=fail_if_called,
+        token_fn=fail_if_called,
+    )
+    assert t7 == {"status": "not_due"}
+
+    # After backoff expires (now=5100), recovery clears error state and preserves progress.
+    t8 = capture_omnigent_server_tick(
+        store,
+        base_cfg,
+        now=5100.0,
+        list_bounded_fn=single_page_all,
+        export_fn=fake_export,
+        token_fn=lambda profile, **kw: secret_token,
+    )
+    assert t8["status"] == "ok"
+    recovered = store.get_sync_cursor(CAPTURE_STATE_OMNIGENT_SERVER)
+    assert recovered["consecutive_failures"] == 0
+    assert recovered["last_error_category"] is None
+
+    # Concurrent worker contention: holding the source lease causes second worker to return busy.
+    assert store.acquire_lease(LEASE_CAPTURE_OMNIGENT_SERVER, "worker-1", 300, now=6000.0)
+    try:
+        busy = capture_omnigent_server_tick(
+            store,
+            base_cfg,
+            now=6000.0,
+            force=True,
+            list_bounded_fn=fail_if_called,
+            export_fn=fail_if_called,
+            token_fn=fail_if_called,
+        )
+        assert busy == {"status": "busy"}
+    finally:
+        assert store.release_lease(LEASE_CAPTURE_OMNIGENT_SERVER, "worker-1")
+
+
+def test_incremental_server_capture_expired_continuation_and_partial_export_failure(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    from wikibricks.capture import CAPTURE_STATE_OMNIGENT_SERVER, capture_omnigent_server_tick
+    from wikibricks.omnigent_server import ListSessionsPageResult
+
+    db = tmp_path / "recover.db"
+    store = SQLiteStore(db)
+    store.migrate()
+    cfg = replace(
+        load_config(home=tmp_path, environ={"WIKIBRICKS_DATABASE_PATH": str(db)}),
+        capture_omnigent_server_enabled=True,
+        capture_omnigent_server="https://og.example.invalid",
+        capture_omnigent_server_profile="prof",
+        capture_omnigent_server_user_id="dev",
+        capture_max_exports_per_tick=5,
+        capture_max_list_pages_per_tick=1,
+    )
+
+    # Seed an expired continuation cursor on an unfinished scan.
+    store.set_sync_cursor(
+        CAPTURE_STATE_OMNIGENT_SERVER,
+        {
+            "status": "in_progress",
+            "scan": {
+                "active": True,
+                "next_after": "expired-token",
+                "has_more": True,
+                "pending": [],
+                "exported_versions": {},
+            },
+        },
+    )
+    items = [{"id": "a", "updated_at": 100}, {"id": "b", "updated_at": 200}]
+    list_calls: list[str | None] = []
+
+    def list_with_expiry(server, token, *, start_after=None, **kwargs):
+        list_calls.append(start_after)
+        if start_after == "expired-token":
+            return ListSessionsPageResult(
+                sessions=[],
+                pages_fetched=0,
+                has_more=False,
+                next_after=None,
+                truncated=False,
+                ordering="unknown",
+                expired_continuation=True,
+            )
+        return ListSessionsPageResult(
+            sessions=list(items),
+            pages_fetched=1,
+            has_more=False,
+            next_after=None,
+            truncated=False,
+            ordering="ascending",
+        )
+
+    fail_b = True
+
+    def flaky_export(server, session_id, **kwargs):
+        if session_id == "b" and fail_b:
+            raise RuntimeError("export interrupted")
+        ts = 100 if session_id == "a" else 200
+        return _lines(session_id, ts, user_text=f"session {session_id}")
+
+    first = capture_omnigent_server_tick(
+        store,
+        cfg,
+        now=1000.0,
+        list_bounded_fn=list_with_expiry,
+        export_fn=flaky_export,
+        token_fn=lambda p, **kw: "tok",
+    )
+    # Expired cursor reset to head (None), exported "a", failed on "b", cursor did NOT advance past "a"!
+    assert list_calls == ["expired-token", None]
+    assert first["status"] == "error"
+    assert first["imported"] == 1
+    assert store.get_sync_cursor("omnigent-server:https://og.example.invalid") == {
+        "updated_at": 100,
+        "id": "a",
+    }
+
+    # On recovery after backoff, "b" finishes and cursor advances cleanly to (200, "b").
+    fail_b = False
+    second = capture_omnigent_server_tick(
+        store,
+        cfg,
+        now=1400.0,
+        list_bounded_fn=list_with_expiry,
+        export_fn=flaky_export,
+        token_fn=lambda p, **kw: "tok",
+    )
+    assert second["status"] == "ok"
+    assert second["imported"] == 1
+    assert store.get_sync_cursor("omnigent-server:https://og.example.invalid") == {
+        "updated_at": 200,
+        "id": "b",
+    }

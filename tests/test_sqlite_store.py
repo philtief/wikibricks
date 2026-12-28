@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from wikibricks.models import SessionEvent, SessionRecord
-from wikibricks.storage.content import MAX_SEARCH_CHUNK_BYTES
+from wikibricks.storage.content import MAX_SEARCH_CHUNK_BYTES, iter_search_chunks
 from wikibricks.storage.search import select_hits
 from wikibricks.storage.sqlite_store import SQLiteStore
 
@@ -118,11 +118,7 @@ def test_25mb_session_event_round_trips_and_searches(store: SQLiteStore):
 
     assert store.read_session_events("omnigent", "conversation-1")[0].content == content
     assert store.search(marker)[0]["path"].startswith("omnigent-sessions/")
-    with store.connection() as conn:
-        largest = conn.execute(
-            "SELECT max(length(CAST(chunk_text AS BLOB))) FROM session_search_chunks"
-        ).fetchone()[0]
-    assert largest <= MAX_SEARCH_CHUNK_BYTES
+    assert max(len(chunk.encode()) for _, _, chunk in iter_search_chunks(content)) <= MAX_SEARCH_CHUNK_BYTES
 
 
 def test_two_store_instances_write_without_duplicate_versions(tmp_path: Path):

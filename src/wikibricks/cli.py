@@ -5,36 +5,21 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-import time
+from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.error import HTTPError
 from uuid import UUID
 
 from wikibricks.adapters.jsonl import iter_jsonl_sessions
 from wikibricks.adapters.meeting_notes import iter_note_files, note_to_session
-from wikibricks.adapters.omnigent import (
-    conversation_to_session,
-    is_syncable_conversation,
-    load_conversations,
-)
 from wikibricks.adapters.omnigent_export import export_to_session
-from wikibricks.omnigent_server import export_session, list_sessions, resolve_token
+from wikibricks.omnigent_server import export_session, list_project_names, list_sessions, resolve_token
 from wikibricks.storage.sqlite_store import SQLiteStore
-from wikibricks.storage.targets import is_postgres_target
 
 if TYPE_CHECKING:
     from wikibricks.config import WikiBricksConfig
 
 DEFAULT_OMNIGENT_DB = Path.home() / ".omnigent" / "chat.db"
-
-
-def _store(target: str | Path | None):
-    if is_postgres_target(target):
-        from wikibricks.postgres_store import PostgresStore
-
-        return PostgresStore(target)
-    return SQLiteStore(target)
 
 
 def _target(args: argparse.Namespace) -> str | Path:
@@ -49,49 +34,26 @@ def import_omnigent(
     since_days: int = 0,
     limit: int = 0,
 ) -> dict[str, int]:
-    if not db_path.exists():
-        raise FileNotFoundError(f"Omnigent store not found: {db_path}")
-    store = _store(database_url)
+    from wikibricks.capture import import_local_omnigent_db
+
+    store = SQLiteStore(database_url)
     store.migrate()
-    target = f"omnigent:{db_path.resolve()}"
-    saved = store.get_sync_cursor(target)
-    cursor = None
-    if "updated_at" in saved and "conversation_id" in saved:
-        cursor = (int(saved["updated_at"]), str(saved["conversation_id"]))
-    since_epoch = int(time.time() - since_days * 86400) if since_days else None
-    conversations = load_conversations(
-        db_path,
-        cursor=cursor,
-        since_epoch=since_epoch,
+    outcome = import_local_omnigent_db(
+        store,
+        db_path=db_path,
+        user_id=user_id,
+        since_days=since_days,
         limit=limit,
+        use_lease=True,
     )
-    result = {"scanned": len(conversations), "imported": 0, "skipped": 0, "errors": 0}
-    last_cursor = cursor
-    for conversation in conversations:
-        try:
-            if is_syncable_conversation(conversation):
-                record = conversation_to_session(conversation, user_id=user_id)
-                store.ingest_session(record)
-                result["imported"] += 1
-            else:
-                result["skipped"] += 1
-            last_cursor = (
-                int(conversation.get("updated_at") or 0),
-                str(conversation["conversation_id"]),
-            )
-        except Exception as exc:
-            result["errors"] += 1
-            print(
-                f"conversation {conversation.get('conversation_id', '?')}: {exc}",
-                file=sys.stderr,
-            )
-            break
-    if last_cursor is not None:
-        store.set_sync_cursor(
-            target,
-            {"updated_at": last_cursor[0], "conversation_id": last_cursor[1]},
-        )
-    return result
+    if outcome.get("status") == "busy":
+        raise RuntimeError("Local Omnigent capture is currently busy in another worker")
+    return {
+        "scanned": int(outcome["scanned"]),
+        "imported": int(outcome["imported"]),
+        "skipped": int(outcome["skipped"]),
+        "errors": int(outcome["errors"]),
+    }
 
 
 def import_jsonl(
@@ -99,7 +61,7 @@ def import_jsonl(
     database_url: str | Path | None,
     source: Path,
 ) -> dict[str, int]:
-    store = _store(database_url)
+    store = SQLiteStore(database_url)
     store.migrate()
     result = {"scanned": 0, "imported": 0, "errors": 0}
     with source.open() as handle:
@@ -123,7 +85,7 @@ def import_notes(
     source: Path,
     user_id: str,
 ) -> dict[str, int]:
-    store = _store(database_url)
+    store = SQLiteStore(database_url)
     store.migrate()
     result = {"scanned": 0, "imported": 0, "errors": 0}
     for note in iter_note_files(source):
@@ -146,66 +108,23 @@ def import_omnigent_server(
     since_days: int = 0,
     limit: int = 0,
 ) -> dict[str, int]:
-    store = _store(database_url)
+    from wikibricks.capture import import_omnigent_server_manual
+
+    store = SQLiteStore(database_url)
     store.migrate()
-    target = f"omnigent-server:{server}"
-    saved = store.get_sync_cursor(target)
-    token = resolve_token(profile)
-    try:
-        listed_sessions = list_sessions(server, token)
-    except HTTPError as error:
-        if error.code not in (401, 403):
-            raise
-        token = resolve_token(profile)
-        listed_sessions = list_sessions(server, token)
-    since_epoch = int(time.time() - since_days * 86400) if since_days else None
-
-    def source_updated_at(session: dict[str, Any]) -> int:
-        try:
-            return int(session.get("updated_at") or 0)
-        except (TypeError, ValueError):
-            return 0
-
-    cursor = (int(saved.get("updated_at") or 0), str(saved.get("id") or ""))
-
-    def key(session: dict[str, Any]) -> tuple[int, str]:
-        return (source_updated_at(session), str(session.get("id") or ""))
-
-    selected = [
-        session
-        for session in listed_sessions
-        if source_updated_at(session) > 0
-        and (
-            key(session) > cursor
-            or (since_epoch is not None and source_updated_at(session) >= since_epoch)
-        )
-    ]
-    selected.sort(key=key)
-    if limit:
-        selected = selected[:limit]
-
-    result = {"scanned": len(selected), "imported": 0, "skipped": 0, "errors": 0}
-    for session in selected:
-        updated_at, session_id = key(session)
-        try:
-            record = export_to_session(
-                export_session(server, session_id),
-                user_id=user_id,
-                server=server,
-            )
-            if record is None:
-                result["skipped"] += 1
-            else:
-                store.ingest_session(record)
-                result["imported"] += 1
-        except Exception as exc:
-            result["errors"] += 1
-            print(f"session {session_id or '?'}: {exc}", file=sys.stderr)
-            break
-        if key(session) > cursor:
-            cursor = key(session)
-            store.set_sync_cursor(target, {"updated_at": updated_at, "id": session_id})
-    return result
+    return import_omnigent_server_manual(
+        store,
+        server=server,
+        profile=profile,
+        user_id=user_id,
+        since_days=since_days,
+        limit=limit,
+        list_fn=list_sessions,
+        export_fn=export_session,
+        token_fn=resolve_token,
+        convert_fn=export_to_session,
+        project_names_fn=list_project_names,
+    )
 
 
 def _print_json(value: Any) -> None:
@@ -221,9 +140,10 @@ def build_parser(config: "WikiBricksConfig | None" = None) -> argparse.ArgumentP
     parser.add_argument(
         "--database-url",
         default=config.database_url,
-        help="Optional PostgreSQL connection URL",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument("--database-path", type=Path, default=config.database_path)
+    parser.add_argument("--version", action="version", version=f"%(prog)s {version('wikibricks')}")
     commands = parser.add_subparsers(dest="command", required=True)
 
     init = commands.add_parser("init", help="Initialize the local memory database")
@@ -236,15 +156,49 @@ def build_parser(config: "WikiBricksConfig | None" = None) -> argparse.ArgumentP
         choices=("omnigent",),
         help="Compatibility alias that requires Omnigent 0.11.0 or newer",
     )
+    install.add_argument(
+        "--daily",
+        action="store_true",
+        help="Also schedule the daily backup, curation, and sync job",
+    )
     install.set_defaults(handler=_command_install)
+
+    daily = commands.add_parser("daily", help="Run the daily job now, at most once a day")
+    daily.add_argument("--force", action="store_true", help="Run again even if today's run succeeded")
+    daily.set_defaults(handler=_command_daily)
 
     search = commands.add_parser("search", help="Search local memory")
     search.add_argument("query")
     search.add_argument("-k", type=int, default=config.search_default_results)
+    search.add_argument("--project", default=None, help="Optional project key to scope search")
     search.set_defaults(handler=_command_search)
+
+    resume = commands.add_parser("resume", help="Build a bounded resume briefing for a project")
+    resume.add_argument("--project", required=True, help="Explicit project key or unambiguous label")
+    resume.add_argument("--query", default=None, help="Optional focus query within the project")
+    resume.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output")
+    resume.set_defaults(handler=_command_resume)
+
+    handoff = commands.add_parser("handoff", help="Save a guarded structured project checkpoint")
+    handoff.add_argument("--project", required=True, help="Project key for the checkpoint")
+    handoff.add_argument(
+        "--stdin",
+        action="store_true",
+        required=True,
+        help="Read the structured checkpoint JSON object from stdin",
+    )
+    handoff.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output")
+    handoff.set_defaults(handler=_command_handoff)
 
     check = commands.add_parser("check", help="Validate local database invariants")
     check.set_defaults(handler=_command_check)
+
+    doctor = commands.add_parser(
+        "doctor",
+        help="Run a read-only, offline health check across database, clients, capture, sync, and review",
+    )
+    doctor.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output")
+    doctor.set_defaults(handler=_command_doctor)
 
     curate = commands.add_parser("curate", help="Run deterministic local curation")
     curate.add_argument(
@@ -330,7 +284,6 @@ def build_parser(config: "WikiBricksConfig | None" = None) -> argparse.ArgumentP
         default=100,
         help="Maximum batches pushed by --drain (default: 100)",
     )
-    lakebase.add_argument("--pull-curated", action="store_true")
     lakebase.add_argument(
         "--pull-patches",
         action="store_true",
@@ -377,6 +330,26 @@ def build_parser(config: "WikiBricksConfig | None" = None) -> argparse.ArgumentP
         choices=("keep_local", "accept_remote", "merged", "defer"),
     )
     resolve.set_defaults(handler=_command_sync_resolve)
+
+    review = sync_targets.add_parser(
+        "review",
+        help="Preview or safely decide one curation patch group",
+    )
+    review.add_argument("run_id", type=UUID)
+    review.add_argument("group_id", type=UUID)
+    review.add_argument(
+        "--action",
+        choices=("approve", "keep-local", "defer"),
+        default=None,
+        help="Single-group decision (omit for read-only preview)",
+    )
+    review.add_argument(
+        "--preview-id",
+        default=None,
+        help="Deterministic preview ID from preview output (required with --action)",
+    )
+    review.add_argument("--json", action="store_true", dest="as_json")
+    review.set_defaults(handler=_command_sync_review)
     return parser
 
 
@@ -386,6 +359,12 @@ def _command_init(args: argparse.Namespace) -> int:
     initialize_database(_target(args))
     print("WikiBricks local schema is ready.")
     return 0
+
+
+_RESTART_NOTE = (
+    "Running WikiBricks MCP servers keep the old version until their client "
+    "restarts or reconnects them."
+)
 
 
 def _command_install(args: argparse.Namespace) -> int:
@@ -398,14 +377,81 @@ def _command_install(args: argparse.Namespace) -> int:
         if args.install_target == "omnigent"
         else install_integrations()
     )
-    _print_json(result)
+    if args.daily:
+        from wikibricks.daily import install_daily
+
+        result["daily"] = install_daily()
+    _print_json({**result, "restart_note": _RESTART_NOTE})
     return 0
 
 
+def _command_daily(args: argparse.Namespace) -> int:
+    from dataclasses import replace
+
+    from wikibricks.config import load_config
+    from wikibricks.daily import run_daily
+
+    config = replace(load_config(), database_path=args.database_path, database_url=args.database_url)
+    return run_daily(config, force=args.force)
+
+
 def _command_search(args: argparse.Namespace) -> int:
-    store = _store(_target(args))
+    store = SQLiteStore(_target(args))
     store.migrate()
-    _print_json(store.search(args.query, num_results=args.k))
+    _print_json(store.search(args.query, num_results=args.k, project=args.project))
+    return 0
+
+
+def _command_resume(args: argparse.Namespace) -> int:
+    from wikibricks.continuity import build_resume_briefing
+
+    store = SQLiteStore(_target(args))
+    store.migrate()
+    briefing = build_resume_briefing(store, project=args.project, query=args.query)
+    if args.as_json:
+        _print_json(briefing)
+    else:
+        print(briefing["briefing"])
+    return 1 if briefing["status"] == "ambiguous" else 0
+
+
+def _command_handoff(args: argparse.Namespace) -> int:
+    from wikibricks.client import WikiClient
+    from wikibricks.continuity import VersionConflictError, save_handoff
+    from wikibricks.projects import AmbiguousProjectError
+
+    raw = sys.stdin.read()
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        print(f"Invalid handoff JSON: {exc}", file=sys.stderr)
+        return 2
+
+    client = WikiClient(_target(args))
+    try:
+        result = save_handoff(
+            client,
+            project=args.project,
+            payload=payload,
+            created_by="cli",
+        )
+    except (VersionConflictError, AmbiguousProjectError) as exc:
+        if args.as_json:
+            _print_json({"status": "conflict", "error": str(exc)})
+        else:
+            print(str(exc), file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    if args.as_json:
+        _print_json(result)
+    else:
+        print(
+            f"Saved checkpoint {result['path']} (version {result['version']}, "
+            f"status: {result['status']}). {result['sync_note']}"
+        )
     return 0
 
 
@@ -415,6 +461,17 @@ def _command_check(args: argparse.Namespace) -> int:
     result = check_database(_target(args))
     _print_json(result)
     return 0 if result["ok"] else 1
+
+
+def _command_doctor(args: argparse.Namespace) -> int:
+    from wikibricks.doctor import build_doctor_report, render_doctor_text
+
+    report = build_doctor_report(_target(args))
+    if args.as_json:
+        _print_json(report)
+    else:
+        print(render_doctor_text(report))
+    return int(report["exit_code"])
 
 
 def _command_curate(args: argparse.Namespace) -> int:
@@ -512,15 +569,25 @@ def _command_import_omnigent_server(args: argparse.Namespace) -> int:
 
 
 def _command_sync_lakebase(args: argparse.Namespace) -> int:
+    from wikibricks.automation import record_remote_sync
+    from wikibricks.config import load_config
+
+    local = SQLiteStore(_target(args))
+    local.migrate()
+    config = load_config()
+    with record_remote_sync(local, max_backoff_seconds=config.sync_interval_hours * 3600):
+        result = _sync_lakebase(local, args, apply_policy=config.sync_apply_policy)
+    _print_json(result)
+    return 0
+
+
+def _sync_lakebase(local: Any, args: argparse.Namespace, *, apply_policy: str) -> dict[str, Any]:
     from wikibricks.remote.lakebase import (
         LakebaseTarget,
-        pull_curated_snapshot,
         pull_curation_patches,
         sync_to_archive,
     )
 
-    local = _store(_target(args))
-    local.migrate()
     target = LakebaseTarget(
         project=args.project,
         branch=args.branch,
@@ -536,17 +603,13 @@ def _command_sync_lakebase(args: argparse.Namespace) -> int:
         drain=args.drain,
         max_batches=args.max_batches,
     )
-    if args.pull_curated:
-        remote_url = target.fresh_database_url()
-        result["curated_pages_imported"] = pull_curated_snapshot(local, remote_url)
     if args.pull_patches or args.apply_patches:
         remote_url = target.fresh_database_url()
         result["curation"] = pull_curation_patches(local, remote_url)
     if args.apply_patches:
         from wikibricks.automation import apply_pending_runs
-        from wikibricks.config import load_config
 
-        applied = apply_pending_runs(local, policy=load_config().sync_apply_policy)
+        applied = apply_pending_runs(local, policy=apply_policy)
         result["applied"] = {
             "runs": [
                 {"run_id": item["run_id"], "counts": item["counts"]}
@@ -554,14 +617,13 @@ def _command_sync_lakebase(args: argparse.Namespace) -> int:
             ],
             "kept_local_runs": applied["kept_local_runs"],
         }
-    _print_json(result)
-    return 0
+    return result
 
 
 def _command_sync_replica(args: argparse.Namespace) -> int:
     from wikibricks.curation_sync import get_or_create_replica_id
 
-    store = _store(_target(args))
+    store = SQLiteStore(_target(args))
     _print_json({"replica_id": str(get_or_create_replica_id(store))})
     return 0
 
@@ -569,7 +631,7 @@ def _command_sync_replica(args: argparse.Namespace) -> int:
 def _command_sync_plan(args: argparse.Namespace) -> int:
     from wikibricks.curation_sync import plan_run
 
-    store = _store(_target(args))
+    store = SQLiteStore(_target(args))
     _print_json(plan_run(store, args.run_id, policy=args.policy))
     return 0
 
@@ -577,7 +639,7 @@ def _command_sync_plan(args: argparse.Namespace) -> int:
 def _command_sync_apply(args: argparse.Namespace) -> int:
     from wikibricks.curation_sync import apply_run
 
-    store = _store(_target(args))
+    store = SQLiteStore(_target(args))
     _print_json(apply_run(store, args.run_id, policy=args.policy))
     return 0
 
@@ -585,7 +647,7 @@ def _command_sync_apply(args: argparse.Namespace) -> int:
 def _command_sync_conflicts(args: argparse.Namespace) -> int:
     from wikibricks.curation_sync import list_conflicts
 
-    store = _store(_target(args))
+    store = SQLiteStore(_target(args))
     _print_json(list_conflicts(store))
     return 0
 
@@ -593,7 +655,7 @@ def _command_sync_conflicts(args: argparse.Namespace) -> int:
 def _command_sync_resolve(args: argparse.Namespace) -> int:
     from wikibricks.curation_sync import resolve_conflict
 
-    store = _store(_target(args))
+    store = SQLiteStore(_target(args))
     _print_json(
         resolve_conflict(
             store,
@@ -602,6 +664,96 @@ def _command_sync_resolve(args: argparse.Namespace) -> int:
             action=args.action,
         )
     )
+    return 0
+
+
+def interactive_confirm(prompt: str) -> bool:
+    """Ask at a terminal; anything other than an explicit yes declines."""
+    if not sys.stdin.isatty():
+        return False
+    try:
+        answer = input(prompt)
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer.strip().lower() in {"y", "yes"}
+
+
+def _command_sync_review(args: argparse.Namespace) -> int:
+    from wikibricks.curation_sync import (
+        ReviewPreviewError,
+        preview_group,
+        render_group_preview_text,
+        review_group,
+    )
+
+    if args.action is not None and not (args.preview_id and str(args.preview_id).strip()):
+        print("--preview-id is required when --action is specified", file=sys.stderr)
+        return 2
+    if args.action is None and args.preview_id:
+        print("--preview-id requires --action approve|keep-local|defer", file=sys.stderr)
+        return 2
+
+    store = SQLiteStore(_target(args))
+    try:
+        if args.action is None:
+            preview = preview_group(store, args.run_id, args.group_id)
+            if args.as_json:
+                _print_json(preview)
+            else:
+                print(render_group_preview_text(preview))
+            return 0
+
+        if args.action == "defer":
+            result = review_group(
+                store,
+                args.run_id,
+                args.group_id,
+                action="defer",
+                preview_id=args.preview_id,
+            )
+            if args.as_json:
+                _print_json(result)
+            else:
+                print(f"Deferred group {args.group_id} (no changes written).")
+            return 0
+
+        # Mutating decision (approve or keep-local): verify preview first, then require interactive confirmation.
+        preview = preview_group(store, args.run_id, args.group_id)
+        if preview["state"] != "already_processed" and args.preview_id != preview["preview_id"]:
+            print(
+                "Error (preview_changed): preview_id does not match current local state; "
+                f"re-run `wikibricks sync review {args.run_id} {args.group_id}` first.",
+                file=sys.stderr,
+            )
+            return 1
+
+        prompt = (
+            f"Confirm {args.action} for run {args.run_id} group {args.group_id} "
+            f"(preview {args.preview_id})? [y/N]: "
+        )
+        if not interactive_confirm(prompt):
+            print("Canceled. No changes written.", file=sys.stderr)
+            return 1
+
+        result = review_group(
+            store,
+            args.run_id,
+            args.group_id,
+            action=args.action,
+            preview_id=args.preview_id,
+        )
+    except KeyError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except ReviewPreviewError as exc:
+        print(f"Error ({exc.code}): {exc}", file=sys.stderr)
+        return 1
+
+    if args.as_json:
+        _print_json(result)
+    else:
+        suffix = " (already processed; no duplicate writes)" if result.get("replayed") else ""
+        print(f"Group {args.group_id}: {result['status']}{suffix}")
     return 0
 
 

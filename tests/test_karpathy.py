@@ -29,9 +29,9 @@ def test_frontmatter_and_path_mapping_support_plain_markdown():
     )
 
 
-def test_fixture_import_is_complete_linked_and_idempotent(postgres_url: str):
+def test_fixture_import_is_complete_linked_and_idempotent(tmp_path: Path):
     pages, edges = build_pages_and_edges(FIXTURE)
-    wiki = WikiClient(postgres_url)
+    wiki = WikiClient(tmp_path / "wiki.db")
 
     assert wiki.write_pages(pages) == 6
     assert wiki.commit_edges(edges) == len(edges)
@@ -51,18 +51,17 @@ def test_fixture_import_is_complete_linked_and_idempotent(postgres_url: str):
     assert len(wiki.history("topics/databricks")) == 1
 
 
-def test_postgres_export_round_trips_pages_and_typed_links(
-    postgres_url: str,
+def test_export_round_trips_pages_and_typed_links(
     tmp_path: Path,
 ):
     pages, edges = build_pages_and_edges(FIXTURE)
-    wiki = WikiClient(postgres_url)
+    wiki = WikiClient(tmp_path / "wiki.db")
     wiki.write_pages(pages)
     wiki.commit_edges(edges)
 
     exported_pages, exported_edges = fetch_pages_and_edges(wiki)
-    assert write_pages(tmp_path, exported_pages, exported_edges) == 6
-    round_trip_pages, round_trip_edges = build_pages_and_edges(tmp_path)
+    assert write_pages(tmp_path / "export", exported_pages, exported_edges) == 6
+    round_trip_pages, round_trip_edges = build_pages_and_edges(tmp_path / "export")
 
     assert {page["path"] for page in round_trip_pages} == {
         page["path"] for page in pages

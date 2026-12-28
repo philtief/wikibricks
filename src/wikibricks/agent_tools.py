@@ -45,6 +45,9 @@ def make_agent_tools(
         page_type: str = "concept",
         tags: list[str] | None = None,
         created_by: str = "agent",
+        expected_version: int | None = None,
+        source_paths: list[str] | None = None,
+        harness: str | None = None,
     ) -> dict:
         """Create or update a wiki page (archives previous version to history).
 
@@ -57,17 +60,79 @@ def make_agent_tools(
             page_type: One of ``entity``, ``concept``, ``synthesis``, ``comparison``.
             tags: Optional list of tag strings.
             created_by: Attribution recorded on the page.
+            expected_version: Optional optimistic concurrency version guard
+                (required for ``projects/<key>/handoff`` checkpoints; 0 for new).
+            source_paths: Optional list of up to 5 referenced memory paths.
+            harness: Optional runtime attribution recorded on checkpoints.
 
         Returns:
-            ``{"path": <path>, "status": "ok"}``.
+            ``{"path": <path>, "status": "ok"}`` for ordinary writes, or a
+            guarded write acknowledgment for checkpoints and versioned writes.
         """
-        content = {"summary": summary, "body": body}
-        client.write_page(
-            path, title, content,
+        from wikibricks.continuity import SYNC_NOTICE, is_checkpoint_path, write_checkpoint_page
+
+        if is_checkpoint_path(path):
+            return write_checkpoint_page(
+                client,
+                path=path,
+                title=title,
+                summary=summary,
+                body=body,
+                page_type=page_type,
+                tags=tags,
+                created_by=created_by,
+                expected_version=expected_version,
+                source_paths=source_paths,
+                harness=harness,
+            )
+
+        content: dict = {"summary": summary, "body": body}
+        if harness is not None:
+            content["harness"] = harness
+        validated_sources: list[str] = []
+        curated_pages: list[dict] = []
+        if source_paths is not None:
+            from wikibricks.continuity import _validate_source_paths
+
+            validated_sources, curated_pages, _sessions = _validate_source_paths(
+                client.store, source_paths
+            )
+            if validated_sources:
+                content["source_paths"] = validated_sources
+
+        message = client.write_page(
+            path,
+            title,
+            content,
             page_type=page_type,
             created_by=created_by,
             tags=tags or [],
+            source_ids=validated_sources or None,
+            expected_version=expected_version,
         )
+        if curated_pages:
+            state = client.store.current_page_state(path)
+            if state:
+                client.commit_edges(
+                    [
+                        {
+                            "source_page_id": state["page_id"],
+                            "target_page_id": target["page_id"],
+                            "link_type": "cites",
+                            "origin": "manual",
+                        }
+                        for target in curated_pages
+                        if target["page_id"] != state["page_id"]
+                    ]
+                )
+        if expected_version is not None:
+            state = client.store.current_page_state(path)
+            return {
+                "path": path,
+                "status": "unchanged" if message.startswith("Wiki page unchanged:") else "ok",
+                "version": int(state["version"]) if state else 1,
+                "sync_note": SYNC_NOTICE,
+            }
         return {"path": path, "status": "ok"}
 
     def wiki_promote_answer(

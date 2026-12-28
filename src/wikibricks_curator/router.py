@@ -19,6 +19,13 @@ _ROUTER_PROMPT = files("wikibricks_curator").joinpath("resources", "router.md")
 _ROUTER_SCHEMA = files("wikibricks_curator").joinpath("resources", "router.schema.json")
 # One long line, such as the attendee list of a large meeting, must not fill the excerpt.
 _EXCERPT_LINE_CHARS = 200
+_TOKEN_SPLIT = re.compile(r"[^a-z0-9]+")
+_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "project", "projects", "topic", "topics",
+        "notes", "meeting", "meetings", "sync", "update", "review", "call", "demo",
+    }
+)  # fmt: skip
 
 
 def _normalize(value: str) -> str:
@@ -63,6 +70,43 @@ def _sessions(conn: Any, ids: list[str], max_chars: int) -> list[dict[str, str]]
         }
         for row in sorted(rows, key=lambda row: ids.index(row["session_id"]))
     ]
+
+
+def _full_texts(conn: Any, ids: list[str]) -> dict[str, str]:
+    """Session title plus all stored event text, lower-cased, for the route support check."""
+    if not ids:
+        return {}
+    placeholders = ",".join("?" for _ in ids)
+    texts: dict[str, list[str]] = {}
+    # A meeting often names its topic only in the title, never in the transcript.
+    for session_id, title in conn.execute(
+        f"SELECT session_id, title FROM sessions WHERE session_id IN ({placeholders})",
+        ids,
+    ):
+        if title:
+            texts.setdefault(session_id, []).append(str(title))
+    for session_id, content in conn.execute(
+        "SELECT e.session_id, v.content FROM session_events e "
+        "JOIN session_event_versions v ON v.version_id = e.current_version_id "
+        f"WHERE e.active = 1 AND e.session_id IN ({placeholders})",
+        ids,
+    ):
+        texts.setdefault(session_id, []).append(str(content))
+    return {session_id: "\n".join(parts).lower() for session_id, parts in texts.items()}
+
+
+def _distinctive_tokens(path: str, title: str, generic: set[str]) -> set[str]:
+    words = _TOKEN_SPLIT.split(f"{title} {path.rsplit('/', 1)[-1]}".lower())
+    return {
+        word
+        for word in words
+        if len(word) >= 3 and word not in _STOPWORDS and word not in generic
+    }
+
+
+def _supported(path: str, title: str, text: str, generic: set[str]) -> bool:
+    tokens = _distinctive_tokens(path, title, generic)
+    return not tokens or any(token in text for token in tokens)
 
 
 def _candidates(conn: Any, generic: set[str]) -> list[dict[str, str]]:
@@ -160,9 +204,11 @@ def route_sessions(
                 "to_none": 0,
                 "new_topics": [],
                 "invalid": 0,
+                "rejected_unsupported": 0,
                 "error": None,
             }
         sessions = _sessions(conn, ids, max_chars)
+        full_texts = _full_texts(conn, ids)
         candidates = _candidates(conn, generic)
         superseded_paths = {
             str(row[0])
@@ -171,6 +217,7 @@ def route_sessions(
             ).fetchall()
         }
     candidate_paths = {candidate["path"] for candidate in candidates}
+    candidate_titles = {candidate["path"]: candidate["title"] for candidate in candidates}
     prompt = _ROUTER_PROMPT.read_text(encoding="utf-8")
     schema = _schema()
     empty = {session["session_id"] for session in sessions if not session["text"]}
@@ -195,6 +242,7 @@ def route_sessions(
             "to_none": 0,
             "new_topics": [],
             "invalid": 0,
+            "rejected_unsupported": 0,
             "error": error,
         }
 
@@ -203,6 +251,7 @@ def route_sessions(
     routes = routes if isinstance(routes, list) else []
     accepted: dict[str, str | None] = {}
     invalid = 0
+    rejected_unsupported = 0
     for route in routes:
         session_id = route.get("session_id") if isinstance(route, dict) else None
         page_path = route.get("page_path") if isinstance(route, dict) else None
@@ -221,6 +270,14 @@ def route_sessions(
             )
         ):
             invalid += 1
+            continue
+        if page_path is not None and not _supported(
+            page_path,
+            candidate_titles.get(page_path, ""),
+            full_texts.get(session_id, ""),
+            generic,
+        ):
+            rejected_unsupported += 1
             continue
         accepted[session_id] = page_path
     for session_id in empty:
@@ -247,5 +304,6 @@ def route_sessions(
         "to_none": sum(path is None for path in accepted.values()),
         "new_topics": new_topics,
         "invalid": invalid,
+        "rejected_unsupported": rejected_unsupported,
         "error": None,
     }

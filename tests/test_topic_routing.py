@@ -316,6 +316,7 @@ def test_route_sessions_writes_model_routes_and_builds_backlog(tmp_path: Path):
         "to_none": 1,
         "new_topics": ["topics/unity-gateway"],
         "invalid": 0,
+        "rejected_unsupported": 0,
         "error": None,
     }
     assert calls[0][0].startswith("# Route sessions to wiki topics")
@@ -417,6 +418,7 @@ def test_route_sessions_routes_empty_session_without_chat(tmp_path: Path):
         "to_none": 1,
         "new_topics": [],
         "invalid": 0,
+        "rejected_unsupported": 0,
         "error": None,
     }
     with store.connection() as conn:
@@ -516,7 +518,7 @@ def test_run_curator_since_days_widens_the_routing_window(tmp_path: Path):
     # A backfilled meeting note is older than the default window and would never route.
     store = _store(tmp_path)
     now = datetime.now(timezone.utc)
-    old = _ingest(store, "old-meeting", "", (now - timedelta(days=12)).isoformat())
+    old = _ingest(store, "acme-old-meeting", "", (now - timedelta(days=12)).isoformat())
 
     def chat(prompt: str, request: dict[str, Any], _schema: dict[str, Any]) -> dict[str, Any]:
         if prompt.startswith("# Route sessions"):
@@ -724,3 +726,364 @@ def test_route_sessions_rejects_superseded_page_as_new_topic(tmp_path: Path):
     assert result["invalid"] == 1
     assert result["new_topics"] == []
 
+
+def test_project_resolver_keeps_same_basename_repos_and_servers_distinct(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from wikibricks.adapters.omnigent_export import export_to_session
+    from wikibricks.projects import (
+        list_projects,
+        list_unfiled_sessions,
+        move_session_project,
+        register_project,
+        resolve_project,
+    )
+
+    store = _store(tmp_path)
+    store.write_page("topics/api", "API", {"summary": "Generic API page", "body": "Body"})
+    repo_a = "/repos/team-a/api"
+    repo_b = "/repos/team-b/api"
+    s_a = _ingest(store, "repo-a-1", repo_a, _timestamp(1))
+    s_b = _ingest(store, "repo-b-1", repo_b, _timestamp(1))
+    s_generic = _ingest(store, "generic-1", str(HOME / "code"), _timestamp(1))
+    s_missing = _ingest(store, "missing-1", "", _timestamp(1))
+
+    # Two Omnigent servers with identical project label and identical project_id.
+    for idx, server in enumerate(("https://server-a.invalid", "https://server-b.invalid"), start=1):
+        lines = [
+            (
+                '{"record_type":"session_meta","id":"og-' + str(idx) + '",'
+                '"harness":"claude-native","workspace":"/tmp/work","created_at":1790447500,'
+                '"updated_at":1790447520,"title":"Server ' + str(idx) + '","archived":false,'
+                '"agent_name":"Claude","project_id":"proj-1","project_name":"Example API"}'
+            ),
+            '{"record_type":"item","id":"u1","type":"message","role":"user","content":"hello"}',
+        ]
+        record = export_to_session(lines, user_id="user", server=server)
+        assert record is not None
+        assert record.harness == "omnigent"
+        assert record.metadata["omnigent_harness"] == "claude-native"
+        assert record.metadata["omnigent_project_id"] == "proj-1"
+        assert record.metadata["omnigent_project_name"] == "Example API"
+        store.ingest_session(record)
+
+    # Configured workspace with boundary test: /work/api vs /work/api-v2
+    register_project(
+        store,
+        project_key="configured-api",
+        label="Configured API",
+        workspace_root="/work/api",
+        topic_path="topics/configured-api",
+    )
+
+    # Never infer from the process working directory.
+    cwd_dir = tmp_path / "cwd-project"
+    cwd_dir.mkdir()
+    register_project(
+        store,
+        project_key="cwd-project",
+        label="CWD Project",
+        workspace_root=str(cwd_dir),
+    )
+    monkeypatch.chdir(cwd_dir)
+
+    with store.connection() as conn:
+        no_hint = resolve_project(conn, home=HOME)
+        assert no_hint.status == "unknown"
+        assert no_hint.project_key is None
+        assert no_hint.reason == "missing_project_hint"
+
+        # Two repos named `api` get distinct opaque keys and do not collapse into topics/api.
+        res_a = resolve_project(conn, workspace=repo_a, home=HOME)
+        res_b = resolve_project(conn, workspace=repo_b, home=HOME)
+        assert res_a.status == "resolved"
+        assert res_b.status == "resolved"
+        assert res_a.project_key != res_b.project_key
+        assert res_a.project_key != "api"
+        assert res_b.project_key != "api"
+        assert res_a.label == "api"
+        assert res_b.label == "api"
+
+        # Shared display label `api` is ambiguous.
+        amb_api = resolve_project(conn, project="api", home=HOME)
+        assert amb_api.status == "ambiguous"
+        assert amb_api.ambiguous is True
+        assert amb_api.project_key is None
+        assert len(amb_api.candidates) >= 2
+
+        # Two servers with the same project label remain distinct.
+        og_a = resolve_project(
+            conn,
+            omnigent_server="https://server-a.invalid",
+            omnigent_project_id="proj-1",
+            home=HOME,
+        )
+        og_b = resolve_project(
+            conn,
+            omnigent_server="https://server-b.invalid",
+            omnigent_project_id="proj-1",
+            home=HOME,
+        )
+        assert og_a.status == "resolved"
+        assert og_b.status == "resolved"
+        assert og_a.project_key != og_b.project_key
+        assert og_a.reason == "omnigent_project_id"
+        assert og_a.label == "Example API"
+        assert og_b.label == "Example API"
+
+        amb_og = resolve_project(conn, project="Example API", home=HOME)
+        assert amb_og.status == "ambiguous"
+        assert amb_og.reason == "ambiguous_label"
+        assert {c.project_key for c in amb_og.candidates} == {og_a.project_key, og_b.project_key}
+
+        missing_server = resolve_project(conn, omnigent_project_id="proj-1", home=HOME)
+        assert missing_server.status == "ambiguous"
+        assert missing_server.reason == "missing_omnigent_server"
+
+        # Path boundary checks: /work/api/sub matches, /work/api-v2 does not.
+        inside = resolve_project(conn, workspace="/work/api/services/auth", home=HOME)
+        sibling = resolve_project(conn, workspace="/work/api-v2", home=HOME)
+        assert inside.status == "resolved"
+        assert inside.project_key == "configured-api"
+        assert inside.reason == "configured_workspace"
+        assert sibling.project_key != "configured-api"
+
+        # Generic folder is ambiguous/unfiled.
+        generic_res = resolve_project(conn, workspace=str(HOME / "code"), home=HOME)
+        assert generic_res.ambiguous is True
+        assert generic_res.project_key is None
+        assert generic_res.reason == "generic_workspace"
+
+        # Conflicting hints are ambiguous unless explicitly disambiguated.
+        conflict = resolve_project(
+            conn,
+            omnigent_server="https://server-a.invalid",
+            omnigent_project_id="proj-1",
+            workspace="/work/api",
+            home=HOME,
+        )
+        assert conflict.status == "ambiguous"
+        assert conflict.reason == "conflicting_hints"
+        assert {c.project_key for c in conflict.candidates} == {
+            og_a.project_key,
+            "configured-api",
+        }
+
+        disambiguated = resolve_project(
+            conn,
+            project="configured-api",
+            omnigent_server="https://server-a.invalid",
+            omnigent_project_id="proj-1",
+            workspace="/work/api",
+            home=HOME,
+        )
+        assert disambiguated.status == "resolved"
+        assert disambiguated.project_key == "configured-api"
+        assert disambiguated.reason == "explicit_key"
+
+        # Unfiled sessions are discoverable without contaminating projects.
+        unfiled_ids = {row["session_id"] for row in list_unfiled_sessions(conn, home=HOME)}
+        assert {s_generic, s_missing}.issubset(unfiled_ids)
+        assert s_a not in unfiled_ids
+        assert s_b not in unfiled_ids
+        assert len(list_projects(conn, home=HOME)) >= 5
+
+    # Explicit project move updates association without touching event history or outbox.
+    outbox_before = store.outbox_count()
+    versions_before = store.session_event_versions("test-harness", "repo-a-1", "0")
+    move_session_project(store, s_a, "configured-api")
+    assert store.outbox_count() == outbox_before
+    assert store.session_event_versions("test-harness", "repo-a-1", "0") == versions_before
+    with store.connection() as conn:
+        moved = resolve_project(conn, session_id=s_a, home=HOME)
+        assert moved.status == "resolved"
+        assert moved.project_key == "configured-api"
+        assert moved.reason == "explicit_session_assignment"
+
+    # Server-side project move on re-import updates association even with identical events.
+    og_versions_before = store.session_event_versions("omnigent", "og-1", "u1")
+    outbox_before_og = store.outbox_count()
+    moved_lines = [
+        (
+            '{"record_type":"session_meta","id":"og-1",'
+            '"harness":"claude-native","workspace":"/tmp/work","created_at":1790447500,'
+            '"updated_at":1790447520,"title":"Server 1","archived":false,'
+            '"agent_name":"Claude","project_id":"proj-2","project_name":"Moved API"}'
+        ),
+        '{"record_type":"item","id":"u1","type":"message","role":"user","content":"hello"}',
+    ]
+    moved_record = export_to_session(
+        moved_lines,
+        user_id="user",
+        server="https://server-a.invalid",
+    )
+    assert moved_record is not None
+    ingest_res = store.ingest_session(moved_record)
+    assert (ingest_res.created_events, ingest_res.updated_events, ingest_res.unchanged_events) == (
+        0,
+        0,
+        1,
+    )
+    assert store.session_event_versions("omnigent", "og-1", "u1") == og_versions_before
+    assert store.outbox_count() == outbox_before_og
+    with store.connection() as conn:
+        og1_sid = conn.execute(
+            "SELECT session_id FROM sessions WHERE harness = 'omnigent' AND external_id = 'og-1'"
+        ).fetchone()[0]
+        res_moved = resolve_project(conn, session_id=og1_sid, home=HOME)
+        assert res_moved.status == "resolved"
+        assert res_moved.project_key != og_a.project_key
+        assert res_moved.label == "Moved API"
+
+
+def _transcript_session(store: SQLiteStore, external_id: str, text: str) -> str:
+    store.ingest_session(
+        SessionRecord(
+            harness="test-harness",
+            external_id=external_id,
+            user_id="user",
+            workspace=str(HOME / "code"),
+            updated_at=_timestamp(1),
+            events=[SessionEvent("0", "user", text)],
+        )
+    )
+    with store.connection(write=True) as conn:
+        return conn.execute(
+            "SELECT session_id FROM sessions WHERE external_id = ?", (external_id,)
+        ).fetchone()[0]
+
+
+def _route_one(store: SQLiteStore, session_id: str, page_path: str | None) -> dict[str, Any]:
+    def chat(_prompt: str, _request: dict[str, Any], _schema: dict[str, Any]) -> dict[str, Any]:
+        return {"routes": [{"session_id": session_id, "page_path": page_path, "reason": "r"}]}
+
+    return route_sessions(store, chat, since=_timestamp(2))
+
+
+def _stored_routes(store: SQLiteStore) -> list[tuple[str, str | None]]:
+    with store.connection() as conn:
+        return [
+            tuple(row)
+            for row in conn.execute("SELECT session_id, page_path FROM session_topics")
+        ]
+
+
+def test_route_sessions_rejects_a_route_the_session_text_does_not_support(tmp_path: Path):
+    store = _store(tmp_path)
+    store.write_page("topics/wikibricks", "WikiBricks", {"summary": "s", "body": "b"})
+    session_id = _transcript_session(
+        store, "acme-call", "Meeting with Acme about their data platform rollout. " * 30
+    )
+
+    result = _route_one(store, session_id, "topics/wikibricks")
+
+    assert result["routed"] == 0
+    assert result["rejected_unsupported"] == 1
+    assert result["invalid"] == 0
+    assert result["new_topics"] == []
+    assert _stored_routes(store) == []
+
+
+def test_route_sessions_accepts_a_route_supported_beyond_the_excerpt(tmp_path: Path):
+    store = _store(tmp_path)
+    store.write_page("topics/acme-gbg", "Acme GBG", {"summary": "s", "body": "b"})
+    # The model sees only the first 600 characters; the check reads the full text.
+    session_id = _transcript_session(store, "gbg-call", ("filler line\n" * 100) + "the gbg rollout")
+
+    result = _route_one(store, session_id, "topics/acme-gbg")
+
+    assert result["routed"] == 1
+    assert result["rejected_unsupported"] == 0
+    assert _stored_routes(store) == [(session_id, "topics/acme-gbg")]
+
+
+def test_route_sessions_support_check_is_case_insensitive(tmp_path: Path):
+    store = _store(tmp_path)
+    store.write_page("topics/acme-gbg", "Acme GBG", {"summary": "s", "body": "b"})
+    session_id = _transcript_session(store, "shout", "STATUS OF THE GBG WORK")
+
+    result = _route_one(store, session_id, "topics/acme-gbg")
+
+    assert result["routed"] == 1
+    assert result["rejected_unsupported"] == 0
+
+
+def test_route_sessions_null_route_is_never_rejected(tmp_path: Path):
+    store = _store(tmp_path)
+    session_id = _transcript_session(store, "chat", "Unrelated small talk")
+
+    result = _route_one(store, session_id, None)
+
+    assert result["routed"] == 1
+    assert result["to_none"] == 1
+    assert result["rejected_unsupported"] == 0
+    assert _stored_routes(store) == [(session_id, None)]
+
+
+def test_route_sessions_accepts_a_target_with_only_stopword_tokens(tmp_path: Path):
+    store = _store(tmp_path)
+    store.write_page("topics/code-review", "Code Review", {"summary": "s", "body": "b"})
+    store.write_page("topics/meeting-notes", "Meeting Notes", {"summary": "s", "body": "b"})
+    first = _transcript_session(store, "first", "nothing relevant here")
+    second = _transcript_session(store, "second", "nothing relevant here either")
+
+    def chat(_prompt: str, _request: dict[str, Any], _schema: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "routes": [
+                {"session_id": first, "page_path": "topics/code-review", "reason": "r"},
+                {"session_id": second, "page_path": "topics/meeting-notes", "reason": "r"},
+            ]
+        }
+
+    result = route_sessions(store, chat, since=_timestamp(2))
+
+    assert result["routed"] == 2
+    assert result["rejected_unsupported"] == 0
+
+
+def test_route_sessions_applies_the_support_check_to_new_topics(tmp_path: Path):
+    store = _store(tmp_path)
+    unsupported = _transcript_session(store, "other", "Planning the offsite for next spring")
+    supported = _transcript_session(store, "gbg", "Kickoff for the Acme gbg migration")
+
+    def chat(_prompt: str, _request: dict[str, Any], _schema: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "routes": [
+                {"session_id": unsupported, "page_path": "topics/acme-gbg", "reason": "r"},
+                {"session_id": supported, "page_path": "topics/acme-gbg", "reason": "r"},
+            ]
+        }
+
+    result = route_sessions(store, chat, since=_timestamp(2))
+
+    assert result["routed"] == 1
+    assert result["rejected_unsupported"] == 1
+    assert result["new_topics"] == ["topics/acme-gbg"]
+    assert _stored_routes(store) == [(supported, "topics/acme-gbg")]
+
+
+def test_route_sessions_counts_the_session_title_as_support(tmp_path: Path):
+    store = _store(tmp_path)
+    store.write_page("topics/acme-gbg", "Acme GBG", {"summary": "s", "body": "b"})
+    # Meeting transcripts often name the topic only in the title, never in the spoken text.
+    store.ingest_session(
+        SessionRecord(
+            harness="test-harness",
+            external_id="titled-call",
+            user_id="user",
+            workspace=str(HOME / "code"),
+            updated_at=_timestamp(1),
+            events=[SessionEvent("0", "user", "We walked through the backlog items. " * 20)],
+            metadata={"title": "GBG backlog refinement"},
+        )
+    )
+    with store.connection() as conn:
+        session_id = conn.execute(
+            "SELECT session_id FROM sessions WHERE external_id = 'titled-call'"
+        ).fetchone()[0]
+
+    result = _route_one(store, session_id, "topics/acme-gbg")
+
+    assert result["routed"] == 1
+    assert result["rejected_unsupported"] == 0

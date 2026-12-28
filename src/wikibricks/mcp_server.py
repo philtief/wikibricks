@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from contextlib import suppress
+from importlib import metadata
 from pathlib import Path
 from typing import Any
 
@@ -13,18 +15,57 @@ from wikibricks.resources import get_server_instructions, get_tool_schemas
 
 _LOGGER = logging.getLogger(__name__)
 _TOOL_CACHE: dict[str, dict[str, Any]] = {}
+_VERSION_RECHECK_SECONDS = 30
+# started: version at process start; current/checked_at: the latest re-read.
+_GUARD: dict[str, Any] = {}
+
+
+def _monotonic() -> float:
+    return time.monotonic()
+
+
+def _installed_version() -> str | None:
+    try:
+        return metadata.version("wikibricks")
+    except Exception:
+        return None
+
+
+def _start_version_guard() -> None:
+    version = _installed_version()
+    _GUARD.update(started=version, current=version, checked_at=_monotonic())
+
+
+def _upgrade_message() -> str | None:
+    """Return the restart notice once the installed version differs from the running one."""
+    started = _GUARD.get("started")
+    if started is None:
+        return None
+    now = _monotonic()
+    if now - _GUARD["checked_at"] >= _VERSION_RECHECK_SECONDS:
+        _GUARD["current"] = _installed_version()
+        _GUARD["checked_at"] = now
+    current = _GUARD["current"]
+    if current is None or current == started:
+        return None
+    return (
+        f"WikiBricks was upgraded from {started} to {current} while this MCP server was "
+        "running. Restart it: reconnect the wikibricks MCP server (for example /mcp) "
+        "or restart the client."
+    )
+
+
+_start_version_guard()
 
 
 def _build_tools() -> dict[str, Any]:
     from wikibricks import WikiClient, make_agent_tools
     from wikibricks.client import resolve_database_target
-    from wikibricks.storage.targets import is_postgres_target
 
     target = resolve_database_target()
-    is_pg = is_postgres_target(target)
-    cache_key = str(target) if is_pg else str(Path(target).expanduser().resolve())
+    cache_key = str(Path(target).expanduser().resolve())
     cached = _TOOL_CACHE.get(cache_key)
-    if cached is not None and (is_pg or Path(cache_key).exists()):
+    if cached is not None and Path(cache_key).exists():
         return cached
 
     client = WikiClient(target)
@@ -77,18 +118,31 @@ def _build_tools() -> dict[str, Any]:
                     "page_type": "review",
                     "title": f"Curation review: {pending} proposed changes wait for review",
                     "summary": (
-                        f"Tell the user about these proposed changes, or for example run "
-                        f"`wikibricks sync plan {pending_runs[0]['run_id']}` and "
-                        f"`wikibricks sync apply {pending_runs[0]['run_id']} --policy all` "
-                        "after checking."
+                        f"Tell the user about these proposed changes. Inspect pending groups with "
+                        f"`wikibricks sync plan {pending_runs[0]['run_id']}` and review one group at a time with "
+                        f"`wikibricks sync review {pending_runs[0]['run_id']} <group_id>` or in /review."
                     ),
                     "items": pending_runs,
                 }
             )
         return pages
 
+    def wiki_search(
+        query: str,
+        k: int = 5,
+        project: str | None = None,
+        mode: str = "search",
+    ):
+        if mode == "search":
+            return client.search(query, num_results=k, project=project)
+        if mode == "resume":
+            if not project or not str(project).strip():
+                raise ValueError("project is required when mode='resume'")
+            return client.resume(project=project, query=query or None)
+        raise ValueError(f"unsupported wiki_search mode: {mode!r}; expected 'search' or 'resume'")
+
     tools = {
-        "wiki_search": lambda query, k=5: client.search(query, num_results=k),
+        "wiki_search": wiki_search,
         "wiki_read_full": client.read_page,
         "wiki_index": wiki_index,
         "wiki_write_page": write_tools["wiki_write_page"],
@@ -120,6 +174,9 @@ def format_tool_response(
     arguments: dict[str, Any],
     tools: dict[str, Any] | None = None,
 ) -> str:
+    notice = _upgrade_message()
+    if notice is not None:
+        return notice
     try:
         result = dispatch_tool(name, arguments, tools)
     except Exception as exc:

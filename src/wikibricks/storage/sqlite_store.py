@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from wikibricks.models import IngestResult, SessionEvent, SessionRecord
@@ -21,6 +21,7 @@ from wikibricks.session_ingest import (
     session_title,
 )
 from wikibricks.storage.content import (
+    VersionConflictError,
     apply_page_trust,
     canonical_hash,
     compute_page_trust,
@@ -35,6 +36,7 @@ from wikibricks.storage.content import (
     validate_trust_metadata,
 )
 from wikibricks.storage.search import _snippet, select_hits
+from wikibricks.storage.targets import POSTGRES_NOT_LOCAL, is_postgres_target
 
 DEFAULT_DATABASE_PATH = Path.home() / ".wikibricks" / "wikibricks.db"
 _UNSET = object()
@@ -62,27 +64,44 @@ def _json(value: Any) -> str:
 
 def _insert_chunks(
     conn: sqlite3.Connection,
-    *,
-    table: str,
-    fts_table: str,
+    kind: Literal["page", "session"],
     version_id: str,
     text: str,
 ) -> None:
-    if (table, fts_table) not in {
-        ("page_search_chunks", "page_search_fts"),
-        ("session_search_chunks", "session_search_fts"),
-    }:
-        raise ValueError("unsupported search chunk table")
-    for index, (start, end, chunk) in enumerate(iter_search_chunks(text)):
+    for _start, _end, chunk in iter_search_chunks(text):
+        chunk_id = conn.execute(
+            f"INSERT INTO {kind}_chunks(version_id) VALUES (?)", (version_id,)
+        ).lastrowid
         conn.execute(
-            f"INSERT INTO {table}(version_id, chunk_index, start_offset, end_offset, chunk_text) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (version_id, index, start, end, chunk),
+            f"INSERT INTO {kind}_fts(rowid, chunk_text) VALUES (?, ?)", (chunk_id, chunk)
         )
-        conn.execute(
-            f"INSERT INTO {fts_table}(version_id, chunk_text) VALUES (?, ?)",
-            (version_id, chunk),
-        )
+
+
+def delete_session_chunks(conn: sqlite3.Connection, session_id: str) -> None:
+    """Remove one session from the search index while its event text still exists."""
+    versions = conn.execute(
+        "SELECT v.version_id, v.content FROM session_event_versions v "
+        "JOIN session_events e ON e.event_id = v.event_id WHERE e.session_id = ?",
+        (session_id,),
+    )
+    for version_id, content in versions:
+        chunk_ids = conn.execute(
+            "SELECT chunk_id FROM session_chunks WHERE version_id = ? ORDER BY chunk_id",
+            (version_id,),
+        ).fetchall()
+        # A contentless index needs the indexed text again to remove an entry.
+        for (chunk_id,), (_start, _end, chunk) in zip(chunk_ids, iter_search_chunks(content)):
+            conn.execute(
+                "INSERT INTO session_fts(session_fts, rowid, chunk_text) VALUES ('delete', ?, ?)",
+                (chunk_id, chunk),
+            )
+        conn.execute("DELETE FROM session_chunks WHERE version_id = ?", (version_id,))
+
+
+def clear_search_index(conn: sqlite3.Connection, kind: Literal["page", "session"]) -> None:
+    """Empty one search index. `repair_search_indexes` rebuilds it from the stored text."""
+    conn.execute(f"DELETE FROM {kind}_chunks")
+    conn.execute(f"INSERT INTO {kind}_fts({kind}_fts) VALUES ('delete-all')")
 
 
 class SQLiteStore:
@@ -95,6 +114,8 @@ class SQLiteStore:
         failpoint: Callable[[str], None] | None = None,
     ) -> None:
         configured = database_path or os.environ.get("WIKIBRICKS_DATABASE_PATH")
+        if is_postgres_target(configured):
+            raise RuntimeError(POSTGRES_NOT_LOCAL)
         self.database_path = Path(configured or DEFAULT_DATABASE_PATH).expanduser()
         self._failpoint = failpoint or (lambda _stage: None)
 
@@ -131,6 +152,15 @@ class SQLiteStore:
         migrations = sorted(migration_dir.glob("*.sql"))
         if not migrations:
             raise RuntimeError("WikiBricks SQLite migrations are missing")
+        # Every command and server start calls this, so do not queue for the write lock
+        # behind a running import when there is nothing to apply.
+        with self.connection() as conn:
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'schema_migrations'"
+            ).fetchone():
+                applied = {row[0] for row in conn.execute("SELECT name FROM schema_migrations")}
+                if applied.issuperset(migration.name for migration in migrations):
+                    return
         with self.connection(write=True) as conn:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS schema_migrations ("
@@ -166,8 +196,15 @@ class SQLiteStore:
         confidence: float | None = None,
         verified_at: str | None = None,
         half_life_days: float | None = None,
+        expected_version: int | None = None,
     ) -> str:
         validate_page_path(path)
+        if expected_version is not None and (
+            isinstance(expected_version, bool)
+            or not isinstance(expected_version, int)
+            or expected_version < 0
+        ):
+            raise ValueError("expected_version must be a non-negative integer")
         content = json.loads(content_json) if isinstance(content_json, str) else content_json
         if not isinstance(content, dict):
             raise TypeError("page content must be a JSON object")
@@ -202,6 +239,7 @@ class SQLiteStore:
                 confidence=confidence,
                 verified_at=verified_at,
                 half_life_days=half_life_days,
+                expected_version=expected_version,
             )
             self._failpoint("before_commit")
         return message
@@ -225,9 +263,16 @@ class SQLiteStore:
         confidence: float | None = None,
         verified_at: str | None = None,
         half_life_days: float | None = None,
+        expected_version: int | None = None,
     ) -> tuple[str, str]:
         """Write one curated page version inside an existing transaction."""
         validate_page_path(path)
+        if expected_version is not None and (
+            isinstance(expected_version, bool)
+            or not isinstance(expected_version, int)
+            or expected_version < 0
+        ):
+            raise ValueError("expected_version must be a non-negative integer")
         existing = conn.execute(
             "SELECT p.page_id, p.status, v.version, v.content_hash, v.content "
             "FROM pages p LEFT JOIN page_versions v "
@@ -268,15 +313,37 @@ class SQLiteStore:
         if existing:
             if existing["status"] != "active":
                 raise RuntimeError(f"curation target is not active: {path}")
+            actual_version = int(existing["version"])
             if existing["content_hash"] == page_hash:
+                if expected_version is not None and expected_version not in (
+                    actual_version,
+                    actual_version - 1,
+                ):
+                    raise VersionConflictError(
+                        path,
+                        expected_version=expected_version,
+                        actual_version=actual_version,
+                    )
                 current = conn.execute(
                     "SELECT current_version_id FROM pages WHERE page_id = ?",
                     (existing["page_id"],),
                 ).fetchone()[0]
                 return f"Wiki page unchanged: {path}", str(current)
+            if expected_version is not None and expected_version != actual_version:
+                raise VersionConflictError(
+                    path,
+                    expected_version=expected_version,
+                    actual_version=actual_version,
+                )
             page_id = existing["page_id"]
-            version = int(existing["version"]) + 1
+            version = actual_version + 1
         else:
+            if expected_version is not None and expected_version != 0:
+                raise VersionConflictError(
+                    path,
+                    expected_version=expected_version,
+                    actual_version=0,
+                )
             page_id = str(uuid4())
             version = 1
             conn.execute(
@@ -313,13 +380,7 @@ class SQLiteStore:
             "UPDATE pages SET current_version_id = ?, updated_at = ? WHERE page_id = ?",
             (version_id, timestamp, page_id),
         )
-        _insert_chunks(
-            conn,
-            table="page_search_chunks",
-            fts_table="page_search_fts",
-            version_id=version_id,
-            text=content_text,
-        )
+        _insert_chunks(conn, "page", version_id, content_text)
         conn.execute(
             "INSERT INTO sync_outbox("
             "event_id, entity_kind, entity_id, version_id, payload_hash, created_at"
@@ -333,8 +394,17 @@ class SQLiteStore:
         path: str,
         *,
         as_of: str | None = None,
+        project: str | None = None,
     ) -> dict[str, Any] | None:
         with self.connection() as conn:
+            allowed_page_ids: frozenset[str] | None = None
+            allowed_session_ids: frozenset[str] | None = None
+            if project is not None:
+                from wikibricks.projects import project_membership
+
+                membership = project_membership(conn, project)
+                allowed_page_ids = membership.page_ids
+                allowed_session_ids = membership.session_ids
             row = conn.execute(
                 "SELECT p.page_id, p.path, v.title, v.page_type, v.content, "
                 "v.content_text, v.tags, v.created_by, p.created_at, p.updated_at, "
@@ -347,8 +417,10 @@ class SQLiteStore:
                 (path, path),
             ).fetchone()
             if row:
+                if allowed_page_ids is not None and str(row["page_id"]) not in allowed_page_ids:
+                    return None
                 outgoing_rows = conn.execute(
-                    "SELECT target.path, v.title, l.link_type, l.origin, l.metadata "
+                    "SELECT target.page_id, target.path, v.title, l.link_type, l.origin, l.metadata "
                     "FROM links l "
                     "JOIN pages target ON target.page_id = l.target_page_id "
                     "JOIN page_versions v ON v.version_id = target.current_version_id "
@@ -357,7 +429,7 @@ class SQLiteStore:
                     (row["page_id"],),
                 ).fetchall()
                 incoming_rows = conn.execute(
-                    "SELECT source.path, v.title, l.link_type, l.origin, l.metadata "
+                    "SELECT source.page_id, source.path, v.title, l.link_type, l.origin, l.metadata "
                     "FROM links l "
                     "JOIN pages source ON source.page_id = l.source_page_id "
                     "JOIN page_versions v ON v.version_id = source.current_version_id "
@@ -365,6 +437,13 @@ class SQLiteStore:
                     "ORDER BY source.path, l.link_type",
                     (row["page_id"],),
                 ).fetchall()
+                if allowed_page_ids is not None:
+                    outgoing_rows = [
+                        link for link in outgoing_rows if str(link[0]) in allowed_page_ids
+                    ]
+                    incoming_rows = [
+                        link for link in incoming_rows if str(link[0]) in allowed_page_ids
+                    ]
                 content = json.loads(row["content"])
                 tags = json.loads(row["tags"])
                 trust = compute_page_trust(
@@ -388,21 +467,21 @@ class SQLiteStore:
                     **trust,
                     "outgoing_links": [
                         {
-                            "path": link[0],
-                            "title": link[1],
-                            "link_type": link[2],
-                            "origin": link[3],
-                            "metadata": json.loads(link[4]),
+                            "path": link[1],
+                            "title": link[2],
+                            "link_type": link[3],
+                            "origin": link[4],
+                            "metadata": json.loads(link[5]),
                         }
                         for link in outgoing_rows
                     ],
                     "incoming_links": [
                         {
-                            "path": link[0],
-                            "title": link[1],
-                            "link_type": link[2],
-                            "origin": link[3],
-                            "metadata": json.loads(link[4]),
+                            "path": link[1],
+                            "title": link[2],
+                            "link_type": link[3],
+                            "origin": link[4],
+                            "metadata": json.loads(link[5]),
                         }
                         for link in incoming_rows
                     ],
@@ -413,6 +492,11 @@ class SQLiteStore:
                 (path,),
             ).fetchone()
             if not session:
+                return None
+            if (
+                allowed_session_ids is not None
+                and str(session["session_id"]) not in allowed_session_ids
+            ):
                 return None
             events = self._read_event_rows(conn, session["session_id"])
         body = "\n\n".join(f"[{event.kind}]\n{event.content}" for event in events)
@@ -706,6 +790,7 @@ class SQLiteStore:
         *,
         depth: int = 1,
         link_types: list[str] | None = None,
+        project: str | None = None,
     ) -> list[dict[str, Any]]:
         if depth < 1 or depth > 3:
             raise ValueError("graph traversal supports depth between 1 and 3")
@@ -716,6 +801,22 @@ class SQLiteStore:
             link_type_params = list(link_types)
         if depth == 1:
             with self.connection() as conn:
+                allowed_page_ids: frozenset[str] | None = None
+                if project is not None:
+                    from wikibricks.projects import project_membership
+
+                    allowed_page_ids = project_membership(conn, project).page_ids
+                    if not allowed_page_ids:
+                        return []
+                scope_sql = ""
+                scope_params: list[Any] = []
+                if allowed_page_ids is not None:
+                    allowed_json = _json(sorted(allowed_page_ids))
+                    scope_sql = (
+                        " AND source.page_id IN (SELECT value FROM json_each(?))"
+                        " AND target.page_id IN (SELECT value FROM json_each(?))"
+                    )
+                    scope_params = [allowed_json, allowed_json]
                 rows = conn.execute(
                     "SELECT target.path, v.title, l.link_type, l.origin, l.metadata "
                     "FROM pages source JOIN links l ON l.source_page_id = source.page_id "
@@ -723,8 +824,9 @@ class SQLiteStore:
                     "JOIN page_versions v ON v.version_id = target.current_version_id "
                     "WHERE source.path = ? AND target.status = 'active'"
                     + filter_sql
+                    + scope_sql
                     + " ORDER BY target.path",
-                    [path, *link_type_params],
+                    [path, *link_type_params, *scope_params],
                 ).fetchall()
             return [
                 {
@@ -738,17 +840,29 @@ class SQLiteStore:
             ]
 
         with self.connection() as conn:
+            allowed_page_ids = None
+            allowed_json = None
+            if project is not None:
+                from wikibricks.projects import project_membership
+
+                allowed_page_ids = project_membership(conn, project).page_ids
+                if not allowed_page_ids:
+                    return []
+                allowed_json = _json(sorted(allowed_page_ids))
             start = conn.execute(
                 "SELECT page_id, path FROM pages WHERE path = ?",
                 (path,),
             ).fetchone()
             if not start:
                 return []
+            if allowed_page_ids is not None and str(start["page_id"]) not in allowed_page_ids:
+                return []
             active_page_ids = [
                 row[0]
                 for row in conn.execute(
                     "SELECT page_id FROM pages WHERE status = 'active'"
                 ).fetchall()
+                if allowed_page_ids is None or str(row[0]) in allowed_page_ids
             ]
             out_degrees = {
                 row[0]: int(row[1])
@@ -772,12 +886,20 @@ class SQLiteStore:
             visited: set[str] = {str(start["page_id"])}
             frontier: list[tuple[str, str]] = [(str(start["page_id"]), str(start["path"]))]
             discovered: list[dict[str, Any]] = []
+            scope_target_sql = (
+                " AND target.page_id IN (SELECT value FROM json_each(?))"
+                if allowed_json is not None
+                else ""
+            )
 
             for hop in range(1, depth + 1):
                 if not frontier:
                     break
                 next_frontier: list[tuple[str, str]] = []
                 for current_id, current_path in sorted(frontier, key=lambda item: item[1]):
+                    query_params: list[Any] = [current_id, *link_type_params]
+                    if allowed_json is not None:
+                        query_params.append(allowed_json)
                     rows = conn.execute(
                         "SELECT target.page_id, target.path, v.title, l.link_type, l.origin, l.metadata "
                         "FROM links l "
@@ -785,8 +907,9 @@ class SQLiteStore:
                         "JOIN page_versions v ON v.version_id = target.current_version_id "
                         "WHERE l.source_page_id = ? AND target.status = 'active'"
                         + filter_sql
+                        + scope_target_sql
                         + " ORDER BY target.path, l.link_type",
-                        [current_id, *link_type_params],
+                        query_params,
                     ).fetchall()
                     for row in rows:
                         target_id = str(row[0])
@@ -848,31 +971,34 @@ class SQLiteStore:
         return deleted > 0
 
     @staticmethod
-    def _search_repairs(conn: sqlite3.Connection) -> tuple[list, list, list[tuple[str, str]]]:
-        page_rows = conn.execute(
-            "SELECT v.version_id, v.content_text FROM pages p "
-            "JOIN page_versions v ON v.version_id = p.current_version_id "
-            "WHERE p.status = 'active' AND NOT EXISTS ("
-            "SELECT 1 FROM page_search_chunks c WHERE c.version_id = v.version_id)"
-        ).fetchall()
-        session_rows = conn.execute(
-            "SELECT v.version_id, v.content FROM session_events e "
-            "JOIN session_event_versions v ON v.version_id = e.current_version_id "
-            "WHERE e.active = 1 AND NOT EXISTS ("
-            "SELECT 1 FROM session_search_chunks c WHERE c.version_id = v.version_id)"
-        ).fetchall()
-        # New chunks get their full-text rows on insert, so an index only drifts from its
-        # chunks after outside damage.
-        drifted = [
-            (table, fts_table)
-            for table, fts_table in (
-                ("page_search_chunks", "page_search_fts"),
-                ("session_search_chunks", "session_search_fts"),
+    def _search_repairs(conn: sqlite3.Connection) -> tuple[list[str], list[str], list[str]]:
+        page_ids = [
+            row[0]
+            for row in conn.execute(
+                "SELECT v.version_id FROM pages p "
+                "JOIN page_versions v ON v.version_id = p.current_version_id "
+                "WHERE p.status = 'active' AND NOT EXISTS ("
+                "SELECT 1 FROM page_chunks c WHERE c.version_id = v.version_id)"
             )
-            if conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
-            != conn.execute(f"SELECT count(*) FROM {fts_table}").fetchone()[0]
         ]
-        return page_rows, session_rows, drifted
+        session_ids = [
+            row[0]
+            for row in conn.execute(
+                "SELECT v.version_id FROM session_events e "
+                "JOIN session_event_versions v ON v.version_id = e.current_version_id "
+                "WHERE e.active = 1 AND NOT EXISTS ("
+                "SELECT 1 FROM session_chunks c WHERE c.version_id = v.version_id)"
+            )
+        ]
+        # New chunks get their full-text rows on insert, so an index only drifts from its
+        # chunks after outside damage. The docsize table has one row per indexed chunk.
+        drifted = [
+            kind
+            for kind in ("page", "session")
+            if conn.execute(f"SELECT count(*) FROM {kind}_chunks").fetchone()[0]
+            != conn.execute(f"SELECT count(*) FROM {kind}_fts_docsize").fetchone()[0]
+        ]
+        return page_ids, session_ids, drifted
 
     def repair_search_indexes(self) -> tuple[int, int]:
         # Check on a read connection first: on a large store the scan takes seconds, and the
@@ -881,30 +1007,19 @@ class SQLiteStore:
             if not any(self._search_repairs(conn)):
                 return 0, 0
         with self.connection(write=True) as conn:
-            page_rows, session_rows, drifted = self._search_repairs(conn)
-            for row in page_rows:
-                _insert_chunks(
-                    conn,
-                    table="page_search_chunks",
-                    fts_table="page_search_fts",
-                    version_id=row["version_id"],
-                    text=row["content_text"],
-                )
-            for row in session_rows:
-                _insert_chunks(
-                    conn,
-                    table="session_search_chunks",
-                    fts_table="session_search_fts",
-                    version_id=row["version_id"],
-                    text=row["content"],
-                )
-            for table, fts_table in drifted:
-                conn.execute(f"DELETE FROM {fts_table}")
-                conn.execute(
-                    f"INSERT INTO {fts_table}(version_id, chunk_text) "
-                    f"SELECT version_id, chunk_text FROM {table} ORDER BY chunk_id"
-                )
-        return len(page_rows), len(session_rows)
+            page_ids, session_ids, drifted = self._search_repairs(conn)
+            if drifted:
+                for kind in drifted:
+                    clear_search_index(conn, kind)
+                page_ids, session_ids, _ = self._search_repairs(conn)
+            for kind, version_ids, source in (
+                ("page", page_ids, "SELECT content_text FROM page_versions WHERE version_id = ?"),
+                ("session", session_ids, "SELECT content FROM session_event_versions WHERE version_id = ?"),
+            ):
+                for version_id in version_ids:
+                    text = conn.execute(source, (version_id,)).fetchone()[0]
+                    _insert_chunks(conn, kind, version_id, text)
+        return len(page_ids), len(session_ids)
 
     def ingest_session(self, record: SessionRecord) -> IngestResult:
         stable_id = str(session_identity(record))
@@ -1016,13 +1131,7 @@ class SQLiteStore:
                     "WHERE event_id = ?",
                     (position, version_id, event_id),
                 )
-                _insert_chunks(
-                    conn,
-                    table="session_search_chunks",
-                    fts_table="session_search_fts",
-                    version_id=version_id,
-                    text=event.content,
-                )
+                _insert_chunks(conn, "session", version_id, event.content)
                 conn.execute(
                     "INSERT INTO sync_outbox("
                     "event_id, entity_kind, entity_id, version_id, payload_hash, created_at"
@@ -1100,6 +1209,7 @@ class SQLiteStore:
         k: int | None = None,
         freshness: str | None = "annotate",
         as_of: str | None = None,
+        project: str | None = None,
     ) -> list[dict[str, Any]]:
         validate_freshness(freshness)
         as_of_dt = (
@@ -1110,6 +1220,11 @@ class SQLiteStore:
         limit = num_results if k is None else k
         tokens = re.findall(r"[\w-]+", query, flags=re.UNICODE)
         if not tokens:
+            if project is not None:
+                from wikibricks.projects import project_membership
+
+                with self.connection() as conn:
+                    project_membership(conn, project)
             return []
         match = " OR ".join(f'"{token.replace(chr(34), chr(34) * 2)}"' for token in tokens)
         normalized_query = query.strip().casefold()
@@ -1122,47 +1237,93 @@ class SQLiteStore:
             for _ in unique_tokens
         )
         with self.connection() as conn:
+            allowed_page_json: str | None = None
+            allowed_session_json: str | None = None
+            allowed_page_ids: frozenset[str] | None = None
+            if project is not None:
+                from wikibricks.projects import project_membership
+
+                membership = project_membership(conn, project)
+                allowed_page_ids = membership.page_ids
+                if not membership.page_ids and not membership.session_ids:
+                    return []
+                allowed_page_json = _json(sorted(membership.page_ids))
+                allowed_session_json = _json(sorted(membership.session_ids))
+
+            page_scope_sql = (
+                " AND p.page_id IN (SELECT value FROM json_each(?))"
+                if allowed_page_json is not None
+                else ""
+            )
+            session_scope_sql = (
+                " AND e.session_id IN (SELECT value FROM json_each(?))"
+                if allowed_session_json is not None
+                else ""
+            )
+
+            params: list[Any] = [match, normalized_query]
+            if allowed_page_json is not None:
+                params.append(allowed_page_json)
+            params.append(normalized_query)
+            if allowed_page_json is not None:
+                params.append(allowed_page_json)
+            params.extend(token_patterns)
+            params.append(normalized_query)
+            if allowed_page_json is not None:
+                params.append(allowed_page_json)
+            params.extend([normalized_query, query_pattern, query_pattern, limit * 3, match])
+            if allowed_session_json is not None:
+                params.append(allowed_session_json)
+            params.extend([limit * 3, limit * 3])
+
             rows = conn.execute(
                 # bm25() cannot run inside an aggregate, so rank each chunk first.
-                "WITH page_fts AS MATERIALIZED ("
-                "SELECT version_id, bm25(page_search_fts) AS rank FROM page_search_fts "
-                "WHERE page_search_fts MATCH ?), page_hits AS ("
+                "WITH page_ranks AS MATERIALIZED ("
+                "SELECT rowid AS chunk_id, bm25(page_fts) AS rank FROM page_fts "
+                "WHERE page_fts MATCH ?), page_hits AS ("
                 "SELECT p.page_id, p.path, v.title, "
                 "v.page_type, v.content_text, v.tags, v.version, "
                 "min(f.rank) AS relevance, 'fts' AS hit_source, "
                 "v.content, p.updated_at, p.created_at "
-                "FROM page_fts f JOIN page_versions v ON v.version_id = f.version_id "
+                "FROM page_ranks f JOIN page_chunks c ON c.chunk_id = f.chunk_id "
+                "JOIN page_versions v ON v.version_id = c.version_id "
                 "JOIN pages p ON p.current_version_id = v.version_id "
                 "WHERE p.status = 'active' "
-                "AND LOWER(p.path) != ? GROUP BY p.page_id), exact_page_hits AS ("
+                f"AND LOWER(p.path) != ?{page_scope_sql} GROUP BY p.page_id), exact_page_hits AS ("
                 "SELECT p.page_id, p.path, v.title, v.page_type, v.content_text, "
                 "v.tags, v.version, NULL AS relevance, 'exact' AS hit_source, "
                 "v.content, p.updated_at, p.created_at FROM pages p "
                 "JOIN page_versions v ON v.version_id = p.current_version_id "
-                "WHERE p.status = 'active' AND LOWER(p.path) = ?), meta_candidates AS ("
+                f"WHERE p.status = 'active' AND LOWER(p.path) = ?{page_scope_sql}), meta_candidates AS ("
                 "SELECT p.page_id, p.path, v.title, v.page_type, v.content_text, "
                 f"v.tags, v.version, ({meta_score_expr}) AS matched_tokens, "
                 "v.content, p.updated_at, p.created_at FROM pages p "
                 "JOIN page_versions v ON v.version_id = p.current_version_id "
-                "WHERE p.status = 'active' AND LOWER(p.path) != ?), meta_page_hits AS ("
+                f"WHERE p.status = 'active' AND LOWER(p.path) != ?{page_scope_sql}), meta_page_hits AS ("
                 "SELECT page_id, path, title, page_type, content_text, tags, version, "
                 "CAST(matched_tokens AS REAL) AS relevance, 'meta' AS hit_source, "
                 "content, updated_at, created_at "
                 "FROM meta_candidates WHERE matched_tokens > 0 "
                 "ORDER BY (LOWER(title) = ?) DESC, "
                 "(LOWER(path) LIKE ? ESCAPE '\\' OR LOWER(title) LIKE ? ESCAPE '\\') DESC, "
-                "matched_tokens DESC, path LIMIT ?), session_fts AS MATERIALIZED ("
-                "SELECT version_id, bm25(session_search_fts) AS rank FROM session_search_fts "
-                "WHERE session_search_fts MATCH ?), session_hits AS ("
+                "matched_tokens DESC, path LIMIT ?), session_ranks AS MATERIALIZED ("
+                "SELECT rowid AS chunk_id, bm25(session_fts) AS rank FROM session_fts "
+                # A common word can match over 100,000 chunks. CROSS JOIN keeps SQLite on the
+                # primary keys, and only the best sessions load their text.
+                "WHERE session_fts MATCH ?), session_top AS ("
+                "SELECT e.session_id, c.version_id, min(f.rank) AS relevance "
+                "FROM session_ranks f CROSS JOIN session_chunks c ON c.chunk_id = f.chunk_id "
+                "CROSS JOIN session_event_versions v ON v.version_id = c.version_id "
+                "CROSS JOIN session_events e ON e.event_id = v.event_id "
+                "AND e.current_version_id = v.version_id "
+                f"WHERE e.active = 1{session_scope_sql} "
+                "GROUP BY e.session_id ORDER BY relevance LIMIT ?), session_hits AS ("
                 "SELECT NULL AS page_id, s.page_path, s.title, 'session', v.content, "
                 "json_array('session', 'harness:' || s.harness), 1, "
-                "min(f.rank) AS relevance, 'fts' AS hit_source, "
+                "t.relevance, 'fts' AS hit_source, "
                 "NULL AS content, NULL AS updated_at, NULL AS created_at "
-                "FROM session_fts f JOIN session_event_versions v "
-                "ON v.version_id = f.version_id JOIN session_events e "
-                "ON e.current_version_id = v.version_id JOIN sessions s "
-                "ON s.session_id = e.session_id "
-                "WHERE e.active = 1 GROUP BY s.session_id) "
+                "FROM session_top t JOIN session_event_versions v ON v.version_id = t.version_id "
+                "JOIN sessions s ON s.session_id = t.session_id) "
                 "SELECT page_id, path, title, page_type, content_text, tags, version, "
                 "relevance, hit_source, content, updated_at, created_at "
                 # Boosts and the session weight are applied in Python, so fetch
@@ -1170,22 +1331,8 @@ class SQLiteStore:
                 "FROM (SELECT * FROM (SELECT * FROM page_hits ORDER BY relevance LIMIT ?) "
                 "UNION ALL SELECT * FROM exact_page_hits "
                 "UNION ALL SELECT * FROM meta_page_hits "
-                "UNION ALL SELECT * FROM (SELECT * FROM session_hits "
-                "ORDER BY relevance LIMIT ?)) ORDER BY relevance",
-                (
-                    match,
-                    normalized_query,
-                    normalized_query,
-                    *token_patterns,
-                    normalized_query,
-                    normalized_query,
-                    query_pattern,
-                    query_pattern,
-                    limit * 3,
-                    match,
-                    limit * 3,
-                    limit * 3,
-                ),
+                "UNION ALL SELECT * FROM session_hits) ORDER BY relevance",
+                params,
             ).fetchall()
             best_hits: dict[str, dict[str, Any]] = {}
             trust_inputs: dict[str, tuple[str | None, str | None]] = {}
@@ -1258,12 +1405,26 @@ class SQLiteStore:
                 expand_budget = min(2, limit - len(curated_hits))
                 seen_paths = {hit["path"] for hit in curated_hits}
                 type_placeholders = ",".join("?" for _ in _HIGH_SIGNAL_LINK_TYPES)
+                neighbor_scope_sql = (
+                    " AND neighbor.page_id IN (SELECT value FROM json_each(?))"
+                    if allowed_page_json is not None
+                    else ""
+                )
                 for seed in curated_hits:
                     if len(expanded_hits) >= expand_budget:
                         break
                     seed_id = seed.get("page_id")
                     if not seed_id:
                         continue
+                    neighbor_params: list[Any] = [
+                        seed_id,
+                        seed_id,
+                        seed_id,
+                        seed_id,
+                        *_HIGH_SIGNAL_LINK_TYPES,
+                    ]
+                    if allowed_page_json is not None:
+                        neighbor_params.append(allowed_page_json)
                     neighbor_rows = conn.execute(
                         "SELECT neighbor.page_id, neighbor.path, v.title, v.page_type, "
                         "v.content_text, v.tags, v.version, l.link_type, l.origin, "
@@ -1278,8 +1439,8 @@ class SQLiteStore:
                         "AND neighbor.status = 'active' "
                         "AND neighbor.path NOT LIKE '\\_meta/%' ESCAPE '\\' "
                         f"AND l.link_type IN ({type_placeholders}) "
-                        "AND NOT (l.origin = 'mention' AND l.link_type = 'related')",
-                        (seed_id, seed_id, seed_id, seed_id, *_HIGH_SIGNAL_LINK_TYPES),
+                        f"AND NOT (l.origin = 'mention' AND l.link_type = 'related'){neighbor_scope_sql}",
+                        neighbor_params,
                     ).fetchall()
                     neighbor_rows.sort(
                         key=lambda r: (_LINK_TYPE_PRIORITY.get(str(r[7]), 99), str(r[1]))
@@ -1349,6 +1510,10 @@ class SQLiteStore:
                 contradictions: dict[str, set[str]] = {}
                 curated_id_set = set(curated_ids)
                 for src_id, src_path, tgt_id, tgt_path in contradiction_rows:
+                    if allowed_page_ids is not None and (
+                        str(src_id) not in allowed_page_ids or str(tgt_id) not in allowed_page_ids
+                    ):
+                        continue
                     if src_id in curated_id_set and tgt_path != src_path:
                         contradictions.setdefault(src_id, set()).add(tgt_path)
                     if tgt_id in curated_id_set and src_path != tgt_path:

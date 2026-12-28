@@ -1,17 +1,27 @@
 [
   {
     "name": "wiki_search",
-    "description": "Automatically call this at the start of tasks with possible prior context. Search local memory and return ranked snippets, listing curated pages first and then recorded sessions, without asking the user to manage memory. Use wiki_read_full when a result needs the full page.",
+    "description": "Automatically call this at the start of tasks with possible prior context. Search local memory and return ranked snippets, listing curated pages first and then recorded sessions, without asking the user to manage memory. Pass optional project to scope results, or mode='resume' with a resolved project for a bounded project briefing. Use wiki_read_full when a result needs the full page.",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "query": {"type": "string", "description": "Search query."},
+        "query": {"type": "string", "description": "Search query (may be empty only when mode='resume')."},
         "k": {
           "type": "integer",
           "description": "Maximum results to return (1-20).",
           "default": 5,
           "minimum": 1,
           "maximum": 20
+        },
+        "project": {
+          "type": "string",
+          "description": "Optional stable project key or label to scope search or request a resume briefing."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["search", "resume"],
+          "default": "search",
+          "description": "Use 'search' for ranked snippets or 'resume' for a bounded project briefing."
         }
       },
       "required": ["query"]
@@ -41,7 +51,7 @@
   },
   {
     "name": "wiki_write_page",
-    "description": "Create or update a durable local memory page.",
+    "description": "Create or update a durable local memory page or guarded project handoff checkpoint at projects/<key>/handoff.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -58,6 +68,20 @@
           "type": "array",
           "items": {"type": "string"},
           "description": "Optional tags."
+        },
+        "expected_version": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Optional optimistic concurrency version guard; required for projects/<key>/handoff checkpoints (0 for new)."
+        },
+        "source_paths": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "Optional list of up to 5 validated memory paths referenced by this page or checkpoint."
+        },
+        "harness": {
+          "type": "string",
+          "description": "Optional runtime attribution recorded on a checkpoint."
         }
       },
       "required": ["path", "title", "summary", "body"]

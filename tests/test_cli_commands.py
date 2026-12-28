@@ -223,6 +223,56 @@ def test_sync_lakebase_uses_a_fresh_remote_target(
     assert result == {"status": "idle", "acknowledged": 0}
 
 
+def test_doctor_reports_manual_sync_failures_without_sync_configuration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from wikibricks.config import load_config
+    from wikibricks.doctor import build_doctor_report
+
+    database = tmp_path / "wikibricks.db"
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    assert run_cli(database, "init") == 0
+
+    def sync_section() -> dict:
+        config = load_config(home=home, environ={"WIKIBRICKS_DATABASE_PATH": str(database)})
+        return build_doctor_report(database, config=config, home=home, which=lambda _: None)["sync"]
+
+    def expired_login(self):
+        raise ValueError("default auth: databricks-cli: cannot get access token")
+
+    assert sync_section()["status"] == "disabled"
+
+    arguments = ("sync", "lakebase", "--profile", "p", "--project", "m")
+    monkeypatch.setattr(
+        "wikibricks.remote.lakebase.LakebaseTarget.fresh_database_url", expired_login
+    )
+    for _ in range(2):
+        with pytest.raises(ValueError, match="cannot get access token"):
+            run_cli(database, *arguments)
+    failed = sync_section()
+
+    monkeypatch.setattr(
+        "wikibricks.remote.lakebase.LakebaseTarget.fresh_database_url", lambda self: "remote"
+    )
+    monkeypatch.setattr(
+        "wikibricks.remote.lakebase.sync_to_archive",
+        lambda local, url, *, limit, drain, max_batches: {"status": "idle", "acknowledged": 0},
+    )
+    assert run_cli(database, *arguments) == 0
+    recovered = sync_section()
+
+    assert failed["status"] == "error"
+    assert failed["consecutive_failures"] == 2
+    assert failed["last_error_category"] == "auth_required"
+    assert "Re-authenticate" in failed["remedy"]
+    assert recovered["status"] == "ok"
+    assert recovered["last_success_at"] is not None
+    assert recovered["consecutive_failures"] == 0
+
+
 def test_sync_lakebase_apply_patches_applies_low_risk_and_lists_review(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -318,7 +368,7 @@ def _fake_list_sessions(response):
 
 def test_import_omnigent_server_retries_forbidden_once(tmp_path, monkeypatch):
     database = tmp_path / "wikibricks.db"
-    store = import_omnigent_server.__globals__["_store"](database)
+    store = SQLiteStore(database)
     store.migrate()
     fake_list_sessions, calls = _fake_list_sessions(
         HTTPError("url", 403, "Forbidden", None, None)
@@ -423,4 +473,237 @@ def test_install_uses_selected_installer(
 
     assert len(calls) == 1
     assert calls[0] == ("default" if not install_target else "omnigent")
-    assert result == {"configured": "clients"}
+    assert result["configured"] == "clients"
+    assert "keep the old version" in result["restart_note"]
+    assert set(result) == {"configured", "restart_note"}
+
+
+def test_cli_handoff_resume_parity_warnings_and_concurrency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    import io
+    from concurrent.futures import ThreadPoolExecutor
+
+    from wikibricks.continuity import VersionConflictError
+    from wikibricks.models import SessionEvent
+    from wikibricks.projects import register_project
+
+    database = tmp_path / "continuity.db"
+    store = SQLiteStore(database)
+    store.migrate()
+    register_project(
+        store,
+        project_key="example-api",
+        label="Example API",
+        workspace_root="/repos/example/api",
+        topic_path="topics/example-api",
+    )
+    store.write_page(
+        "topics/example-api",
+        "Example API",
+        {
+            "summary": "Keep the schema compatible.",
+            "body": "Decision: keep v1 columns during rollout.",
+        },
+        tags=["project:example-api", "decision"],
+        confidence=0.9,
+        verified_at="2020-01-01T00:00:00+00:00",
+        half_life_days=30.0,
+    )
+    store.write_page(
+        "decisions/example-alt",
+        "Alternative schema plan",
+        {"summary": "Drop v1 columns immediately.", "body": "Conflicting proposal."},
+        tags=["project:example-api", "decision"],
+    )
+    store.commit_edges(
+        [
+            {
+                "source_path": "topics/example-api",
+                "target_path": "decisions/example-alt",
+                "link_type": "contradicts",
+                "origin": "manual",
+            }
+        ]
+    )
+
+    payload = {
+        "expected_version": 0,
+        "summary": "The schema upgrade passed locally.",
+        "completed": ["Ran the upgrade on a disposable database."],
+        "open": ["Check restore compatibility."],
+        "next_action": "Run the restore test.",
+        "source_paths": ["topics/example-api"],
+        "harness": "codex",
+    }
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    assert run_cli(database, "handoff", "--project", "example-api", "--stdin", "--json") == 0
+    saved = json.loads(capsys.readouterr().out)
+    assert saved["status"] == "ok"
+    assert saved["version"] == 1
+    assert "archive sync" in saved["sync_note"].lower()
+
+    # Ingest a newer session after the handoff to verify newer_activity warning distinction.
+    store.ingest_session(
+        SessionRecord(
+            harness="omnigent",
+            external_id="later-sess",
+            user_id="alex",
+            workspace="/repos/example/api",
+            updated_at="2099-01-01T00:00:00+00:00",
+            events=[SessionEvent("e1", "user", "Followed up on restore check")],
+            metadata={"title": "Later session", "omnigent_harness": "cursor-native"},
+        )
+    )
+
+    assert run_cli(database, "resume", "--project", "example-api", "--json") == 0
+    resumed = json.loads(capsys.readouterr().out)
+    assert resumed["status"] == "ok"
+    assert resumed["project_key"] == "example-api"
+    assert resumed["version"] == 1
+    assert resumed["next_action"] == "Run the restore test."
+    assert resumed["open_items"] == ["Check restore compatibility."]
+    assert len(resumed["briefing"]) <= 2000
+    assert len(resumed["references"]) <= 5
+    warning_kinds = {w["kind"] for w in resumed["warnings"]}
+    assert {"stale", "contradiction", "newer_activity"}.issubset(warning_kinds)
+    newer_warning = next(w for w in resumed["warnings"] if w["kind"] == "newer_activity")
+    assert "does not prove" in newer_warning["message"].lower()
+
+    # Plain-text CLI resume respects the 2,000-character limit.
+    assert run_cli(database, "resume", "--project", "example-api") == 0
+    plain = capsys.readouterr().out
+    assert "Example API" in plain
+    assert "Run the restore test." in plain
+    assert len(plain) <= 2000
+
+    # Empty project returns explicit empty state and never invents a next action.
+    assert run_cli(database, "resume", "--project", "unseen-project", "--json") == 0
+    empty = json.loads(capsys.readouterr().out)
+    assert empty["status"] == "empty"
+    assert empty["next_action"] is None
+
+    # Parallel writers racing to create a new checkpoint: exactly one wins, one gets conflict.
+    def _writer(label: str) -> str:
+        try:
+            store.write_page(
+                "projects/race-proj/handoff",
+                "Race",
+                {"summary": f"summary {label}", "body": f"## Next action\nDo {label}"},
+                expected_version=0,
+            )
+            return "ok"
+        except VersionConflictError:
+            return "conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(_writer, ("one", "two")))
+    assert sorted(outcomes) == ["conflict", "ok"]
+    assert len(store.history("projects/race-proj/handoff")) == 1
+
+    # Rollback on failure leaves no partial page or outbox row.
+    outbox_before = store.outbox_count()
+    failing = SQLiteStore(
+        database,
+        failpoint=lambda stage: (_ for _ in ()).throw(RuntimeError("boom"))
+        if stage == "before_commit"
+        else None,
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        failing.write_page(
+            "projects/rollback-proj/handoff",
+            "Rollback",
+            {"summary": "s", "body": "## Next action\nNone"},
+            expected_version=0,
+        )
+    assert store.read_page("projects/rollback-proj/handoff") is None
+    assert store.outbox_count() == outbox_before
+
+
+def test_checkpoint_validation_rejects_dumps_oversize_and_links_only_pages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    import io
+
+    from wikibricks.continuity import build_resume_briefing
+    from wikibricks.models import SessionEvent
+
+    database = tmp_path / "validate-handoff.db"
+    store = SQLiteStore(database)
+    store.migrate()
+    store.ingest_session(
+        SessionRecord(
+            harness="omnigent",
+            external_id="s-src",
+            user_id="alex",
+            workspace="/repos/val",
+            events=[SessionEvent("e1", "user", "work")],
+        )
+    )
+    sess_path = next(p["path"] for p in store.list_pages() if p["page_type"] == "session")
+    store.write_page("topics/val", "Val", {"summary": "s", "body": "b"}, tags=["project:val"])
+
+    # Reject raw transcript dump
+    monkeypatch.setattr(
+        "sys.stdin",
+        io.StringIO(
+            json.dumps(
+                {
+                    "expected_version": 0,
+                    "summary": "Dump [tool_call] output",
+                    "completed": [],
+                }
+            )
+        ),
+    )
+    assert run_cli(database, "handoff", "--project", "val", "--stdin") == 2
+    assert "transcript" in capsys.readouterr().err.lower()
+
+    # Reject > 5 source_paths
+    for idx in range(6):
+        store.write_page(f"topics/src-{idx}", f"Src {idx}", {"summary": "s", "body": "b"})
+    monkeypatch.setattr(
+        "sys.stdin",
+        io.StringIO(
+            json.dumps(
+                {
+                    "expected_version": 0,
+                    "summary": "Too many sources",
+                    "source_paths": [f"topics/src-{idx}" for idx in range(6)],
+                }
+            )
+        ),
+    )
+    assert run_cli(database, "handoff", "--project", "val", "--stdin") == 2
+    assert "at most 5" in capsys.readouterr().err.lower()
+
+    # Session source_path is retained in metadata/body without creating invalid page link.
+    monkeypatch.setattr(
+        "sys.stdin",
+        io.StringIO(
+            json.dumps(
+                {
+                    "expected_version": 0,
+                    "summary": "Clean handoff with session source",
+                    "completed": ["Verified schema"],
+                    "source_paths": ["topics/val", sess_path],
+                    "harness": "cursor",
+                }
+            )
+        ),
+    )
+    assert run_cli(database, "handoff", "--project", "val", "--stdin", "--json") == 0
+    capsys.readouterr()
+    assert [n["path"] for n in store.graph_neighbors("projects/val/handoff")] == ["topics/val"]
+
+    # Handoff resolves directly by project even if FTS index is cleared (before maintenance).
+    with store.connection(write=True) as conn:
+        conn.execute("INSERT INTO page_fts(page_fts) VALUES ('delete-all')")
+    brief = build_resume_briefing(store, project="val")
+    assert brief["status"] == "ok"
+    assert brief["summary"] == "Clean handoff with session source"
+    assert brief["next_action"] is None

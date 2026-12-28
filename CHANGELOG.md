@@ -1,5 +1,92 @@
 # Changelog
 
+## 0.19.0 - 2026-12-28
+
+- Sync failures are visible: `wikibricks sync lakebase` records every outcome,
+  so `wikibricks doctor` reports an expired login or an unreachable archive even
+  when the profile and project come from command-line flags.
+- Stale review groups close on their own: a medium or high risk proposal whose
+  page has changed since can no longer be approved, so the next sync records
+  `keep_local` instead of listing it for review forever.
+- Search stores each text once: migration `0006_compact_search.sql` replaces the
+  chunk copies with a contentless full-text index. On a 3.3 GB store the file
+  shrank to 1.6 GB after `wikibricks vacuum`, and queries ran two to nine times
+  faster with the same results. Stop running MCP servers before upgrading: a
+  server on the old version cannot search the new index.
+- Faster backups and starts: `wikibricks backup` compresses at gzip level 1, and
+  commands no longer wait for the write lock when the schema is current.
+- `wikibricks restore` accepts backups from the previous schema.
+- Added `wikibricks daily` and `wikibricks install --daily`: one scheduled job for
+  the backup, capture, curation, checks, archive sync, and weekly vacuum, with
+  your own commands in `daily.before` and `daily.after`.
+- Unknown configuration keys are ignored with a warning. From this version on, a
+  key added by a later release does not stop a server that has not restarted.
+- Added `wikibricks --version`.
+- `wikibricks install` keeps an existing Codex or Claude Code entry that already
+  points to the installed server, with settings such as `startup_timeout_sec`.
+- `wikibricks curate` compiles its link patterns once per page instead of once
+  per pair of pages.
+- The local store is SQLite only. A PostgreSQL `database.url` or
+  `WIKIBRICKS_DATABASE_URL` now stops with the `wikibricks migrate-postgres`
+  command to run. PostgreSQL stays in use for the Lakebase archive.
+- Removed `wikibricks sync lakebase --pull-curated`: nothing published the
+  snapshots it looked for, and the local store never read them.
+- Project identity and scoped recall: added immutable schema migrations
+  (`0005_projects.sql` for SQLite and `0008_projects.sql` for PostgreSQL) with a
+  shared project resolver across workspace roots, Omnigent project metadata,
+  explicit project keys, and unfiled session tracking. Search, page reads, and
+  graph neighbors accept optional project scoping while preserving existing
+  unscoped workflows.
+- Cross-harness handoffs and guarded resume briefings: added
+  `wikibricks handoff --stdin` and `wikibricks resume` for offline project
+  checkpoints and briefings. Guarded transactional writes support
+  `expected_version` optimistic locking and idempotent replay across both SQLite
+  and PostgreSQL. Kept the exact five MCP tool names (`wiki_search`,
+  `wiki_read_full`, `wiki_index`, `wiki_write_page`, `wiki_promote_answer`),
+  extending `wiki_search` with optional `project` and `mode="resume"` and
+  `wiki_write_page` with `expected_version`, `source_paths`, and `harness`.
+- Standalone Cursor support: `wikibricks install` detects standalone Cursor
+  (`~/.cursor/mcp.json` and `~/.cursor/skills/wikibricks-memory/SKILL.md`),
+  preserves unrelated or malformed entries, and distinguishes standalone
+  `cursor` from Omnigent's `cursor-native`.
+- Opt-in bounded incremental capture: added disabled-by-default `capture.local`
+  and `capture.omnigent_server` configuration with per-source SQLite leases,
+  bounded list pagination, overlap deduplication, cursor preservation, backoff
+  retry state, and independent archive sync retries.
+- Shared offline diagnostics (`wikibricks doctor` and `/health`): added a
+  read-only SQLite diagnostic report covering database access, schema
+  migrations, configured clients, incremental capture state, remote sync
+  backlog, and optional tools, with secret and path redaction and exit codes
+  `0` (usable without actionable errors, including optional warnings), `1`
+  (actionable errors), and `2` (invalid CLI usage).
+- Personal browser views and evidence attribution: upgraded `wikibricks browse`
+  with a read-only Today dashboard (`/`), `/digest`, `/projects`,
+  `/project/<key>`, keyset-paginated `/timeline`, `/health`, and "How did we
+  learn this?" evidence panels on `/page/<path>` that separate explicit
+  citations from inferred associations and preserve pruned or absent source
+  references without exposing raw transcripts by default.
+- Focused interactive project graph: upgraded `/graph` with project scoping,
+  depth/kind/confidence/harness/date filters, a 40-node bound with explicit
+  truncation reporting, honest edge-creation dates, a selected-node evidence
+  panel, link-driven recentering with browser history support, parity between
+  Graphviz and pure-Python SVG renderers, and an accessible list view.
+- Safe single-group review decisions: added deterministic group `preview_id`
+  fingerprints, bounded escaped unified diffs, and transactional
+  `wikibricks sync review RUN_ID GROUP_ID` (`approve`, `keep-local`, `defer`)
+  with interactive confirmation and concurrent-edit conflict protection.
+  Updated `/review` and `_meta/curation-review` to separate ready proposals from
+  stale or conflicting groups and emit single-group CLI commands only.
+- Pre-release fixes from a real-store install: running MCP servers keep the
+  packaged defaults they started with and answer tool calls with a restart
+  notice after an upgrade, and `wikibricks install` prints a `restart_note`.
+  The README capture example now loads, and a test checks every README config
+  example. The Today view skips the SQLite integrity scan, `/health` runs it only
+  on request (`/health?integrity=1`), and Today builds the project catalog once.
+  Omnigent project names come from the server's project list, with
+  `Omnigent project <id prefix>` as fallback. `doctor` counts client sessions
+  across runtime names, and its note matches the count. The curator router
+  rejects a topic route when the session text never mentions the target.
+
 ## 0.18.0 - 2026-12-01
 
 - Graphify-inspired recall and maintenance

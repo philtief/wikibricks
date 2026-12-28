@@ -267,6 +267,29 @@ def test_install_integrations_with_only_codex_does_not_create_other_client_confi
     assert not (tmp_path / ".config" / "opencode").exists()
 
 
+def test_reinstall_keeps_a_registered_server_with_the_users_own_settings():
+    calls: list[list[str]] = []
+
+    def run(command: list[str], **_: object) -> CompletedProcess[str]:
+        calls.append(command)
+        return CompletedProcess(command, 0, stdout="wikibricks\n  command: /new/wikibricks-mcp\n", stderr="")
+
+    def configure(mcp_command: str) -> list[str]:
+        calls.clear()
+        install_module._configure_cli_mcp(
+            get_command=["codex", "get"],
+            remove_command=["codex", "remove"],
+            add_command=["codex", "add"],
+            mcp_command=mcp_command,
+            run=run,
+            harness="Codex",
+        )
+        return [command[1] for command in calls]
+
+    assert configure("/new/wikibricks-mcp") == ["get"]
+    assert configure("/moved/wikibricks-mcp") == ["get", "remove", "add"]
+
+
 def test_install_integrations_respects_kimi_share_dir(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -351,3 +374,177 @@ def test_load_yaml_mapping_handles_none_and_rejects_non_mappings(tmp_path: Path)
     bad_section.write_text("extensions: []\n")
     with pytest.raises(RuntimeError, match="extensions must be a mapping"):
         load_yaml_mapping(bad_section, parent="extensions")
+
+
+def test_install_integrations_cursor_only_preserves_unknown_keys_and_is_idempotent(
+    tmp_path: Path,
+):
+    cursor_mcp = tmp_path / ".cursor" / "mcp.json"
+    _write_json(
+        cursor_mcp,
+        {
+            "customTopLevel": {"keep": True},
+            "mcpServers": {
+                "existing-server": {"command": "/tools/other-mcp", "args": ["--stdio"]},
+            },
+        },
+    )
+    binaries = {
+        "wikibricks-mcp": "/tools/wikibricks-mcp",
+        "cursor": "/tools/cursor",
+    }
+
+    first = install_module.install_integrations(
+        home=tmp_path,
+        run=_runner([]),
+        which=binaries.get,
+    )
+    assert first["mode"] == "standalone"
+    assert first["harnesses"] == {"cursor": "configured"}
+    assert first["manual_instructions"] == {}
+
+    config = json.loads(cursor_mcp.read_text())
+    assert config["customTopLevel"] == {"keep": True}
+    assert config["mcpServers"]["existing-server"] == {
+        "command": "/tools/other-mcp",
+        "args": ["--stdio"],
+    }
+    assert config["mcpServers"]["wikibricks"] == {"command": "/tools/wikibricks-mcp"}
+    assert (tmp_path / ".cursor" / "skills" / "wikibricks-memory" / "SKILL.md").is_file()
+    assert not (tmp_path / ".codex").exists()
+    assert not (tmp_path / ".claude").exists()
+
+    manifest = json.loads((tmp_path / ".wikibricks" / "omnigent-install.json").read_text())
+    assert manifest["clients"]["cursor"]["kind"] == "standalone"
+    assert manifest["clients"]["cursor"]["owned"] is True
+    assert manifest["owned_settings"]["cursor"] == ["Cursor mcpServers.wikibricks"]
+
+    first_bytes = cursor_mcp.read_bytes()
+    second = install_module.install_integrations(
+        home=tmp_path,
+        run=_runner([]),
+        which=binaries.get,
+    )
+    assert second == first
+    assert cursor_mcp.read_bytes() == first_bytes
+
+
+def test_install_integrations_cursor_without_cli_uses_existing_cursor_dir(tmp_path: Path):
+    (tmp_path / ".cursor").mkdir(parents=True)
+    binaries = {"wikibricks-mcp": "/tools/wikibricks-mcp"}
+
+    result = install_module.install_integrations(
+        home=tmp_path,
+        run=_runner([]),
+        which=binaries.get,
+    )
+
+    assert result["mode"] == "standalone"
+    assert result["harnesses"] == {"cursor": "configured (CLI not on PATH)"}
+    config = json.loads((tmp_path / ".cursor" / "mcp.json").read_text())
+    assert config == {"mcpServers": {"wikibricks": {"command": "/tools/wikibricks-mcp"}}}
+    manifest = json.loads((tmp_path / ".wikibricks" / "omnigent-install.json").read_text())
+    assert manifest["clients"]["cursor"]["cli_detected"] is False
+
+
+def test_install_integrations_cursor_preserves_conflicting_or_duplicate_entries(tmp_path: Path):
+    cursor_mcp = tmp_path / ".cursor" / "mcp.json"
+    conflict_payload = {
+        "extra": 1,
+        "mcpServers": {
+            "wikibricks": {"command": "/custom/my-wrapper", "args": ["--custom"]},
+        },
+    }
+    _write_json(cursor_mcp, conflict_payload)
+    before = cursor_mcp.read_bytes()
+    binaries = {
+        "wikibricks-mcp": "/tools/wikibricks-mcp",
+        "cursor": "/tools/cursor",
+    }
+
+    result = install_module.install_integrations(
+        home=tmp_path,
+        run=_runner([]),
+        which=binaries.get,
+    )
+
+    assert "conflict" in result["harnesses"]["cursor"]
+    assert "cursor" in result["manual_instructions"]
+    assert cursor_mcp.read_bytes() == before
+    manifest = json.loads((tmp_path / ".wikibricks" / "omnigent-install.json").read_text())
+    assert "cursor" not in manifest["owned_settings"]
+    assert manifest["clients"]["cursor"]["owned"] is False
+
+    # Also test duplicate avoidance when another server key already invokes wikibricks-mcp
+    dup_home = tmp_path / "dup-home"
+    dup_mcp = dup_home / ".cursor" / "mcp.json"
+    _write_json(
+        dup_mcp,
+        {
+            "mcpServers": {
+                "my-memory": {"command": "/tools/wikibricks-mcp"},
+            }
+        },
+    )
+    dup_before = dup_mcp.read_bytes()
+    dup_result = install_module.install_integrations(
+        home=dup_home,
+        run=_runner([]),
+        which=binaries.get,
+    )
+    assert "my-memory" in dup_result["harnesses"]["cursor"]
+    assert dup_mcp.read_bytes() == dup_before
+    assert "wikibricks" not in json.loads(dup_mcp.read_text())["mcpServers"]
+
+
+def test_install_integrations_cursor_malformed_json_aborts_before_mutation(tmp_path: Path):
+    cursor_mcp = tmp_path / ".cursor" / "mcp.json"
+    cursor_mcp.parent.mkdir(parents=True)
+    cursor_mcp.write_text("{broken json\n")
+    calls: list[list[str]] = []
+    binaries = {
+        "wikibricks-mcp": "/tools/wikibricks-mcp",
+        "cursor": "/tools/cursor",
+        "codex": "/tools/codex",
+    }
+
+    with pytest.raises(RuntimeError, match="Cannot update JSON config"):
+        install_module.install_integrations(
+            home=tmp_path,
+            run=_runner(calls),
+            which=binaries.get,
+        )
+
+    assert cursor_mcp.read_text() == "{broken json\n"
+    assert calls == []
+    assert not (tmp_path / ".agents").exists()
+
+
+def test_install_integrations_mixed_clients_and_no_clients_manual_fallback(tmp_path: Path):
+    calls: list[list[str]] = []
+    mixed_home = tmp_path / "mixed"
+    (mixed_home / ".cursor").mkdir(parents=True)
+    binaries = {
+        "wikibricks-mcp": "/tools/wikibricks-mcp",
+        "cursor": "/tools/cursor",
+        "codex": "/tools/codex",
+        "claude": "/tools/claude",
+    }
+    mixed = install_module.install_integrations(
+        home=mixed_home,
+        run=_runner(calls),
+        which=binaries.get,
+    )
+    assert mixed["mode"] == "standalone"
+    assert set(mixed["harnesses"]) == {"cursor", "codex", "claude"}
+    assert "cursor-native" not in mixed["harnesses"]
+
+    empty_home = tmp_path / "empty"
+    empty = install_module.install_integrations(
+        home=empty_home,
+        run=_runner([]),
+        which=lambda name: "/tools/wikibricks-mcp" if name == "wikibricks-mcp" else None,
+    )
+    assert empty["harnesses"] == {}
+    assert "cursor" in empty["manual_instructions"]
+    assert not (empty_home / ".cursor").exists()

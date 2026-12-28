@@ -13,6 +13,7 @@ from psycopg.types.json import Jsonb
 from wikibricks.models import SessionRecord
 from wikibricks.session_ingest import session_tags
 from wikibricks.storage.content import (
+    VersionConflictError,
     apply_page_trust,
     compute_page_trust,
     escape_like,
@@ -48,6 +49,7 @@ class PageRepository:
         confidence: float | None = None,
         verified_at: str | None = None,
         half_life_days: float | None = None,
+        expected_version: int | None = None,
     ) -> str:
         validate_trust_metadata(
             confidence=confidence,
@@ -70,6 +72,7 @@ class PageRepository:
                 confidence=confidence,
                 verified_at=verified_at,
                 half_life_days=half_life_days,
+                expected_version=expected_version,
             )
             self.store._failpoint("before_commit")
         return message
@@ -94,8 +97,15 @@ class PageRepository:
         confidence: float | None = None,
         verified_at: str | None = None,
         half_life_days: float | None = None,
+        expected_version: int | None = None,
     ) -> tuple[str, UUID | None]:
         validate_page_path(path)
+        if expected_version is not None and (
+            isinstance(expected_version, bool)
+            or not isinstance(expected_version, int)
+            or expected_version < 0
+        ):
+            raise ValueError("expected_version must be a non-negative integer")
         raw_content = (
             json.loads(content_json)
             if isinstance(content_json, str)
@@ -108,6 +118,11 @@ class PageRepository:
             verified_at=verified_at,
             half_life_days=half_life_days,
         )
+        if expected_version is not None:
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                (f"wikibricks:page:{path}",),
+            )
         existing = conn.execute(
             "SELECT p.page_id, v.version, v.content_hash, v.tags, p.status, v.content "
             "FROM pages p LEFT JOIN page_versions v "
@@ -148,6 +163,16 @@ class PageRepository:
             chunk_index=chunk_index,
         )
         if existing and existing[2] == page_hash:
+            actual_version = int(existing[1])
+            if expected_version is not None and expected_version not in (
+                actual_version,
+                actual_version - 1,
+            ):
+                raise VersionConflictError(
+                    path,
+                    expected_version=expected_version,
+                    actual_version=actual_version,
+                )
             current_id = conn.execute(
                 "SELECT current_version_id FROM pages WHERE page_id = %s",
                 (existing[0],),
@@ -155,7 +180,14 @@ class PageRepository:
             return f"Wiki page unchanged: {path}", current_id
         if existing:
             page_id, current_version, _old_hash, old_tags, _status, _old_content = existing
-            version = int(current_version) + 1
+            actual_version = int(current_version)
+            if expected_version is not None and expected_version != actual_version:
+                raise VersionConflictError(
+                    path,
+                    expected_version=expected_version,
+                    actual_version=actual_version,
+                )
+            version = actual_version + 1
             preserved = (
                 [tag for tag in (old_tags or []) if tag.startswith("llm:")]
                 if preserve_llm_tags
@@ -163,6 +195,12 @@ class PageRepository:
             )
             final_tags = list(dict.fromkeys([*(tags or []), *preserved]))
         else:
+            if expected_version is not None and expected_version != 0:
+                raise VersionConflictError(
+                    path,
+                    expected_version=expected_version,
+                    actual_version=0,
+                )
             page_id = uuid4()
             version = 1
             final_tags = tags or []
@@ -275,8 +313,17 @@ class PageRepository:
         path: str,
         *,
         as_of: str | None = None,
+        project: str | None = None,
     ) -> dict[str, Any] | None:
         with self.store.connection() as conn:
+            allowed_page_ids: frozenset[str] | None = None
+            allowed_session_ids: frozenset[str] | None = None
+            if project is not None:
+                from wikibricks.projects import project_membership
+
+                membership = project_membership(conn, project)
+                allowed_page_ids = membership.page_ids
+                allowed_session_ids = membership.session_ids
             row = conn.execute(
                 "SELECT p.page_id, p.path, v.title, v.page_type, v.content, "
                 "v.content_text, v.tags, v.created_by, p.created_at, p.updated_at, "
@@ -296,6 +343,8 @@ class PageRepository:
                     (path,),
                 ).fetchone()
             if row:
+                if allowed_page_ids is not None and str(row[0]) not in allowed_page_ids:
+                    return None
                 page = self._page_row(row)
                 page.update(
                     compute_page_trust(
@@ -306,7 +355,7 @@ class PageRepository:
                     )
                 )
                 outgoing_rows = conn.execute(
-                    "SELECT target.path, v.title, l.link_type, l.origin, l.metadata "
+                    "SELECT target.page_id, target.path, v.title, l.link_type, l.origin, l.metadata "
                     "FROM links l "
                     "JOIN pages target ON target.page_id = l.target_page_id "
                     "JOIN page_versions v ON v.version_id = target.current_version_id "
@@ -315,7 +364,7 @@ class PageRepository:
                     (row[0],),
                 ).fetchall()
                 incoming_rows = conn.execute(
-                    "SELECT source.path, v.title, l.link_type, l.origin, l.metadata "
+                    "SELECT source.page_id, source.path, v.title, l.link_type, l.origin, l.metadata "
                     "FROM links l "
                     "JOIN pages source ON source.page_id = l.source_page_id "
                     "JOIN page_versions v ON v.version_id = source.current_version_id "
@@ -323,23 +372,30 @@ class PageRepository:
                     "ORDER BY source.path, l.link_type",
                     (row[0],),
                 ).fetchall()
+                if allowed_page_ids is not None:
+                    outgoing_rows = [
+                        link for link in outgoing_rows if str(link[0]) in allowed_page_ids
+                    ]
+                    incoming_rows = [
+                        link for link in incoming_rows if str(link[0]) in allowed_page_ids
+                    ]
                 page["outgoing_links"] = [
                     {
-                        "path": link[0],
-                        "title": link[1],
-                        "link_type": link[2],
-                        "origin": link[3],
-                        "metadata": dict(link[4] or {}),
+                        "path": link[1],
+                        "title": link[2],
+                        "link_type": link[3],
+                        "origin": link[4],
+                        "metadata": dict(link[5] or {}),
                     }
                     for link in outgoing_rows
                 ]
                 page["incoming_links"] = [
                     {
-                        "path": link[0],
-                        "title": link[1],
-                        "link_type": link[2],
-                        "origin": link[3],
-                        "metadata": dict(link[4] or {}),
+                        "path": link[1],
+                        "title": link[2],
+                        "link_type": link[3],
+                        "origin": link[4],
+                        "metadata": dict(link[5] or {}),
                     }
                     for link in incoming_rows
                 ]
@@ -350,8 +406,15 @@ class PageRepository:
                 (path,),
             ).fetchone()
             if session:
+                if (
+                    allowed_session_ids is not None
+                    and str(session[0]) not in allowed_session_ids
+                ):
+                    return None
                 event_rows = self.store.sessions.read_event_rows(conn, session[0])
             else:
+                if project is not None:
+                    return None
                 archive = conn.execute(
                     "SELECT path, title, content, content_text, tags, "
                     "snapshot_version, imported_at FROM archive_pages WHERE path = %s",

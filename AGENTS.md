@@ -53,7 +53,7 @@ src/wikibricks/
   adapters/                 Omnigent recovery and JSONL importers
   config/                   YAML defaults and validation
   storage/sqlite_store.py   Default SQLite store
-  storage/                  Shared storage contracts and optional PostgreSQL code
+  storage/                  Local SQLite store and the PostgreSQL archive store
   curation/                 Guarded patch planning and application
   automation.py             Daily local and optional weekly remote scheduler
   omnigent_install.py       Universal skill and MCP installer
