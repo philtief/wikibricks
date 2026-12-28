@@ -121,9 +121,6 @@ table{border-collapse:collapse;margin:.6rem 0;width:100%;overflow-wrap:break-wor
 th,td{border-bottom:1px solid var(--rule);padding:.45rem .9rem .45rem 0;text-align:left;vertical-align:top}
 th{border-color:var(--line);font-weight:600;white-space:nowrap}
 td:first-child{white-space:nowrap}
-.projects td:first-child{white-space:normal;font-weight:600}
-.projects td.n,.projects th.n{text-align:right}
-.projects td:not(:first-child){white-space:nowrap}
 blockquote{margin:.6rem 0;padding:0 1.2rem;color:var(--muted);font-style:italic}
 .links,.grid,.two-col{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:0 2.5rem;align-items:start}
 .links>*,.grid>*,.two-col>*{min-width:0}
@@ -142,6 +139,46 @@ details pre{white-space:pre-wrap}
 .totals-bar{margin-top:2.5rem;padding-top:.8rem;border-top:1px solid var(--line);color:var(--muted);display:flex;flex-wrap:wrap;gap:.5rem 1.25rem;justify-content:space-between}
 pre.diff{font-size:.86rem;line-height:1.45;margin:.5rem 0}
 
+/* Today, Projects, Timeline */
+.read:has(.today,.lanes,.calendar){max-width:78rem}
+.today{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:0 4rem;align-items:start}
+.work,.notes,.lines,.columns{list-style:none;margin:0;padding:0}
+.work li{padding:.9rem 0;border-top:1px solid var(--line)}
+.work h3{margin:0;font:400 1.3rem/1.25 var(--serif)}
+.work h3 a,.notes>li>a,.lines a{color:var(--ink);text-decoration:none}
+.work h3 a:hover,.notes>li>a:hover,.lines a:hover{text-decoration:underline}
+.work p,.notes p{margin:.25rem 0 0;max-width:68ch}
+.notes li{padding:.6rem 0;border-top:1px solid var(--rule)}
+.notes>li>a{font-weight:600}
+ul.callout{list-style:none}
+.lanes{table-layout:fixed}
+.lanes th,.lanes td{padding:.3rem 1.2rem .3rem 0;vertical-align:middle;white-space:normal}
+.lanes thead th:first-child{width:25%}.lanes thead .lane{width:40%}.lanes td a{color:var(--ink);text-decoration:none}.lanes td a:hover{text-decoration:underline}
+.lanes tbody th{font-weight:600;border-color:var(--rule)}
+.lanes tbody th a{color:var(--ink);text-decoration:none}
+.lanes tbody th a:hover{text-decoration:underline}
+.lanes .group th{padding:1.6rem 0 .5rem;font-size:1.15rem;border-color:var(--line)}
+.lane svg,.calendar{display:block;width:100%;height:auto;overflow:visible}
+.lane line{stroke:var(--line);stroke-width:1}
+.lane circle,.calendar circle{fill:var(--session)}
+.lane circle.hit,.calendar circle.hit{fill:transparent}
+.lane a:hover circle:not(.hit),.calendar a:hover circle:not(.hit),.calendar .chosen circle:not(.hit){fill:var(--finder)}
+.lane text,.calendar text{fill:var(--muted);font:400 12px var(--sans)}
+.lane text{font-size:16px}
+.calendar{max-width:52rem;margin:1.2rem 0 0}
+.columns{columns:3 16rem;column-gap:2.5rem;margin:.6rem 0 1.5rem}
+.columns li{break-inside:avoid;padding:.2rem 0}
+.lines li{display:flex;gap:.9rem;padding:.28rem 0}
+.lines small{flex:0 0 6.6rem;color:var(--muted);font-size:.94rem;font-variant-numeric:tabular-nums}
+.period{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.5rem 2rem}
+.period p{margin:0;font:400 1.35rem var(--serif)}
+.period .actions{font:400 1rem var(--sans)}
+.day{display:grid;grid-template-columns:12rem minmax(0,1fr);gap:0 2rem;border-top:1px solid var(--line);margin-top:1.4rem;padding-top:1rem}
+.day h2{font-size:1rem;margin:0}
+.day h3{margin:1.1rem 0 .15rem;font-size:1rem}
+.day h3:first-child{margin-top:0}
+.day .lines small{flex-basis:3.4rem}
+
 @media (max-width:1180px){.atlas{grid-template-columns:minmax(0,1fr) 320px}.groups{display:none}
 .bar{flex-wrap:wrap;gap:.4rem 1.2rem}.find{flex:1 1 16rem}}
 @media (max-width:760px){.atlas{display:flex;flex-direction:column;height:auto}.chart{flex:none;height:62dvh}.topic{order:1}.groups{order:2}.topic{border:0;border-top:1px solid var(--line);overflow:visible}
@@ -149,5 +186,8 @@ pre.diff{font-size:.86rem;line-height:1.45;margin:.5rem 0}
 .bar{position:static;padding:.7rem 1rem}.find{order:3;flex-basis:100%}.bar nav{gap:.1rem 1rem}
 .groups summary,.groups li a,.topic li a{padding-block:.55rem}.chart-foot .totals,.scale{display:none}.chart-foot{justify-content:end}
 .links,.grid,.two-col{grid-template-columns:minmax(0,1fr)}.filters label,.filters select,.filters input{width:100%;max-width:100%}
-.projects .wide{display:none}}
+.today,.day{grid-template-columns:minmax(0,1fr)}.day h2{margin-bottom:.6rem}.lines li,.work h3{padding-block:.4rem}
+.lanes,.lanes tbody,.lanes tr{display:block}.lanes thead{display:none}.lanes th,.lanes td{display:block;border:0;padding:.2rem 0}.lanes tr{border-bottom:1px solid var(--rule);padding:.5rem 0}
+.lines small{flex-basis:5.2rem}
+.filters{display:grid;grid-template-columns:1fr 1fr}.filters label:first-child{grid-column:1/-1}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}

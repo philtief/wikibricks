@@ -433,15 +433,14 @@ wikibricks browse            # --port 9000 to change the port
   dots around a page are its sessions. Search or click a dot to see its summary,
   its connections and its sessions, then follow them from topic to topic. Zoom in
   for more names. The list on the left holds the same pages as text.
-- `/today` puts active project handoffs (`Continue working`) and
-  `Needs attention` first, alongside recent changes, runtime activity, and a
-  link to `/digest` for the weekly summary.
-- `/projects` and `/project/<key>` scope handoffs, pages, sessions, meetings,
-  and a copyable resume command to one project, with an explicit
-  unfiled section for unmapped sessions.
-- `/timeline` provides deterministic keyset-paginated activity across pages,
-  handoffs, sessions, and meetings with project, harness, type, and UTC date
-  filters.
+- `/today` shows where you left off: your last pieces of work with the last thing
+  you asked in each, what the wiki learned this week and which pages it linked,
+  and busy projects that have gone quiet. `/digest` has the weekly summary.
+- `/projects` draws the last 26 weeks of each project as a row of dots. Click a
+  dot to read that week. `/project/<key>` holds the handoff, pages, sessions,
+  meetings and a copyable resume command of one project.
+- `/timeline` is a calendar of dots, one for each day. Click a day to read what
+  you did, by project. Repeated runs of a scheduled job take one line.
 - `/review` separates ready curation groups from stale or conflicting proposals,
   rendering escaped unified diffs and single-group `wikibricks sync review` CLI
   commands.

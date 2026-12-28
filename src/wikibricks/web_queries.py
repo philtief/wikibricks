@@ -100,39 +100,6 @@ def _resolve_runtime(harness: str | None, agent: str | None, meta: dict[str, Any
     return raw_h or "unknown"
 
 
-def harness_activity_summary(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    """Count distinct sessions by actual runtime with explicit unknown category and UTC dates."""
-    rows = conn.execute(
-        "SELECT "
-        "  CASE "
-        "    WHEN NULLIF(TRIM(json_extract(metadata, '$.omnigent_harness')), '') IS NOT NULL "
-        "      THEN TRIM(json_extract(metadata, '$.omnigent_harness')) "
-        "    WHEN LOWER(TRIM(COALESCE(harness, ''))) = 'omnigent' AND NULLIF(TRIM(agent), '') IS NOT NULL "
-        "      THEN TRIM(agent) "
-        "    WHEN NULLIF(TRIM(harness), '') IS NULL OR LOWER(TRIM(harness)) = 'omnigent' "
-        "      THEN 'unknown' "
-        "    ELSE TRIM(harness) "
-        "  END AS runtime, "
-        "  COUNT(DISTINCT session_id) AS session_count, "
-        "  MIN(COALESCE(source_updated_at, started_at, updated_at)) AS first_at, "
-        "  MAX(COALESCE(source_updated_at, started_at, updated_at)) AS last_at, "
-        "  SUM(CASE WHEN source_updated_at IS NULL AND started_at IS NULL THEN 1 ELSE 0 END) AS fallback_dates "
-        "FROM sessions "
-        "GROUP BY runtime "
-        "ORDER BY session_count DESC, runtime ASC"
-    ).fetchall()
-    return [
-        {
-            "runtime": str(row[0] or "unknown"),
-            "session_count": int(row[1]),
-            "first_at": normalize_utc_iso(row[2]),
-            "last_at": normalize_utc_iso(row[3]),
-            "uses_import_time_fallback": int(row[4] or 0) > 0,
-        }
-        for row in rows
-    ]
-
-
 def pending_review_summary(conn: sqlite3.Connection) -> dict[str, Any]:
     """Return bounded pending review groups and conflict counts for Today/nav/review."""
     if not (_table_exists(conn, "curation_runs") and _table_exists(conn, "curation_patches")):
@@ -189,9 +156,9 @@ def pending_review_summary(conn: sqlite3.Connection) -> dict[str, Any]:
     }
 
 
-def list_projects_summary(conn: sqlite3.Connection) -> dict[str, Any]:
+def list_projects_summary(conn: sqlite3.Connection, *, catalog: Any = None) -> dict[str, Any]:
     """Return resolved projects with bounded counts and latest handoff metadata plus unfiled sessions."""
-    catalog = build_project_catalog(conn)
+    catalog = catalog or build_project_catalog(conn)
     projects = list_projects(conn, catalog=catalog)
     unfiled = list_unfiled_sessions(conn, catalog=catalog)
 
@@ -270,78 +237,6 @@ def list_projects_summary(conn: sqlite3.Connection) -> dict[str, Any]:
     }
 
 
-def today_dashboard_data(store: Any) -> dict[str, Any]:
-    """Build Today view data with bounded queries (no full transcript scans or global graph analytics)."""
-    since = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
-    with store.connection() as conn:
-        projects_data = list_projects_summary(conn)
-        harness_activity = harness_activity_summary(conn)
-        review_data = pending_review_summary(conn)
-
-        changed_pages = conn.execute(
-            "SELECT p.path, v.title, v.page_type, v.content, v.version, v.created_at, v.created_by "
-            "FROM pages p JOIN page_versions v ON v.version_id = p.current_version_id "
-            "WHERE p.status = 'active' AND p.path NOT LIKE '\\_meta/%' ESCAPE '\\' "
-            "AND v.page_type NOT IN ('session', 'archive') AND v.created_at >= ? "
-            "ORDER BY v.created_at DESC LIMIT ?",
-            (since, _TODAY_CHANGES_LIMIT),
-        ).fetchall()
-
-        recent_meetings = conn.execute(
-            "SELECT page_path, title, COALESCE(source_updated_at, started_at, updated_at), "
-            "       (source_updated_at IS NULL AND started_at IS NULL) AS is_fallback "
-            "FROM sessions "
-            "WHERE harness = 'meeting-notes' "
-            "  AND COALESCE(source_updated_at, started_at, updated_at) >= ? "
-            "ORDER BY 3 DESC LIMIT 8",
-            (since,),
-        ).fetchall()
-
-        totals = conn.execute(
-            "SELECT "
-            "(SELECT count(*) FROM pages p JOIN page_versions v "
-            " ON v.version_id = p.current_version_id WHERE p.status = 'active' "
-            " AND p.path NOT LIKE '\\_meta/%' ESCAPE '\\' "
-            " AND v.page_type NOT IN ('session', 'archive')), "
-            "(SELECT count(*) FROM sessions)"
-        ).fetchone()
-
-    continue_items = projects_data["projects"][:_TODAY_PROJECTS_LIMIT]
-    return {
-        "continue_projects": continue_items,
-        "all_projects_count": len(projects_data["projects"]),
-        "unfiled_count": len(projects_data["unfiled"]),
-        "harness_activity": harness_activity,
-        "review": review_data,
-        "recent_pages": [
-            {
-                "path": str(row[0]),
-                "title": str(row[1]),
-                "page_type": str(row[2]),
-                "summary": str(_parse_json_obj(row[3]).get("summary") or ""),
-                "version": int(row[4]),
-                "created_at": normalize_utc_iso(row[5]),
-                "created_by": str(row[6] or ""),
-            }
-            for row in changed_pages
-        ],
-        "recent_meetings": [
-            {
-                "path": str(row[0]),
-                "title": str(row[1]),
-                "timestamp": normalize_utc_iso(row[2]),
-                "uses_import_time_fallback": bool(row[3]),
-            }
-            for row in recent_meetings
-        ],
-        "totals": {
-            "pages": int(totals[0] or 0),
-            "sessions": int(totals[1] or 0),
-            "projects": len(projects_data["projects"]),
-        },
-    }
-
-
 def project_detail_data(store: Any, project_key: str) -> dict[str, Any]:
     """Assemble full scoped project detail using the exact shared resolver and resume briefing."""
     briefing = build_resume_briefing(store, project=project_key)
@@ -382,46 +277,12 @@ def project_detail_data(store: Any, project_key: str) -> dict[str, Any]:
                     }
                 )
 
-        scoped_sessions: list[dict[str, Any]] = []
-        scoped_meetings: list[dict[str, Any]] = []
-        if membership.session_ids:
-            placeholders = ",".join("?" for _ in membership.session_ids)
-            sess_rows = conn.execute(
-                "SELECT session_id, external_id, harness, page_path, title, workspace, "
-                "       COALESCE(source_updated_at, started_at, updated_at), "
-                "       (source_updated_at IS NULL AND started_at IS NULL) AS is_fallback, metadata, agent "
-                f"FROM sessions WHERE session_id IN ({placeholders}) "
-                "ORDER BY 7 DESC, session_id ASC LIMIT 50",
-                sorted(membership.session_ids),
-            ).fetchall()
-            for row in sess_rows:
-                meta = _parse_json_obj(row[8])
-                runtime = _resolve_runtime(row[2], row[9], meta)
-                item = {
-                    "session_id": str(row[0]),
-                    "external_id": str(row[1] or ""),
-                    "harness": str(row[2] or "unknown"),
-                    "runtime": runtime,
-                    "path": str(row[3]),
-                    "title": str(row[4] or row[1] or row[0]),
-                    "workspace": str(row[5]) if row[5] else None,
-                    "timestamp": normalize_utc_iso(row[6]),
-                    "uses_import_time_fallback": bool(row[7]),
-                    "omnigent_server": meta.get("omnigent_server"),
-                }
-                if row[2] == "meeting-notes":
-                    scoped_meetings.append(item)
-                else:
-                    scoped_sessions.append(item)
-
     return {
         "status": "ok",
         "project_key": resolved_key,
         "resolution": resolution.to_dict(),
         "briefing": briefing,
         "pages": scoped_pages,
-        "sessions": scoped_sessions,
-        "meetings": scoped_meetings,
     }
 
 
@@ -616,223 +477,11 @@ def page_evidence_data(conn: sqlite3.Connection, page: Mapping[str, Any]) -> dic
     }
 
 
-def query_timeline(
-    conn: sqlite3.Connection,
-    *,
-    project: str | None = None,
-    harness: str | None = None,
-    event_type: str | None = None,
-    since: str | None = None,
-    until: str | None = None,
-    before_ts: str | None = None,
-    before_type: str | None = None,
-    before_id: str | None = None,
-    page_size: int = _TIMELINE_PAGE_SIZE,
-) -> dict[str, Any]:
-    """Unified, deterministically paginated timeline by (timestamp DESC, type ASC, stable_id ASC)."""
-    page_size = max(1, min(int(page_size), 100))
-    since_iso = parse_date_bound(since, end_of_day=False)
-    until_iso = parse_date_bound(until, end_of_day=True)
-    cursor_ts = normalize_utc_iso(before_ts) if before_ts else None
-    cursor_type = (before_type or "").strip() if cursor_ts else None
-    cursor_id = (before_id or "").strip() if cursor_ts else None
-
-    filter_project = (project or "").strip() or None
-    filter_harness = (harness or "").strip() or None
-    filter_type = (event_type or "").strip() or None
-
-    allowed_page_ids: frozenset[str] | None = None
-    allowed_session_ids: frozenset[str] | None = None
-    allowed_page_paths: frozenset[str] | None = None
-    resolved_project_key: str | None = None
-
-    if filter_project:
-        res = resolve_project(conn, project=filter_project)
-        if res.resolved and res.project_key is not None:
-            resolved_project_key = res.project_key
-            mem = project_membership(conn, resolved_project_key)
-            allowed_page_ids = mem.page_ids
-            allowed_session_ids = mem.session_ids
-            allowed_page_paths = mem.page_paths
-        else:
-            return {
-                "items": [],
-                "has_more": False,
-                "next_cursor": None,
-                "filters": {
-                    "project": filter_project,
-                    "harness": filter_harness,
-                    "type": filter_type,
-                    "since": since or "",
-                    "until": until or "",
-                },
-                "available_projects": [p.to_dict() for p in list_projects(conn)],
-                "available_harnesses": [h["runtime"] for h in harness_activity_summary(conn)],
-            }
-
-    events: list[dict[str, Any]] = []
-
-    def _matches_window(ts: str | None, etype: str, sid: str) -> bool:
-        if ts is None:
-            return False
-        if since_iso and ts < since_iso:
-            return False
-        if until_iso and ts > until_iso:
-            return False
-        if cursor_ts is not None and cursor_type is not None and cursor_id is not None:
-            # Descending by ts, ascending by type, ascending by stable_id:
-            # Keep strictly AFTER cursor in that exact sort order.
-            if ts > cursor_ts:
-                return False
-            if ts == cursor_ts and (etype, sid) <= (cursor_type, cursor_id):
-                return False
-        return True
-
-    # 1. Sessions and meetings
-    if filter_type in (None, "session", "meeting"):
-        sess_rows = conn.execute(
-            "SELECT session_id, harness, page_path, title, "
-            "       COALESCE(source_updated_at, started_at, updated_at), "
-            "       (source_updated_at IS NULL AND started_at IS NULL) AS is_fallback, metadata, agent "
-            "FROM sessions"
-        ).fetchall()
-        for row in sess_rows:
-            sid = str(row[0])
-            if allowed_session_ids is not None and sid not in allowed_session_ids:
-                continue
-            raw_harness = str(row[1] or "unknown")
-            etype = "meeting" if raw_harness == "meeting-notes" else "session"
-            if filter_type and filter_type != etype:
-                continue
-            meta = _parse_json_obj(row[6])
-            runtime = _resolve_runtime(raw_harness, row[7], meta)
-            if filter_harness and runtime != filter_harness:
-                continue
-            ts = normalize_utc_iso(row[4])
-            if not _matches_window(ts, etype, sid):
-                continue
-            events.append(
-                {
-                    "timestamp": ts,
-                    "type": etype,
-                    "stable_id": sid,
-                    "title": str(row[3] or row[2]),
-                    "path": str(row[2]),
-                    "harness": runtime,
-                    "summary": f"{'Meeting' if etype == 'meeting' else 'Session'} via {runtime}",
-                    "uses_import_time_fallback": bool(row[5]),
-                }
-            )
-
-    # 2. Handoffs and page versions
-    if filter_type in (None, "handoff", "page"):
-        ver_rows = conn.execute(
-            "SELECT v.version_id, p.page_id, p.path, v.title, v.version, v.content, v.created_at, v.created_by, v.tags "
-            "FROM page_versions v JOIN pages p ON p.page_id = v.page_id "
-            "WHERE p.status = 'active' AND p.path NOT LIKE '\\_meta/%' ESCAPE '\\' "
-            "  AND v.page_type NOT IN ('session', 'archive')"
-        ).fetchall()
-        for row in ver_rows:
-            vid = str(row[0])
-            pid = str(row[1])
-            ppath = str(row[2])
-            if allowed_page_ids is not None and pid not in allowed_page_ids:
-                continue
-            etype = "handoff" if is_checkpoint_path(ppath) else "page"
-            if filter_type and filter_type != etype:
-                continue
-            tags = [str(t) for t in _parse_json_list(row[8])]
-            harness_tag = next((t[len("harness:") :] for t in tags if t.startswith("harness:")), None)
-            runtime = harness_tag or str(row[7] or "unknown")
-            if filter_harness and runtime != filter_harness:
-                continue
-            ts = normalize_utc_iso(row[6])
-            if not _matches_window(ts, etype, vid):
-                continue
-            content = _parse_json_obj(row[5])
-            events.append(
-                {
-                    "timestamp": ts,
-                    "type": etype,
-                    "stable_id": vid,
-                    "title": f"{row[3]} (v{row[4]})",
-                    "path": ppath,
-                    "harness": runtime,
-                    "summary": str(content.get("summary") or f"Updated by {row[7]}"),
-                    "uses_import_time_fallback": False,
-                }
-            )
-
-    # 3. Review outcomes (curation_receipts)
-    if filter_type in (None, "review") and _table_exists(conn, "curation_receipts"):
-        rec_rows = conn.execute(
-            "SELECT rc.patch_id, rc.run_id, rc.status, rc.applied_at, p.path, p.operation, p.reason "
-            "FROM curation_receipts rc JOIN curation_patches p ON p.patch_id = rc.patch_id"
-        ).fetchall()
-        for row in rec_rows:
-            patch_id = str(row[0])
-            ppath = str(row[4])
-            if allowed_page_paths is not None and ppath not in allowed_page_paths:
-                continue
-            runtime = "curation"
-            if filter_harness and runtime != filter_harness:
-                continue
-            ts = normalize_utc_iso(row[3])
-            if not _matches_window(ts, "review", patch_id):
-                continue
-            events.append(
-                {
-                    "timestamp": ts,
-                    "type": "review",
-                    "stable_id": patch_id,
-                    "title": f"Review {row[2]}: {row[5]} {ppath}",
-                    "path": ppath,
-                    "harness": runtime,
-                    "summary": str(row[6] or ""),
-                    "uses_import_time_fallback": False,
-                }
-            )
-
-    # Deterministic sort: timestamp DESC, type ASC, stable_id ASC.
-    # For Python sort, reverse ts via two stable passes (first ASC by type/id, then DESC by timestamp).
-    events.sort(key=lambda item: (item["type"], item["stable_id"]))
-    events.sort(key=lambda item: item["timestamp"], reverse=True)
-
-    has_more = len(events) > page_size
-    page_items = events[:page_size]
-    next_cursor = None
-    if has_more and page_items:
-        last = page_items[-1]
-        next_cursor = {
-            "before_ts": last["timestamp"],
-            "before_type": last["type"],
-            "before_id": last["stable_id"],
-        }
-
-    return {
-        "items": page_items,
-        "has_more": has_more,
-        "next_cursor": next_cursor,
-        "filters": {
-            "project": resolved_project_key or filter_project or "",
-            "harness": filter_harness or "",
-            "type": filter_type or "",
-            "since": since or "",
-            "until": until or "",
-        },
-        "available_projects": [p.to_dict() for p in list_projects(conn)],
-        "available_harnesses": [h["runtime"] for h in harness_activity_summary(conn)],
-    }
-
-
 __all__ = [
-    "harness_activity_summary",
     "list_projects_summary",
     "normalize_utc_iso",
     "page_evidence_data",
     "parse_date_bound",
     "pending_review_summary",
     "project_detail_data",
-    "query_timeline",
-    "today_dashboard_data",
 ]

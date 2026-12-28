@@ -9,7 +9,13 @@
   and confidence and its lists of hubs, bridges and near-duplicates.
   `wikibricks curate` still reports those lists. Old `/graph?focus=` links open
   the topic on the map. Today moved from `/` to `/today`.
-- Projects are one table instead of a card for each project.
+- Today shows where you left off, with the last thing you asked in each session,
+  what the wiki learned this week, and projects that have gone quiet.
+- Projects shows 26 weeks of work for each project, and Timeline is a calendar of
+  days. Click a week or a day to read what you did. Repeated runs of a scheduled
+  job count once.
+- Removed the harness and event-type filters from Timeline and the runtime
+  activity table from Today. Timeline dates are local instead of UTC.
 - Added `wikibricks setup lakebase --profile PROFILE`: one command creates the
   Lakebase project, the database and the weekly job, writes the configuration
   and runs the first sync. Running it again updates the job after an upgrade.

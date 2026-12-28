@@ -3,33 +3,50 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import shlex
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
+from wikibricks.activity import (
+    Work,
+    count_by,
+    distinct,
+    filed_under,
+    last_question,
+    monday,
+    pages_changed,
+    sessions_as_work,
+)
 from wikibricks.curation.digest import undigested_pages
 from wikibricks.curation.planning import list_pending_group_previews
 from wikibricks.doctor import build_doctor_report
 from wikibricks.map_data import map_data, short_title
+from wikibricks.projects import build_project_catalog
 from wikibricks.storage.sqlite_store import SQLiteStore
 from wikibricks.web_queries import (
     list_projects_summary,
     page_evidence_data,
     pending_review_summary,
     project_detail_data,
-    query_timeline,
-    today_dashboard_data,
 )
 
 _DIGEST_DAYS = 7
 _MAX_SESSION_EVENTS = 500
 _MAX_TOOL_CHARS = 5000
+_RECENT_WORK = 7
+_LEARNED_PAGES = 6
+_QUIET_PROJECTS = 5
+_CHART_WEEKS = 26
+_DAY_LINES = 6
+_PROJECT_LINES = 25
+_MAX_JOURNAL_DAYS = 92
 _WEB = Path(__file__).with_name("web")
 _TYPES = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".woff2": "font/woff2"}
 _STATIC = {
@@ -310,166 +327,128 @@ def _nav_pending_count(store: _ReadOnlyStore) -> int:
         return 0
 
 
+def _day(day: date) -> str:
+    return f"{day:%A} {day.day} {day:%B}" + (f" {day.year}" if day.year != date.today().year else "")
+
+
+def _when(at: datetime) -> str:
+    """Say when something happened the way a person would."""
+    days = (date.today() - at.date()).days
+    if days <= 1:
+        return f"{'today' if days <= 0 else 'yesterday'} {at:%H:%M}"
+    return f"{at:%A}" if days < 7 else f"{at.day} {at:%b}" + (f" {at.year}" if at.year != date.today().year else "")
+
+
+def _cut(text: str, length: int) -> str:
+    return text if len(text) <= length else text[:length].rsplit(" ", 1)[0] + "…"
+
+
+def _map_link(path: str, title: str) -> str:
+    return f'<a href="/?page={quote(path, safe="")}">{escape(short_title(title))}</a>'
+
+
 def _today(store: _ReadOnlyStore, *, database_path: str | Path) -> str:
-    data = today_dashboard_data(store)
-    doctor = build_doctor_report(database_path, integrity=False)
-    pending_groups = int(data["review"]["pending_groups"])
-    pending_conflicts = int(data["review"]["pending_conflicts"])
+    """Where was I? The last pieces of work, what the wiki learned, and what went quiet."""
+    now = datetime.now().astimezone()
+    with store.connection() as conn:
+        catalog = build_project_catalog(conn)
+        sessions = sessions_as_work(conn, catalog=catalog)
+        handoffs = {
+            project["project_key"]: project["handoff"]
+            for project in list_projects_summary(conn, catalog=catalog)["projects"]
+            if project["handoff"]
+        }
+        review = pending_review_summary(conn)
+        work = distinct(sessions)
+        recent = [item for item in work if item.kind == "session" and not item.scheduled][:_RECENT_WORK]
+        details = [(item, last_question(conn, item.session_id), filed_under(conn, item.session_id)) for item in recent]
+        changed = pages_changed(conn, now - timedelta(days=7), now + timedelta(days=1))
 
-    # 1. Continue working (top projects with handoff + direct evidence links)
-    if data["continue_projects"]:
-        continue_cards = []
-        for proj in data["continue_projects"]:
-            pkey = proj["project_key"]
-            handoff = proj.get("handoff")
-            last_str = _datetime_short(proj.get("last_activity_at"))
-            harness = proj.get("last_harness")
-            harness_chip = f'<span class="chip">{escape(harness)}</span>' if harness else ""
-            lines: list[str] = []
-            if handoff:
-                if handoff.get("decisions"):
-                    lines.append(f"<p><strong>Decision:</strong> {escape(handoff['decisions'][0])}</p>")
-                elif handoff.get("summary"):
-                    lines.append(f"<p>{escape(handoff['summary'])}</p>")
-                if handoff.get("next_action"):
-                    lines.append(f"<p><strong>Next:</strong> {escape(handoff['next_action'])}</p>")
-            else:
-                lines.append(
-                    f'<p class="meta">{proj["session_count"]} session(s) recorded · no handoff checkpoint yet.</p>'
-                )
-            continue_cards.append(
-                '<article class="card">'
-                f"<h3>{_project_link(pkey, proj['label'])}</h3>"
-                f'<p class="meta">{harness_chip}Last active {last_str}</p>'
-                + "".join(lines)
-                + '<div class="actions">'
-                f'<a href="/project/{quote(pkey)}">Open project</a>'
-                f'<a href="/project/{quote(pkey)}#handoff">Preview handoff</a>'
-                f'<a href="/project/{quote(pkey)}#evidence">View sources</a>'
-                "</div></article>"
-            )
-        continue_html = f'<div class="cards">{"".join(continue_cards)}</div>'
-    else:
-        continue_html = (
-            '<article class="card"><h3>No projects recorded yet</h3>'
-            '<p class="meta">Save a project checkpoint with <code>wikibricks handoff --project my-proj --stdin</code> '
-            'or import sessions to start building local project memory offline.</p></article>'
-        )
-
-    # 2. Needs attention (directly sourced from shared doctor report + review inbox + unfiled)
-    attention_items: list[str] = []
-    if doctor["database"]["status"] in {"error", "warning"}:
-        attention_items.append(
-            f"<li>{_status_badge(doctor['database']['status'])} Database: "
-            f"{escape(doctor['database'].get('remedy') or doctor['database'].get('reason') or 'Needs check')} "
-            '(<a href="/health">Health</a>)</li>'
-        )
-    if doctor["clients"]["status"] == "error":
-        attention_items.append(
-            f"<li>{_status_badge('error')} Client config: "
-            f"{escape(doctor['clients'].get('remedy') or 'Malformed MCP config')} "
-            '(<a href="/health">Health</a>)</li>'
-        )
-    for src_name, src_info in doctor["capture"]["sources"].items():
-        if src_info["status"] == "error":
-            attention_items.append(
-                f"<li>{_status_badge('error')} Capture ({escape(src_name)}): "
-                f"{escape(src_info.get('remedy') or src_info.get('last_error_category') or 'Failed')} "
-                '(<a href="/health">Health</a>)</li>'
-            )
-    if doctor["sync"]["status"] == "error":
-        attention_items.append(
-            f"<li>{_status_badge('error')} Remote sync: "
-            f"{escape(doctor['sync'].get('remedy') or 'Failed on last attempt')} "
-            '(<a href="/health">Health</a>)</li>'
-        )
-    if pending_groups > 0 or pending_conflicts > 0:
-        attention_items.append(
-            f"<li>{_status_badge('warning')} {pending_groups} review group(s), "
-            f'{pending_conflicts} conflict(s) awaiting decision (<a href="/review">Open review</a>)</li>'
-        )
-    if data["unfiled_count"] > 0:
-        attention_items.append(
-            f"<li>{_status_badge('warning')} {data['unfiled_count']} unfiled or ambiguous session(s) "
-            '(<a href="/projects#unfiled">Inspect unfiled</a>)</li>'
-        )
-    if attention_items:
-        attention_html = f'<div class="card"><ul class="plain-list">{"".join(attention_items)}</ul></div>'
-    else:
-        attention_html = (
-            f'<div class="card"><p>{_status_badge("ok")} No actionable issues detected. '
-            '<a href="/health">View full health report</a></p></div>'
-        )
-
-    # 3. Recent changes (pages + recent meetings)
-    recent_cards: list[str] = []
-    for item in data["recent_pages"]:
-        chip = '<span class="chip new">new</span>' if item["version"] == 1 else '<span class="chip">updated</span>'
-        section_chip = f'<span class="chip">{escape(item["path"].split("/")[0])}</span>'
-        recent_cards.append(
-            _card(
-                item["path"],
-                item["title"],
-                item["summary"],
-                f"{chip}{section_chip}{_date(item['created_at'])} · {escape(item['created_by'])}",
-            )
-        )
-    for mtg in data["recent_meetings"]:
-        fallback = '<span class="chip">import time</span>' if mtg["uses_import_time_fallback"] else ""
-        recent_cards.append(
-            '<article class="card">'
-            f"<h3>{_page_link(mtg['path'], mtg['title'])}</h3>"
-            f'<p class="meta"><span class="chip">meeting</span>{fallback}{_date(mtg["timestamp"])}</p>'
-            "</article>"
+    entries = []
+    shown_handoffs = set()
+    for item, question, topic in details:
+        project = _project_link(item.project, item.label or "") if item.project else "no project"
+        lines = f"<p>You last asked: {escape(_cut(question, 190))}</p>" if question else ""
+        handoff = handoffs.get(item.project or "")
+        if handoff and handoff["next_action"] and item.project not in shown_handoffs:
+            shown_handoffs.add(item.project)
+            lines += f"<p>Next step: {escape(_cut(handoff['next_action'], 190))}</p>"
+        if topic:
+            lines += f"<p>On the map: {_map_link(*topic)}</p>"
+        entries.append(
+            f"<li><h3>{_page_link(item.path, item.title)}</h3>"
+            f'<p class="meta">{escape(_when(item.at))}, {project}</p>{lines}</li>'
         )
     recent_html = (
-        f'<div class="cards">{"".join(recent_cards)}</div>'
-        if recent_cards
-        else '<article class="card"><p class="meta">No page changes or meetings in the last 7 days.</p></article>'
+        f'<ol class="work">{"".join(entries)}</ol>'
+        if entries
+        else "<p>No sessions recorded yet. Work with one of your agents, or bring in earlier sessions with "
+        "<code>wikibricks import</code>.</p>"
     )
 
-    # 4. Activity by harness (distinct sessions by actual runtime, with unknown category and explicit UTC dates)
-    if data["harness_activity"]:
-        rows = "".join(
-            "<tr>"
-            f"<td><strong>{escape(h['runtime'])}</strong></td>"
-            f"<td>{h['session_count']}</td>"
-            f"<td>{_date(h['first_at']) if h['first_at'] else 'unknown'} to "
-            f"{_date(h['last_at']) if h['last_at'] else 'unknown'}"
-            + (' <span class="chip">import time</span>' if h["uses_import_time_fallback"] else "")
-            + "</td></tr>"
-            for h in data["harness_activity"]
+    learned = "".join(
+        f"<li>{_page_link(page['path'], short_title(page['title']))}{' (new)' if page['new'] else ''}"
+        f"<p>{escape(_cut(page['summary'], 130))}</p>"
+        + (
+            f'<p class="meta">Now linked to {", ".join(_map_link(*link) for link in page["links"][:3])}</p>'
+            if page["links"]
+            else ""
         )
-        harness_html = (
-            '<div class="card"><div class="table"><table>'
-            "<tr><th>Runtime</th><th>Sessions</th><th>UTC range</th></tr>"
-            f"{rows}</table></div></div>"
-        )
-    else:
-        harness_html = '<div class="card"><p class="meta">No recorded sessions yet.</p></div>'
+        + "</li>"
+        for page in changed[:_LEARNED_PAGES]
+    )
+    learned_html = f'<ul class="notes">{learned}</ul>' if learned else "<p>No page changed in the last seven days.</p>"
+    if len(changed) > _LEARNED_PAGES:
+        learned_html += f'<p><a href="/digest">All {len(changed)} pages of this week</a></p>'
 
-    totals = data["totals"]
-    totals_bar = (
-        '<div class="totals-bar">'
-        f"<span>Totals: {totals['projects']} projects · {totals['pages']} pages · "
-        f"{totals['sessions']} sessions</span>"
-        '<span><a href="/digest">Weekly digest</a> · <a href="/timeline">Full timeline</a></span>'
-        "</div>"
+    by_project: dict[str, list[Work]] = {}
+    for item in work:
+        if item.project and not item.scheduled:
+            by_project.setdefault(item.project, []).append(item)
+    quiet = [
+        items
+        for items in by_project.values()
+        if len(items) >= 4 and timedelta(days=14) <= now - items[0].at <= timedelta(days=75)
+    ]
+    quiet.sort(key=len, reverse=True)
+    quiet_html = "".join(
+        f"<li>{_project_link(items[0].project or '', short_title(items[0].label or ''))}"
+        f"<p>{escape(_when(items[0].at))}: {_page_link(items[0].path, _cut(items[0].title, 90))}</p></li>"
+        for items in quiet[:_QUIET_PROJECTS]
     )
 
+    attention = _attention(build_doctor_report(database_path, integrity=False), review)
     body = (
         "<h1>Today</h1>"
-        '<div class="two-col">'
-        + _section("Continue working", len(data["continue_projects"]), continue_html)
-        + _section("Needs attention", len(attention_items), attention_html)
-        + "</div>"
-        '<div class="two-col">'
-        + _section("Recent changes", len(recent_cards), recent_html)
-        + _section("Activity by harness", len(data["harness_activity"]), harness_html)
-        + "</div>"
-        + totals_bar
+        + (f'<ul class="callout">{attention}</ul>' if attention else "")
+        + '<div class="today">'
+        + _section("Pick up where you left off", None, recent_html)
+        + "<div>"
+        + _section("What your wiki learned this week", None, learned_html)
+        + (_section("Gone quiet", None, f'<ul class="notes">{quiet_html}</ul>') if quiet_html else "")
+        + "</div></div>"
     )
-    return _layout("Today", body, active_nav="today", pending_review=pending_groups)
+    return _layout("Today", body, active_nav="today", pending_review=int(review["pending_groups"]))
+
+
+def _attention(doctor: dict[str, Any], review: dict[str, Any]) -> str:
+    """List what needs a person, or nothing at all."""
+    found = []
+    database = doctor["database"]
+    if database["status"] in {"error", "warning"}:
+        found.append(("Database", database.get("remedy") or database.get("reason") or "Needs check"))
+    if doctor["clients"]["status"] == "error":
+        found.append(("Client configuration", doctor["clients"].get("remedy") or "Malformed MCP configuration"))
+    for name, source in doctor["capture"]["sources"].items():
+        if source["status"] == "error":
+            found.append((f"Capture of {name}", source.get("remedy") or source.get("last_error_category") or "Failed"))
+    if doctor["sync"]["status"] == "error":
+        found.append(("Remote sync", doctor["sync"].get("remedy") or "Failed on the last attempt"))
+    items = "".join(f'<li>{escape(name)}: {escape(text)} (<a href="/health">Health</a>)</li>' for name, text in found)
+    groups, conflicts = int(review["pending_groups"]), int(review["pending_conflicts"])
+    if groups or conflicts:
+        items += f'<li>{groups} proposals and {conflicts} conflicts wait for you (<a href="/review">Review</a>)</li>'
+    return items
 
 
 def _digest(store: _ReadOnlyStore) -> str:
@@ -536,52 +515,125 @@ def _digest(store: _ReadOnlyStore) -> str:
     return _layout("Weekly digest", body, pending_review=review_data["pending_groups"])
 
 
+def _circle(x: float, y: float, count: int, most: int, href: str, label: str) -> str:
+    radius = 2.2 + 6.8 * math.sqrt(count / most)
+    return (
+        f'<a href="{escape(href)}" tabindex="-1" aria-label="{escape(label)}"><title>{escape(label)}</title>'
+        f'<circle class="hit" cx="{x}" cy="{y}" r="10"/><circle cx="{x}" cy="{y}" r="{radius:.1f}"/></a>'
+    )
+
+
+def _things(count: int) -> str:
+    return f"{count} thing" + ("" if count == 1 else "s")
+
+
+def _months(weeks: list[date], step: int) -> str:
+    """Name a month above its first full week."""
+    return "".join(
+        f'<text x="{position * step + 2}" y="13">{week:%b}</text>'
+        for position, week in enumerate(weeks)
+        if position == 0 and week.day <= 21 or position and week.month != weeks[position - 1].month
+    )
+
+
+def _weeks() -> list[date]:
+    this_week = monday(date.today())
+    return [this_week - timedelta(weeks=back) for back in range(_CHART_WEEKS - 1, -1, -1)]
+
+
 def _projects(store: _ReadOnlyStore) -> str:
+    """What is alive? One row for each project, one dot for each week with work in it."""
     with store.connection() as conn:
-        data = list_projects_summary(conn)
+        sessions = sessions_as_work(conn)
         pending = int(pending_review_summary(conn)["pending_groups"])
-    projects = data["projects"]
-    unfiled = data["unfiled"]
+    by_project: dict[str, list[Work]] = {}
+    for item in sessions:
+        by_project.setdefault(item.project or "", []).append(item)
+    unfiled = by_project.pop("", [])
 
-    if projects:
-        rows = "".join(
-            f"<tr><td>{_project_link(proj['project_key'], proj['label'])}</td>"
-            f'<td class="n">{proj["session_count"]}</td>'
-            f"<td>{_date(proj.get('last_activity_at'))}</td>"
-            f'<td class="wide">{escape(proj.get("last_harness") or "")}</td>'
-            f'<td class="wide">{"saved" if proj.get("handoff") else ""}</td></tr>'
-            for proj in projects
+    weeks, width = _weeks(), _CHART_WEEKS * 20
+    weekly = {key: count_by(items, monday) for key, items in by_project.items()}
+    most = max((count for counts in weekly.values() for count in counts.values()), default=1)
+    small, rows = [], {"Active in the last two weeks": [], "Quiet": []}
+    for key, items in by_project.items():
+        work = distinct(items)
+        if len(work) < 2 or items[0].at.date() < weeks[0]:
+            small.append(items[0])
+            continue
+        counts = weekly[key]
+        dots = "".join(
+            _circle(
+                position * 20 + 10,
+                13,
+                counts[week],
+                most,
+                f"/timeline?project={quote(key)}&since={week}&until={week + timedelta(days=6)}",
+                f"{_things(counts[week])} in the week of {week.day} {week:%B}",
+            )
+            for position, week in enumerate(weeks)
+            if week in counts
         )
-        projects_html = (
-            '<div class="table"><table class="projects"><tr><th>Project</th><th class="n">Sessions</th>'
-            '<th>Last active</th><th class="wide">Last harness</th><th class="wide">Handoff</th></tr>'
-            f"{rows}</table></div>"
+        alive = (date.today() - items[0].at.date()).days < 14
+        rows["Active in the last two weeks" if alive else "Quiet"].append(
+            f"<tr><th scope=\"row\">{_project_link(key, short_title(items[0].label or key))}</th>"
+            f'<td class="lane"><svg viewBox="0 0 {width} 26" role="group" aria-label="Weeks with work">'
+            f'<line x1="0" x2="{width}" y1="13" y2="13"/>{dots}</svg></td>'
+            f"<td>{_page_link(items[0].path, _cut(items[0].title, 52))}"
+            f'<span class="meta"> {escape(_when(items[0].at))}</span></td></tr>'
         )
-    else:
-        projects_html = (
-            '<article class="card"><p class="meta">No projects resolved yet. '
-            "Configure projects in <code>~/.wikibricks/config.yml</code> or save a handoff.</p></article>"
-        )
-
-    if unfiled:
-        unfiled_rows = "".join(
-            '<article class="card">'
-            f"<h3>{_page_link(item['path'], item['title'] or item['path'])}</h3>"
-            f'<p class="meta"><span class="chip warn">{escape(item["reason"])}</span>'
-            f'<span class="chip">{escape(item["harness"])}</span>'
-            f"{_date(item.get('activity_at'))}</p></article>"
-            for item in unfiled
-        )
-        unfiled_html = f'<div class="cards">{unfiled_rows}</div>'
-    else:
-        unfiled_html = '<p class="meta">No unfiled or ambiguous sessions.</p>'
-
+    chart = "".join(
+        f'<tbody><tr class="group"><th scope="rowgroup" colspan="3">{name} <span class="count">{len(found)}</span></th>'
+        f"</tr>{''.join(found)}</tbody>"
+        for name, found in rows.items()
+        if found
+    )
+    chart_html = (
+        '<div class="table"><table class="lanes"><thead><tr><th>Project</th>'
+        f'<th class="lane"><svg viewBox="0 0 {width} 18" aria-hidden="true">{_months(weeks, 20)}</svg></th>'
+        f"<th>Last worked on</th></tr></thead>{chart}</table></div>"
+        if chart
+        else "<p>No project with more than one piece of work in the last six months.</p>"
+    )
+    small_html = "".join(
+        f"<li>{_project_link(item.project or '', short_title(item.label or ''))} "
+        f'<span class="meta">{escape(_when(item.at))}</span></li>'
+        for item in small
+    )
     body = (
-        "<h1>Projects</h1>"
-        + _section("Resolved projects", len(projects), projects_html)
-        + _section("Unfiled and ambiguous sessions", len(unfiled), unfiled_html, section_id="unfiled")
+        "<h1>Projects</h1><p>Each dot is a week with work in it, and a larger dot means more of it. "
+        "Click one to see what you did.</p>"
+        + chart_html
+        + (
+            f"<details><summary>{len(small)} small or older projects</summary>"
+            f'<ul class="columns">{small_html}</ul></details>'
+            if small
+            else ""
+        )
+        + (
+            f'<details id="unfiled"><summary>{len(unfiled)} sessions without a project</summary>'
+            f"{_work_list(distinct(unfiled), with_day=True)}</details>"
+            if unfiled
+            else ""
+        )
     )
     return _layout("Projects", body, active_nav="projects", pending_review=pending)
+
+
+def _work_list(items: list[Work], *, with_day: bool = False) -> str:
+    """One line for each piece of work: when, what, and how often it ran."""
+    return (
+        '<ul class="lines">'
+        + "".join(
+            "<li><small>"
+            + escape("imported" if item.imported else _when(item.at) if with_day else f"{item.at:%H:%M}")
+            + f"</small><span>{_page_link(item.path, _cut(item.title, 140))}"
+            + (f' <span class="meta">{item.runs} sessions</span>' if item.runs > 1 else "")
+            + (' <span class="meta">meeting</span>' if item.kind == "meeting" else "")
+            + "</span></li>"
+            for item in items
+        )
+        + "</ul>"
+    )
 
 
 def _project_detail(store: _ReadOnlyStore, project_key: str) -> tuple[int, str]:
@@ -614,6 +666,8 @@ def _project_detail(store: _ReadOnlyStore, project_key: str) -> tuple[int, str]:
         )
 
     pkey = detail["project_key"]
+    with store.connection() as conn:
+        work = distinct(item for item in sessions_as_work(conn) if item.project == pkey)
     res = detail["resolution"]
     briefing = detail["briefing"]
 
@@ -674,28 +728,11 @@ def _project_detail(store: _ReadOnlyStore, project_key: str) -> tuple[int, str]:
         for p in detail["pages"]
     ) or '<p class="meta">No curated pages scoped to this project yet.</p>'
 
-    # Meetings and source sessions (#evidence)
-    meeting_cards = "".join(
-        '<article class="card">'
-        f"<h3>{_page_link(m['path'], m['title'])}</h3>"
-        f'<p class="meta"><span class="chip">meeting</span>'
-        + ('<span class="chip">import time</span>' if m["uses_import_time_fallback"] else "")
-        + f'{_datetime_short(m["timestamp"])}</p></article>'
-        for m in detail["meetings"]
-    )
-    session_cards = "".join(
-        '<article class="card">'
-        f"<h3>{_page_link(s['path'], s['title'])}</h3>"
-        f'<p class="meta"><span class="chip">{escape(s["runtime"])}</span>'
-        + ('<span class="chip">import time</span>' if s["uses_import_time_fallback"] else "")
-        + f'{_datetime_short(s["timestamp"])}</p></article>'
-        for s in detail["sessions"]
-    )
-    evidence_html = (
-        f'<div class="cards">{meeting_cards}{session_cards}</div>'
-        if (meeting_cards or session_cards)
-        else '<p class="meta">No source sessions or meetings scoped to this project yet.</p>'
-    )
+    evidence_html = '<p class="meta">No sessions or meetings belong to this project yet.</p>'
+    if work:
+        evidence_html = _work_list(work[:_PROJECT_LINES], with_day=True)
+    if more := work[_PROJECT_LINES:]:
+        evidence_html += f"<details><summary>{len(more)} more</summary>{_work_list(more, with_day=True)}</details>"
 
     # A command and a brief to copy; the browser never launches anything.
     resume_html = (
@@ -718,7 +755,7 @@ def _project_detail(store: _ReadOnlyStore, project_key: str) -> tuple[int, str]:
         + _section("Linked decisions and pages", len(detail["pages"]), f'<div class="cards">{page_cards}</div>')
         + _section(
             "Meetings and source sessions",
-            len(detail["meetings"]) + len(detail["sessions"]),
+            len(work),
             evidence_html,
             section_id="evidence",
         )
@@ -727,97 +764,102 @@ def _project_detail(store: _ReadOnlyStore, project_key: str) -> tuple[int, str]:
     return 200, _layout(res["label"] or pkey, body, active_nav="projects", pending_review=pending)
 
 
-def _timeline(store: _ReadOnlyStore, query: dict[str, list[str]]) -> str:
-    def _first(key: str) -> str:
-        vals = query.get(key)
-        return vals[0].strip() if vals and vals[0] else ""
+def _day_from(text: str) -> date | None:
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
 
+
+def _timeline(store: _ReadOnlyStore, query: dict[str, list[str]]) -> str:
+    """What did I do then? A calendar to pick a day from, and a journal of the chosen days."""
+    wanted = (query.get("project", [""])[0] or "").strip()
     with store.connection() as conn:
         pending = int(pending_review_summary(conn)["pending_groups"])
-        data = query_timeline(
+        everything = sessions_as_work(conn)
+        sessions = [item for item in everything if not wanted or item.project == wanted]
+        # Without a date, open the last week that has work in it.
+        latest = min(sessions[0].at.date(), date.today()) if sessions else date.today()
+        if latest > date.today() - timedelta(days=7):
+            latest = date.today()
+        until = _day_from(query.get("until", [""])[0]) or latest
+        since = _day_from(query.get("since", [""])[0]) or until - timedelta(days=6)
+        midnight = datetime.min.time()
+        changed = pages_changed(
             conn,
-            project=_first("project") or None,
-            harness=_first("harness") or None,
-            event_type=_first("type") or None,
-            since=_first("since") or None,
-            until=_first("until") or None,
-            before_ts=_first("before_ts") or None,
-            before_type=_first("before_type") or None,
-            before_id=_first("before_id") or None,
+            datetime.combine(since, midnight).astimezone(),
+            datetime.combine(until + timedelta(days=1), midnight).astimezone(),
         )
+    labels = {item.project: item.label or item.project for item in reversed(everything) if item.project}
+    scope = f"&project={quote(wanted)}" if wanted else ""
 
-    filters = data["filters"]
-    proj_options = ['<option value="">All projects</option>'] + [
-        f'<option value="{escape(p["project_key"])}"'
-        + (" selected" if filters["project"] == p["project_key"] else "")
-        + f">{escape(p['label'])} ({escape(p['project_key'])})</option>"
-        for p in data["available_projects"]
-    ]
-    harness_options = ['<option value="">All harnesses</option>'] + [
-        f'<option value="{escape(h)}"'
-        + (" selected" if filters["harness"] == h else "")
-        + f">{escape(h)}</option>"
-        for h in sorted(set(data["available_harnesses"]) | {"curation"})
-    ]
-    type_options = ['<option value="">All event types</option>'] + [
-        f'<option value="{etype}"'
-        + (" selected" if filters["type"] == etype else "")
-        + f">{escape(label)}</option>"
-        for etype, label in (
-            ("session", "Session"),
-            ("meeting", "Meeting"),
-            ("handoff", "Handoff"),
-            ("page", "Page version"),
-            ("review", "Review outcome"),
-        )
-    ]
-
-    filter_form = (
-        '<form class="filters" action="/timeline" method="get">'
-        f'<label>Project<select name="project">{"".join(proj_options)}</select></label>'
-        f'<label>Harness<select name="harness">{"".join(harness_options)}</select></label>'
-        f'<label>Event type<select name="type">{"".join(type_options)}</select></label>'
-        f'<label>Since (UTC)<input type="date" name="since" value="{escape(filters["since"])}"></label>'
-        f'<label>Until (UTC)<input type="date" name="until" value="{escape(filters["until"])}"></label>'
-        '<button type="submit">Apply filters</button>'
-        '<a class="nav" href="/timeline">Reset</a>'
-        "</form>"
+    weeks, counts, dots = _weeks(), count_by(sessions, lambda day: day), []
+    for position, week in enumerate(weeks):
+        for weekday in range(7):
+            day = week + timedelta(days=weekday)
+            if day in counts:
+                dot = _circle(
+                    position * 20 + 44,
+                    weekday * 20 + 28,
+                    counts[day],
+                    max(counts.values()),
+                    f"/timeline?since={day}&until={day}{scope}",
+                    f"{_things(counts[day])} on {_day(day)}",
+                )
+                dots.append(f'<g class="chosen">{dot}</g>' if since <= day <= until else dot)
+    calendar = (
+        f'<svg class="calendar" viewBox="0 0 {_CHART_WEEKS * 20 + 36} 158" role="group" aria-label="Days with work">'
+        f'<g transform="translate(34 0)">{_months(weeks, 20)}</g>'
+        + "".join(f'<text x="0" y="{y}">{name}</text>' for y, name in ((32, "Mon"), (72, "Wed"), (112, "Fri")))
+        + "".join(dots)
+        + "</svg>"
     )
 
-    if data["items"]:
-        cards = []
-        for item in data["items"]:
-            ts_badge = (
-                '<span class="chip">import time</span>'
-                if item["uses_import_time_fallback"]
-                else '<span class="chip">source time</span>'
+    days = []
+    for back in range(min((until - since).days, _MAX_JOURNAL_DAYS - 1) + 1):
+        day = until - timedelta(days=back)
+        of_day = distinct(item for item in sessions if item.at.date() == day)
+        pages = [] if wanted else [page for page in changed if page["at"].date() == day]
+        if not of_day and not pages:
+            continue
+        by_project: dict[str, list[Work]] = {}
+        for item in of_day:
+            by_project.setdefault(item.project or "", []).append(item)
+        blocks = []
+        for key, items in sorted(by_project.items(), key=lambda entry: (entry[0] == "", -len(entry[1]))):
+            title = _project_link(key, short_title(labels[key] or key)) if key else "No project"
+            more = items[_DAY_LINES:]
+            blocks.append(
+                f"<h3>{title}</h3>{_work_list(items[:_DAY_LINES])}"
+                + (f"<details><summary>{len(more)} more</summary>{_work_list(more)}</details>" if more else "")
             )
-            cards.append(
-                '<article class="card">'
-                f"<h3>{_page_link(item['path'], item['title'])}</h3>"
-                f'<p class="meta"><span class="chip">{escape(item["type"])}</span>'
-                f'<span class="chip">{escape(item["harness"])}</span>'
-                f"{ts_badge}{_datetime_short(item['timestamp'])}</p>"
-                + (f"<p>{escape(item['summary'])}</p>" if item.get("summary") else "")
-                + "</article>"
-            )
-        list_html = f'<div class="cards">{"".join(cards)}</div>'
-    else:
-        list_html = '<article class="card"><p class="meta">No timeline events match the current filters.</p></article>'
+        if pages:
+            names = ", ".join(_page_link(page["path"], short_title(page["title"])) for page in pages)
+            blocks.append(f"<h3>Pages written</h3><p>{names}</p>")
+        days.append(f'<section class="day"><h2>{_day(day)}</h2><div>{"".join(blocks)}</div></section>')
 
-    pager_html = ""
-    if data["has_more"] and data["next_cursor"]:
-        params = {k: v for k, v in filters.items() if v}
-        params.update(data["next_cursor"])
-        next_href = f"/timeline?{urlencode(params)}"
-        pager_html = f'<p class="actions"><a href="{escape(next_href)}">Older events &rarr;</a></p>'
-
+    length = (until - since).days + 1
+    earlier = f"/timeline?since={since - timedelta(days=length)}&until={since - timedelta(days=1)}{scope}"
+    later = f"/timeline?since={until + timedelta(days=1)}&until={until + timedelta(days=length)}{scope}"
+    period = _day(until) if since == until else f"{_day(since)} to {_day(until)}"
+    pager = f'<a class="button" href="{escape(earlier)}">Earlier</a>' + (
+        f'<a class="button" href="{escape(later)}">Later</a>' if until < date.today() else ""
+    )
+    options = "".join(
+        f'<option value="{escape(str(key))}"{" selected" if key == wanted else ""}>{escape(short_title(str(label)))}'
+        "</option>"
+        for key, label in sorted(labels.items(), key=lambda entry: str(entry[1]).lower())
+    )
     body = (
-        "<h1>Timeline</h1>"
-        "<p class=\"meta\">Ordered deterministically by UTC time descending, event type, and stable ID.</p>"
-        + filter_form
-        + _section("Events", len(data["items"]), list_html)
-        + pager_html
+        "<h1>Timeline</h1><p>Each dot is a day. Click one to read what you did.</p>"
+        + calendar
+        + '<form class="filters" action="/timeline">'
+        f'<label>Project<select name="project"><option value="">All projects</option>{options}</select></label>'
+        f'<label>From<input type="date" name="since" value="{since}"></label>'
+        f'<label>To<input type="date" name="until" value="{until}"></label>'
+        '<button type="submit">Show</button></form>'
+        f'<div class="period"><p>{escape(period)}</p><p class="actions">{pager}</p></div>'
+        + ("".join(days) or "<p>Nothing recorded in these days. Pick a dot in the calendar, or go to earlier days.</p>")
     )
     return _layout("Timeline", body, active_nav="timeline", pending_review=pending)
 

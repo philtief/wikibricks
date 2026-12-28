@@ -236,9 +236,8 @@ def test_v019_end_to_end_synthetic_journey(
     # R06 + R07: Open Today, project detail, timeline, and page evidence attribution.
     st_today, html_today = route(db_path, "/today", {})
     assert st_today == 200
-    assert html_today.index("Continue working") < html_today.index("Totals:")
+    assert "Pick up where you left off" in html_today
     assert "Verify upgrade in Cursor" in html_today
-    assert "claude-native" in html_today
 
     st_proj, html_proj = route(db_path, "/project/example-api", {})
     assert st_proj == 200
