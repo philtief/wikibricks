@@ -109,9 +109,12 @@ def test_browser_serves_localhost_only_with_a_strict_policy(tmp_path: Path):
             assert response.status == 200
             assert response.headers["Content-Security-Policy"].startswith("default-src 'none'")
             assert "unsafe" not in response.headers["Content-Security-Policy"]
+            assert "img-src 'self'" in response.headers["Content-Security-Policy"]
+            assert '<link rel="icon" href="/static/icon.svg" type="image/svg+xml">' in response.read().decode()
         for path, content_type in [
             ("/static/app.css", "text/css; charset=utf-8"),
             ("/static/map.js", "text/javascript; charset=utf-8"),
+            ("/static/icon.svg", "image/svg+xml"),
             ("/static/fonts/source-sans-3-latin.woff2", "font/woff2"),
             ("/map.json", "application/json"),
         ]:

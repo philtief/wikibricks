@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The browser tab of `wikibricks browse` shows the WikiBricks icon.
+
 ## 0.20.0 - 2026-12-28
 
 - `wikibricks browse` opens on a map of all pages, their links and their

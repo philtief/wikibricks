@@ -48,7 +48,12 @@ _DAY_LINES = 6
 _PROJECT_LINES = 25
 _MAX_JOURNAL_DAYS = 92
 _WEB = Path(__file__).with_name("web")
-_TYPES = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".woff2": "font/woff2"}
+_TYPES = {
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".woff2": "font/woff2",
+}
 _STATIC = {
     f"/static/{file.relative_to(_WEB).as_posix()}": (file, _TYPES[file.suffix])
     for file in _WEB.rglob("*")
@@ -56,7 +61,7 @@ _STATIC = {
 }
 # Everything a page loads ships in this package; nothing comes from the internet.
 _POLICY = (
-    "default-src 'none'; style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; "
+    "default-src 'none'; style-src 'self'; script-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; "
     "form-action 'self'; base-uri 'none'"
 )
 
@@ -271,6 +276,7 @@ def _layout(
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         f"<title>{escape(title)} · WikiBricks</title>"
+        '<link rel="icon" href="/static/icon.svg" type="image/svg+xml">'
         '<link rel="stylesheet" href="/static/app.css">'
         + ('<script src="/static/map.js" defer></script>' if on_map else "")
         + '</head><body><a class="skip-link" href="#main">Skip to content</a>'
