@@ -9,12 +9,12 @@ from uuid import uuid4
 import pytest
 import yaml
 from jsonschema import Draft202012Validator
-from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-from wikibricks.maintenance import initialize_database
+from tests.conftest import create_archive_database
 from wikibricks.models import SessionEvent, SessionRecord
 from wikibricks.postgres_store import PostgresStore
 from wikibricks.remote.lakebase import sync_to_archive
+from wikibricks.storage.sqlite_store import SQLiteStore
 
 ROOT = Path(__file__).parents[1]
 
@@ -35,22 +35,13 @@ def test_model_json_parser_accepts_trailing_commentary():
     assert _json_content(response) == {"proposals": []}
 
 
-def _database_url(base_url: str, database: str) -> str:
-    params = conninfo_to_dict(base_url)
-    params["dbname"] = database
-    return make_conninfo(**params)
-
-
 @pytest.fixture(scope="module")
 def maintenance_url(postgres_url: str) -> str:
-    target = _database_url(postgres_url, "wikibricks_remote_maintenance_test")
-    initialize_database(target)
-    return target
+    return create_archive_database(postgres_url, "wikibricks_remote_maintenance_test")
 
 
-def _archive_page(local: PostgresStore, remote_url: str, suffix: str) -> None:
+def _archive_page(local: SQLiteStore, remote_url: str, suffix: str) -> None:
     local.migrate()
-    local.clear_all()
     remote = PostgresStore(remote_url)
     remote.migrate()
     remote.clear_all()
@@ -178,13 +169,13 @@ def test_remote_link_proposals_are_policy_bounded():
 
 
 def test_remote_maintenance_publishes_once_for_one_archive_watermark(
-    postgres_url: str,
+    tmp_path: Path,
     maintenance_url: str,
 ):
     from wikibricks_remote.maintenance import run_maintenance
     from wikibricks_remote.resources import load_policy
 
-    local = PostgresStore(postgres_url)
+    local = SQLiteStore(tmp_path / "local.db")
     remote = PostgresStore(maintenance_url)
     _archive_page(local, maintenance_url, "weekly-source")
     calls = 0
@@ -270,12 +261,12 @@ def _create_page(group: str, path: str, evidence_id: str) -> dict:
     }
 
 
-def test_remote_model_sees_only_citable_ids(postgres_url: str, maintenance_url: str):
+def test_remote_model_sees_only_citable_ids(tmp_path: Path, maintenance_url: str):
     # Archive events also carry entity, version and hash IDs; the model cited one as evidence.
     from wikibricks_remote.maintenance import run_maintenance
     from wikibricks_remote.resources import load_policy
 
-    _archive_page(PostgresStore(postgres_url), maintenance_url, "citable")
+    _archive_page(SQLiteStore(tmp_path / "local.db"), maintenance_url, "citable")
     seen: dict = {}
 
     def propose(_system, request, _schema):
@@ -303,7 +294,7 @@ def test_remote_model_sees_only_citable_ids(postgres_url: str, maintenance_url: 
 
 
 def test_one_bad_answer_or_group_does_not_fail_the_run(
-    postgres_url: str,
+    tmp_path: Path,
     maintenance_url: str,
 ):
     # Production failures: a cut-off JSON reply, an entity ID cited as evidence, and a
@@ -312,7 +303,7 @@ def test_one_bad_answer_or_group_does_not_fail_the_run(
     from wikibricks_remote.resources import load_policy
 
     remote = PostgresStore(maintenance_url)
-    _archive_page(PostgresStore(postgres_url), maintenance_url, "mixed")
+    _archive_page(SQLiteStore(tmp_path / "local.db"), maintenance_url, "mixed")
     with remote.connection() as conn:
         entity_id = conn.execute("SELECT entity_id FROM archive_events").fetchone()[0]
     calls = 0
@@ -356,13 +347,13 @@ def test_one_bad_answer_or_group_does_not_fail_the_run(
 
 
 def test_no_change_run_advances_the_remote_watermark(
-    postgres_url: str,
+    tmp_path: Path,
     maintenance_url: str,
 ):
     from wikibricks_remote.maintenance import run_maintenance
     from wikibricks_remote.resources import load_policy
 
-    local = PostgresStore(postgres_url)
+    local = SQLiteStore(tmp_path / "local.db")
     remote = PostgresStore(maintenance_url)
     _archive_page(local, maintenance_url, "already-clean")
     calls = 0
@@ -381,9 +372,8 @@ def test_no_change_run_advances_the_remote_watermark(
     assert calls == 1
 
 
-def _archive_session(local: PostgresStore, remote_url: str, events: list[SessionEvent]) -> int:
+def _archive_session(local: SQLiteStore, remote_url: str, events: list[SessionEvent]) -> int:
     local.migrate()
-    local.clear_all()
     remote = PostgresStore(remote_url)
     remote.migrate()
     remote.clear_all()
@@ -398,7 +388,7 @@ def _archive_session(local: PostgresStore, remote_url: str, events: list[Session
 
 
 def test_remote_maintenance_reads_messages_in_batches_until_caught_up(
-    postgres_url: str,
+    tmp_path: Path,
     maintenance_url: str,
 ):
     # Tool output is most of the archive; one bounded call a week never reached recent work.
@@ -410,7 +400,7 @@ def test_remote_maintenance_reads_messages_in_batches_until_caught_up(
         events.append(SessionEvent(f"u{index}", "user", f"question {index} " + "x" * 3000))
         events.append(SessionEvent(f"t{index}", "tool_result", "tool output " * 500))
     events.append(SessionEvent("tail", "tool_call", "trailing tool call"))
-    archived = _archive_session(PostgresStore(postgres_url), maintenance_url, events)
+    archived = _archive_session(SQLiteStore(tmp_path / "local.db"), maintenance_url, events)
     remote = PostgresStore(maintenance_url)
     seen: list[list[dict]] = []
 
@@ -448,7 +438,7 @@ def test_remote_maintenance_reads_messages_in_batches_until_caught_up(
 
 
 def test_remote_maintenance_starts_no_batch_after_its_run_deadline(
-    postgres_url: str,
+    tmp_path: Path,
     maintenance_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -457,7 +447,7 @@ def test_remote_maintenance_starts_no_batch_after_its_run_deadline(
     from wikibricks_remote.resources import load_policy
 
     events = [SessionEvent(f"u{index}", "user", f"question {index} " + "x" * 3000) for index in range(6)]
-    _archive_session(PostgresStore(postgres_url), maintenance_url, events)
+    _archive_session(SQLiteStore(tmp_path / "local.db"), maintenance_url, events)
     clock = [0.0]
     monkeypatch.setattr(maintenance.time, "monotonic", lambda: clock[0])
 
@@ -481,17 +471,17 @@ def test_remote_maintenance_starts_no_batch_after_its_run_deadline(
 
 
 def test_a_window_without_messages_advances_without_a_model_call(
-    postgres_url: str,
+    tmp_path: Path,
     maintenance_url: str,
 ):
     from wikibricks_remote.maintenance import run_maintenance
     from wikibricks_remote.resources import load_policy
 
     remote = PostgresStore(maintenance_url)
-    _archive_page(PostgresStore(postgres_url), maintenance_url, "tools-first")
+    _archive_page(SQLiteStore(tmp_path / "local.db"), maintenance_url, "tools-first")
     policy = replace(load_policy(), max_replicas_per_run=1)
     run_maintenance(remote, policy=policy, proposer=lambda *_: {"proposals": []})
-    local = PostgresStore(postgres_url)
+    local = SQLiteStore(tmp_path / "local.db")
     local.ingest_session(
         SessionRecord(
             harness="omnigent",
@@ -512,18 +502,17 @@ def test_a_window_without_messages_advances_without_a_model_call(
 
 
 def test_remote_maintenance_curates_from_hybrid_candidates(
-    postgres_url: str,
+    tmp_path: Path,
     maintenance_url: str,
 ):
     from wikibricks_remote.maintenance import run_maintenance
     from wikibricks_remote.resources import load_policy
     from wikibricks_remote.search import CandidateSelection
 
-    local = PostgresStore(postgres_url)
+    local = SQLiteStore(tmp_path / "local.db")
     remote = PostgresStore(maintenance_url)
     local.migrate()
     remote.migrate()
-    local.clear_all()
     remote.clear_all()
     for path in ("topics/source", "topics/target"):
         local.write_page(
@@ -610,13 +599,13 @@ def test_remote_maintenance_curates_from_hybrid_candidates(
 
 
 def test_search_failure_does_not_advance_the_maintenance_watermark(
-    postgres_url: str,
+    tmp_path: Path,
     maintenance_url: str,
 ):
     from wikibricks_remote.maintenance import run_maintenance
     from wikibricks_remote.resources import load_policy
 
-    local = PostgresStore(postgres_url)
+    local = SQLiteStore(tmp_path / "local.db")
     remote = PostgresStore(maintenance_url)
     _archive_page(local, maintenance_url, "search-failure")
 
@@ -748,14 +737,14 @@ def test_drop_invalid_groups_caps_proposals_by_whole_groups_without_key_collisio
 
 
 def test_run_maintenance_skips_when_advisory_lock_is_held(
-    postgres_url: str,
+    tmp_path: Path,
     maintenance_url: str,
 ):
     from wikibricks_remote.maintenance import _MAINTENANCE_LOCK_KEY, run_maintenance
     from wikibricks_remote.resources import load_policy
 
     remote = PostgresStore(maintenance_url)
-    _archive_page(PostgresStore(postgres_url), maintenance_url, "locked-page")
+    _archive_page(SQLiteStore(tmp_path / "local.db"), maintenance_url, "locked-page")
 
     with remote.connection() as lock_conn:
         assert lock_conn.execute(
@@ -779,7 +768,7 @@ def test_run_maintenance_skips_when_advisory_lock_is_held(
 
 
 def test_current_pages_excludes_pages_with_applied_supersede_receipt(
-    postgres_url: str,
+    tmp_path: Path,
     maintenance_url: str,
 ):
     from wikibricks.curation import apply_run, build_manifest, pull_manifests
@@ -787,11 +776,10 @@ def test_current_pages_excludes_pages_with_applied_supersede_receipt(
     from wikibricks_remote.proposals import build_patches
     from wikibricks_remote.resources import load_policy
 
-    local = PostgresStore(postgres_url)
+    local = SQLiteStore(tmp_path / "local.db")
     remote = PostgresStore(maintenance_url)
     local.migrate()
     remote.migrate()
-    local.clear_all()
     remote.clear_all()
     local.write_page("topics/keep", "Keep", {"summary": "keep", "body": "Canonical page."})
     local.write_page("topics/old", "Old", {"summary": "old", "body": "Duplicate page."})
@@ -856,14 +844,14 @@ def test_current_pages_excludes_pages_with_applied_supersede_receipt(
 
 
 def test_run_maintenance_refreshes_database_url_per_batch(
-    postgres_url: str,
+    tmp_path: Path,
     maintenance_url: str,
 ):
     from wikibricks_remote.maintenance import run_maintenance
     from wikibricks_remote.resources import load_policy
 
     events = [SessionEvent(f"u{i}", "user", f"question {i} " + "x" * 3000) for i in range(4)]
-    _archive_session(PostgresStore(postgres_url), maintenance_url, events)
+    _archive_session(SQLiteStore(tmp_path / "local.db"), maintenance_url, events)
     remote = PostgresStore(maintenance_url)
     refreshes = 0
 

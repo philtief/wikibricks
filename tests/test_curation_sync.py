@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
-from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
+from tests.conftest import create_archive_database
 from wikibricks.cli import main as cli_main
 from wikibricks.curation_sync import (
     apply_run,
@@ -18,16 +19,10 @@ from wikibricks.curation_sync import (
     pull_manifests,
     resolve_conflict,
 )
-from wikibricks.maintenance import curate_database, initialize_database
+from wikibricks.maintenance import curate_database
 from wikibricks.postgres_store import PostgresStore
 from wikibricks.remote.lakebase import pull_curation_patches, sync_to_archive
 from wikibricks.storage.sqlite_store import SQLiteStore
-
-
-def _database_url(base_url: str, database: str) -> str:
-    params = conninfo_to_dict(base_url)
-    params["dbname"] = database
-    return make_conninfo(**params)
 
 
 def test_curation_package_supports_stable_public_imports():
@@ -63,9 +58,7 @@ def test_curation_package_supports_stable_public_imports():
 
 @pytest.fixture(scope="module")
 def curation_remote_url(postgres_url: str) -> str:
-    target = _database_url(postgres_url, "wikibricks_curation_remote_test")
-    initialize_database(target)
-    return target
+    return create_archive_database(postgres_url, "wikibricks_curation_remote_test")
 
 
 def _proposal(title: str, body: str, *, tags: list[str] | None = None) -> dict:
@@ -162,12 +155,13 @@ def test_remote_update_becomes_a_versioned_local_write_and_is_idempotent(
 
 
 def test_applied_page_hash_matches_the_exact_remote_proposal(
-    postgres_url: str,
+    tmp_path: Path,
     curation_remote_url: str,
 ):
-    local = PostgresStore(postgres_url)
+    local = SQLiteStore(tmp_path / "local.db")
     remote = PostgresStore(curation_remote_url)
-    _reset(local, remote)
+    local.migrate()
+    _reset(remote)
     local.write_page(
         "topics/exact-proposal",
         "Exact proposal",
@@ -471,12 +465,13 @@ def test_cleanup_group_rolls_back_when_one_participant_changed(
 
 
 def test_failed_group_commit_is_retryable_without_partial_page_changes(
-    postgres_url: str,
+    tmp_path: Path,
     curation_remote_url: str,
 ):
-    local = PostgresStore(postgres_url)
+    local = SQLiteStore(tmp_path / "local.db")
     remote = PostgresStore(curation_remote_url)
-    _reset(local, remote)
+    local.migrate()
+    _reset(remote)
     local.write_page("topics/retry", "Retry", {"summary": "Retry", "body": "base"})
     base = local.current_page_state("topics/retry")
     patch = create_patch(
@@ -503,9 +498,9 @@ def test_failed_group_commit_is_retryable_without_partial_page_changes(
     assert len(local.history("topics/retry")) == 2
 
 
-def test_manifest_hash_detects_tampering(postgres_url: str):
-    store = PostgresStore(postgres_url)
-    _reset(store)
+def test_manifest_hash_detects_tampering(tmp_path: Path):
+    store = SQLiteStore(tmp_path / "local.db")
+    store.migrate()
     replica_id = get_or_create_replica_id(store)
     patch = create_patch(
         operation="create_page",
@@ -536,12 +531,13 @@ def test_cleanup_operations_cannot_bypass_high_risk_review():
 
 
 def test_applied_patch_receipt_returns_through_the_normal_archive_outbox(
-    postgres_url: str,
+    tmp_path: Path,
     curation_remote_url: str,
 ):
-    local = PostgresStore(postgres_url)
+    local = SQLiteStore(tmp_path / "local.db")
     remote = PostgresStore(curation_remote_url)
-    _reset(local, remote)
+    local.migrate()
+    _reset(remote)
     local.write_page("topics/receipt", "Receipt", {"summary": "Receipt", "body": "base"})
     base = local.current_page_state("topics/receipt")
     patch = create_patch(
@@ -574,13 +570,14 @@ def test_applied_patch_receipt_returns_through_the_normal_archive_outbox(
 
 
 def test_explicit_pull_and_local_cli_plan_apply_without_a_remote_dependency_during_apply(
-    postgres_url: str,
+    tmp_path: Path,
     curation_remote_url: str,
     capsys: pytest.CaptureFixture[str],
 ):
-    local = PostgresStore(postgres_url)
+    local = SQLiteStore(tmp_path / "local.db")
     remote = PostgresStore(curation_remote_url)
-    _reset(local, remote)
+    local.migrate()
+    _reset(remote)
     local.write_page("topics/cli", "CLI", {"summary": "CLI", "body": "base"})
     base = local.current_page_state("topics/cli")
     replica_id = get_or_create_replica_id(local)
@@ -601,15 +598,15 @@ def test_explicit_pull_and_local_cli_plan_apply_without_a_remote_dependency_duri
         "received_patches": 1,
     }
     assert cli_main(
-        ["--database-url", postgres_url, "sync", "plan", manifest["run_id"]]
+        ["--database-path", str(tmp_path / "local.db"), "sync", "plan", manifest["run_id"]]
     ) == 0
     planned = capsys.readouterr().out
     assert '"applicable": 1' in planned
 
     assert cli_main(
         [
-            "--database-url",
-            postgres_url,
+            "--database-path",
+            str(tmp_path / "local.db"),
             "sync",
             "apply",
             manifest["run_id"],
@@ -623,12 +620,13 @@ def test_explicit_pull_and_local_cli_plan_apply_without_a_remote_dependency_duri
 
 
 def test_create_patch_never_overwrites_an_existing_local_page(
-    postgres_url: str,
+    tmp_path: Path,
     curation_remote_url: str,
 ):
-    local = PostgresStore(postgres_url)
+    local = SQLiteStore(tmp_path / "local.db")
     remote = PostgresStore(curation_remote_url)
-    _reset(local, remote)
+    local.migrate()
+    _reset(remote)
     replica_id = get_or_create_replica_id(local)
     patch = create_patch(
         operation="create_page",
@@ -658,12 +656,13 @@ def test_create_patch_never_overwrites_an_existing_local_page(
 
 
 def test_merged_resolution_records_the_existing_local_merge_after_a_defer(
-    postgres_url: str,
+    tmp_path: Path,
     curation_remote_url: str,
 ):
-    local = PostgresStore(postgres_url)
+    local = SQLiteStore(tmp_path / "local.db")
     remote = PostgresStore(curation_remote_url)
-    _reset(local, remote)
+    local.migrate()
+    _reset(remote)
     local.write_page("topics/merged", "Merged", {"summary": "Merged", "body": "base"})
     base = local.current_page_state("topics/merged")
     patch = create_patch(
@@ -706,12 +705,13 @@ def test_merged_resolution_records_the_existing_local_merge_after_a_defer(
 
 
 def test_concurrent_apply_creates_only_one_page_version_and_one_receipt(
-    postgres_url: str,
+    tmp_path: Path,
     curation_remote_url: str,
 ):
-    local = PostgresStore(postgres_url)
+    local = SQLiteStore(tmp_path / "local.db")
     remote = PostgresStore(curation_remote_url)
-    _reset(local, remote)
+    local.migrate()
+    _reset(remote)
     local.write_page("topics/concurrent", "Concurrent", {"summary": "Concurrent", "body": "base"})
     base = local.current_page_state("topics/concurrent")
     patch = create_patch(
@@ -727,7 +727,7 @@ def test_concurrent_apply_creates_only_one_page_version_and_one_receipt(
     run_id = UUID(manifest["run_id"])
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(lambda _: apply_run(PostgresStore(postgres_url), run_id), range(2)))
+        results = list(pool.map(lambda _: apply_run(SQLiteStore(tmp_path / "local.db"), run_id), range(2)))
 
     assert {next(iter(result["counts"])) for result in results} == {"applied", "already_processed"}
     assert len(local.history("topics/concurrent")) == 2

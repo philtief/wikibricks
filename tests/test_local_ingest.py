@@ -5,7 +5,7 @@ import sqlite3
 from pathlib import Path
 
 from wikibricks.cli import import_jsonl, import_omnigent
-from wikibricks.postgres_store import PostgresStore
+from wikibricks.storage.sqlite_store import SQLiteStore
 
 
 def _omnigent_db(path: Path) -> str:
@@ -45,28 +45,28 @@ def _omnigent_db(path: Path) -> str:
 
 
 def test_omnigent_import_is_read_only_resumable_and_keeps_codex_metadata(
-    postgres_url: str,
     tmp_path: Path,
 ):
     chat_db = tmp_path / "chat.db"
     conversation_id = _omnigent_db(chat_db)
 
     first = import_omnigent(
-        database_url=postgres_url,
+        database_url=tmp_path / "local.db",
         db_path=chat_db,
         user_id="u",
     )
     second = import_omnigent(
-        database_url=postgres_url,
+        database_url=tmp_path / "local.db",
         db_path=chat_db,
         user_id="u",
     )
 
-    store = PostgresStore(postgres_url)
+    store = SQLiteStore(tmp_path / "local.db")
     page = store.read_page(f"omnigent-sessions/u/2026/08/30/{conversation_id}")
     assert first == {"scanned": 1, "imported": 1, "skipped": 0, "errors": 0}
     assert second == {"scanned": 0, "imported": 0, "skipped": 0, "errors": 0}
-    assert "agent:codex-native-ui" in page["tags"]
+    with store.connection() as conn:
+        assert conn.execute("SELECT agent FROM sessions").fetchone()[0] == "codex-native-ui"
     assert [event["kind"] for event in page["events"]] == [
         "user",
         "tool_call",
@@ -79,7 +79,6 @@ def test_omnigent_import_is_read_only_resumable_and_keeps_codex_metadata(
 
 
 def test_jsonl_import_reports_bad_records_without_aborting_batch(
-    postgres_url: str,
     tmp_path: Path,
 ):
     source = tmp_path / "sessions.jsonl"
@@ -99,10 +98,10 @@ def test_jsonl_import_reports_bad_records_without_aborting_batch(
         + "\n"
     )
 
-    result = import_jsonl(database_url=postgres_url, source=source)
+    result = import_jsonl(database_url=tmp_path / "local.db", source=source)
 
     assert result == {"scanned": 2, "imported": 1, "errors": 1}
-    assert PostgresStore(postgres_url).read_page("other-sessions/u/1970/01/01/ok") is not None
+    assert SQLiteStore(tmp_path / "local.db").read_page("other-sessions/u/1970/01/01/ok") is not None
 
 
 def test_local_capture_tick_handles_equal_timestamp_overlap_and_shared_lease(tmp_path: Path):
@@ -114,7 +113,6 @@ def test_local_capture_tick_handles_equal_timestamp_overlap_and_shared_lease(tmp
         capture_local_tick,
     )
     from wikibricks.config import load_config
-    from wikibricks.storage.sqlite_store import SQLiteStore
 
     chat_db = tmp_path / "chat.db"
     first_id = _omnigent_db(chat_db)  # id = "aa"*16, updated_at = 1788087600

@@ -40,7 +40,6 @@ from wikibricks.omnigent_server import (
     resolve_token as default_resolve_token,
 )
 from wikibricks.projects import sync_omnigent_project_names
-from wikibricks.storage.sqlite_store import SQLiteStore
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -182,31 +181,13 @@ def source_lease(
     now: float | None = None,
 ) -> Iterator[bool]:
     """Acquire a shared per-source lease without holding an open DB transaction."""
-    if isinstance(store, SQLiteStore):
-        owner = f"{os.getpid()}:{threading.get_ident()}"
-        acquired = store.acquire_lease(lease_name, owner, ttl_seconds, now=now)
-        try:
-            yield acquired
-        finally:
-            if acquired:
-                store.release_lease(lease_name, owner)
-        return
-
-    with store.connection() as conn:
-        acquired = bool(
-            conn.execute(
-                "SELECT pg_try_advisory_lock(hashtext(%s))",
-                (lease_name,),
-            ).fetchone()[0]
-        )
-        try:
-            yield acquired
-        finally:
-            if acquired:
-                conn.execute(
-                    "SELECT pg_advisory_unlock(hashtext(%s))",
-                    (lease_name,),
-                )
+    owner = f"{os.getpid()}:{threading.get_ident()}"
+    acquired = store.acquire_lease(lease_name, owner, ttl_seconds, now=now)
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            store.release_lease(lease_name, owner)
 
 
 def _source_updated_at(session: dict[str, Any]) -> int:

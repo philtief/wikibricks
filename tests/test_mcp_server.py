@@ -203,27 +203,12 @@ def test_stdio_handlers_cover_tool_dispatch_and_validation(tmp_path: Path, monke
     asyncio.run(exercise())
 
 
-def test_build_tools_works_with_postgres_url_and_caches_migrations(
+def test_build_tools_migrates_the_database_once(
     tmp_path: Path,
-    postgres_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ):
     from wikibricks.storage.sqlite_store import SQLiteStore
 
-    # 1. Postgres backend: make_agent_tools must not receive str(None) == "None".
-    monkeypatch.setenv("WIKIBRICKS_DATABASE_URL", postgres_url)
-    monkeypatch.delenv("WIKIBRICKS_DATABASE_PATH", raising=False)
-    pg_tools = _build_tools()
-    result = pg_tools["wiki_write_page"](
-        path="topics/pg-mcp",
-        title="PG MCP",
-        summary="Stored in postgres",
-        body="postgres body",
-    )
-    assert result == {"path": "topics/pg-mcp", "status": "ok"}
-    assert pg_tools["wiki_read_full"]("topics/pg-mcp")["title"] == "PG MCP"
-
-    # 2. SQLite caching: calling dispatch_tool multiple times migrates only once.
     monkeypatch.delenv("WIKIBRICKS_DATABASE_URL", raising=False)
     monkeypatch.setenv("WIKIBRICKS_DATABASE_PATH", str(tmp_path / "cached.db"))
     migrate_calls = 0

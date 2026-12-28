@@ -613,8 +613,8 @@ wikibricks migrate-postgres \
   ~/.wikibricks/wikibricks.db
 ```
 
-PostgreSQL remains an optional compatibility backend. It is not required for a
-new local installation.
+The local store is always SQLite. PostgreSQL is used only for the optional
+Lakebase archive, and `database.url` is no longer accepted.
 
 ## Develop
 

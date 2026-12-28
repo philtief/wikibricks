@@ -61,13 +61,11 @@ _start_version_guard()
 def _build_tools() -> dict[str, Any]:
     from wikibricks import WikiClient, make_agent_tools
     from wikibricks.client import resolve_database_target
-    from wikibricks.storage.targets import is_postgres_target
 
     target = resolve_database_target()
-    is_pg = is_postgres_target(target)
-    cache_key = str(target) if is_pg else str(Path(target).expanduser().resolve())
+    cache_key = str(Path(target).expanduser().resolve())
     cached = _TOOL_CACHE.get(cache_key)
-    if cached is not None and (is_pg or Path(cache_key).exists()):
+    if cached is not None and Path(cache_key).exists():
         return cached
 
     client = WikiClient(target)

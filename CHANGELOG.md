@@ -16,6 +16,11 @@
 - Faster backups and starts: `wikibricks backup` compresses at gzip level 1, and
   commands no longer wait for the write lock when the schema is current.
 - `wikibricks restore` accepts backups from the previous schema.
+- The local store is SQLite only. A PostgreSQL `database.url` or
+  `WIKIBRICKS_DATABASE_URL` now stops with the `wikibricks migrate-postgres`
+  command to run. PostgreSQL stays in use for the Lakebase archive.
+- Removed `wikibricks sync lakebase --pull-curated`: nothing published the
+  snapshots it looked for, and the local store never read them.
 - Project identity and scoped recall: added immutable schema migrations
   (`0005_projects.sql` for SQLite and `0008_projects.sql` for PostgreSQL) with a
   shared project resolver across workspace roots, Omnigent project metadata,

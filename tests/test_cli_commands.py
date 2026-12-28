@@ -368,7 +368,7 @@ def _fake_list_sessions(response):
 
 def test_import_omnigent_server_retries_forbidden_once(tmp_path, monkeypatch):
     database = tmp_path / "wikibricks.db"
-    store = import_omnigent_server.__globals__["_store"](database)
+    store = SQLiteStore(database)
     store.migrate()
     fake_list_sessions, calls = _fake_list_sessions(
         HTTPError("url", 403, "Forbidden", None, None)

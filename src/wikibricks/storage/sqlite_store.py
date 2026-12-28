@@ -36,6 +36,7 @@ from wikibricks.storage.content import (
     validate_trust_metadata,
 )
 from wikibricks.storage.search import _snippet, select_hits
+from wikibricks.storage.targets import POSTGRES_NOT_LOCAL, is_postgres_target
 
 DEFAULT_DATABASE_PATH = Path.home() / ".wikibricks" / "wikibricks.db"
 _UNSET = object()
@@ -113,6 +114,8 @@ class SQLiteStore:
         failpoint: Callable[[str], None] | None = None,
     ) -> None:
         configured = database_path or os.environ.get("WIKIBRICKS_DATABASE_PATH")
+        if is_postgres_target(configured):
+            raise RuntimeError(POSTGRES_NOT_LOCAL)
         self.database_path = Path(configured or DEFAULT_DATABASE_PATH).expanduser()
         self._failpoint = failpoint or (lambda _stage: None)
 

@@ -11,7 +11,6 @@ from typing import Any
 
 from wikibricks.models import MemoryItem, MemoryPacket, MemoryQuery, SessionRecord
 from wikibricks.storage.sqlite_store import SQLiteStore
-from wikibricks.storage.targets import is_postgres_target
 
 
 def resolve_database_target(
@@ -45,16 +44,8 @@ class WikiClient:
             database_path,
             database_url=database_url,
         )
-        if is_postgres_target(configured):
-            from wikibricks.postgres_store import PostgresStore
-
-            self.store = PostgresStore(configured)
-            self.database_path = None
-            self.database_url = self.store.database_url
-        else:
-            self.store = SQLiteStore(configured)
-            self.database_path = self.store.database_path
-            self.database_url = None
+        self.store = SQLiteStore(configured)
+        self.database_path = self.store.database_path
         if migrate:
             self.store.migrate()
 

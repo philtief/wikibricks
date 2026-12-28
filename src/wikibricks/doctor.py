@@ -20,12 +20,11 @@ from wikibricks.capture import (
     SCHEDULER_STATE_KEY,
 )
 from wikibricks.config import WikiBricksConfig, load_config
-from wikibricks.storage.targets import is_postgres_target
+from wikibricks.storage.targets import POSTGRES_NOT_LOCAL, is_postgres_target
 
 StatusCode = Literal["ok", "warning", "error", "unknown", "disabled"]
 
 _EXPECTED_SQLITE_MIGRATIONS = 6
-_EXPECTED_POSTGRES_MIGRATIONS = 8
 _CLIENT_CONFIG_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("cursor", "json", ".cursor/mcp.json", "mcpServers"),
     ("claude", "json", ".claude.json", "mcpServers"),
@@ -84,18 +83,8 @@ def _sqlite_table_exists(conn: sqlite3.Connection, table: str) -> bool:
     return row is not None
 
 
-def _pg_table_exists(conn: Any, table: str) -> bool:
-    row = conn.execute(
-        "SELECT 1 FROM information_schema.tables "
-        "WHERE table_schema = current_schema() AND table_name = %s",
-        (table,),
-    ).fetchone()
-    return row is not None
-
-
-def _read_sync_state(conn: Any, *, is_pg: bool) -> dict[str, dict[str, Any]]:
-    exists = _pg_table_exists(conn, "sync_state") if is_pg else _sqlite_table_exists(conn, "sync_state")
-    if not exists:
+def _read_sync_state(conn: Any) -> dict[str, dict[str, Any]]:
+    if not _sqlite_table_exists(conn, "sync_state"):
         return {}
     rows = conn.execute("SELECT target, cursor FROM sync_state").fetchall()
     result: dict[str, dict[str, Any]] = {}
@@ -192,7 +181,7 @@ def _inspect_database_sqlite(
             }
             return db_section, {}
 
-        metrics = _collect_db_metrics(conn, is_pg=False)
+        metrics = _collect_db_metrics(conn)
         schema_behind = len(migrations) < _EXPECTED_SQLITE_MIGRATIONS
         db_section = {
             "status": "warning" if schema_behind else "ok",
@@ -253,82 +242,8 @@ def _inspect_database_sqlite(
             conn.close()
 
 
-def _inspect_database_postgres(
-    database_url: str, *, integrity: bool = True
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Inspect a PostgreSQL store strictly read-only without running migrations."""
-    try:
-        import psycopg
-
-        with psycopg.connect(database_url, connect_timeout=3) as conn:
-            conn.execute("SET TRANSACTION READ ONLY")
-            migrations: list[str] = []
-            if _pg_table_exists(conn, "schema_migrations"):
-                migrations = [
-                    str(r[0])
-                    for r in conn.execute(
-                        "SELECT name FROM schema_migrations ORDER BY name"
-                    ).fetchall()
-                ]
-            has_core = _pg_table_exists(conn, "pages") and _pg_table_exists(conn, "sessions")
-            if not has_core:
-                return (
-                    {
-                        "status": "error",
-                        "backend": "postgres",
-                        "exists": True,
-                        "accessible": True,
-                        "schema_migrations": len(migrations),
-                        "expected_migrations": _EXPECTED_POSTGRES_MIGRATIONS,
-                        "latest_migration": migrations[-1] if migrations else None,
-                        "reason": "schema_uninitialized",
-                        "remedy": "Run 'wikibricks init' against this database to apply migrations.",
-                    },
-                    {},
-                )
-            metrics = _collect_db_metrics(conn, is_pg=True)
-            schema_behind = len(migrations) < _EXPECTED_POSTGRES_MIGRATIONS
-            return (
-                {
-                    "status": "warning" if schema_behind else "ok",
-                    "backend": "postgres",
-                    "exists": True,
-                    "accessible": True,
-                    "integrity": "ok" if integrity else "not_checked",
-                    "schema_migrations": len(migrations),
-                    "expected_migrations": _EXPECTED_POSTGRES_MIGRATIONS,
-                    "latest_migration": migrations[-1] if migrations else None,
-                    "page_count": metrics["page_count"],
-                    "session_count": metrics["session_count"],
-                    "remedy": (
-                        "Run 'wikibricks init' to apply newer schema migrations."
-                        if schema_behind
-                        else None
-                    ),
-                },
-                metrics,
-            )
-    except Exception:
-        return (
-            {
-                "status": "error",
-                "backend": "postgres",
-                "exists": False,
-                "accessible": False,
-                "schema_migrations": 0,
-                "expected_migrations": _EXPECTED_POSTGRES_MIGRATIONS,
-                "latest_migration": None,
-                "reason": "database_unreachable",
-                "remedy": "Check that the configured PostgreSQL service is running and reachable.",
-            },
-            {},
-        )
-
-
-def _collect_db_metrics(conn: Any, *, is_pg: bool) -> dict[str, Any]:
+def _collect_db_metrics(conn: Any) -> dict[str, Any]:
     """Collect strictly bounded aggregate counts without scanning transcript or page bodies."""
-    table_exists = _pg_table_exists if is_pg else _sqlite_table_exists
-
     page_count = int(
         conn.execute(
             "SELECT count(*) FROM pages WHERE status = 'active' "
@@ -345,18 +260,11 @@ def _collect_db_metrics(conn: Any, *, is_pg: bool) -> dict[str, Any]:
 
     # Bounded session runtime breakdown (distinguishing standalone cursor from omnigent cursor-native).
     sessions_by_runtime: dict[str, dict[str, Any]] = {}
-    if is_pg:
-        runtime_rows = conn.execute(
-            "SELECT COALESCE(NULLIF(metadata->>'omnigent_harness', ''), harness) AS runtime, "
-            "count(*), max(COALESCE(source_updated_at, updated_at)) "
-            "FROM sessions GROUP BY runtime ORDER BY runtime LIMIT 50"
-        ).fetchall()
-    else:
-        runtime_rows = conn.execute(
-            "SELECT COALESCE(NULLIF(json_extract(metadata, '$.omnigent_harness'), ''), harness) AS runtime, "
-            "count(*), max(COALESCE(source_updated_at, updated_at)) "
-            "FROM sessions GROUP BY runtime ORDER BY runtime LIMIT 50"
-        ).fetchall()
+    runtime_rows = conn.execute(
+        "SELECT COALESCE(NULLIF(json_extract(metadata, '$.omnigent_harness'), ''), harness) AS runtime, "
+        "count(*), max(COALESCE(source_updated_at, updated_at)) "
+        "FROM sessions GROUP BY runtime ORDER BY runtime LIMIT 50"
+    ).fetchall()
     for runtime, count, latest_ts in runtime_rows:
         sessions_by_runtime[str(runtime or "unknown")] = {
             "session_count": int(count),
@@ -367,7 +275,7 @@ def _collect_db_metrics(conn: Any, *, is_pg: bool) -> dict[str, Any]:
     tool_activity: dict[str, dict[str, Any]] = {}
     total_tool_events = 0
     last_tool_event_at: str | None = None
-    if table_exists(conn, "operations"):
+    if _sqlite_table_exists(conn, "operations"):
         op_rows = conn.execute(
             "SELECT op_type, count(*), max(created_at) "
             "FROM operations GROUP BY op_type ORDER BY op_type LIMIT 50"
@@ -384,7 +292,7 @@ def _collect_db_metrics(conn: Any, *, is_pg: bool) -> dict[str, Any]:
 
     # Pending sync outbox backlog.
     pending_outbox = 0
-    if table_exists(conn, "sync_outbox"):
+    if _sqlite_table_exists(conn, "sync_outbox"):
         pending_outbox = int(
             conn.execute(
                 "SELECT count(*) FROM sync_outbox WHERE acknowledged_at IS NULL"
@@ -394,8 +302,8 @@ def _collect_db_metrics(conn: Any, *, is_pg: bool) -> dict[str, Any]:
     # Pending review groups and pending conflicts (aggregate counts only).
     pending_groups = 0
     pending_conflicts = 0
-    if table_exists(conn, "curation_runs") and table_exists(conn, "curation_patches"):
-        has_receipts = table_exists(conn, "curation_receipts")
+    if _sqlite_table_exists(conn, "curation_runs") and _sqlite_table_exists(conn, "curation_patches"):
+        has_receipts = _sqlite_table_exists(conn, "curation_receipts")
         if has_receipts:
             pending_groups = int(
                 conn.execute(
@@ -421,14 +329,14 @@ def _collect_db_metrics(conn: Any, *, is_pg: bool) -> dict[str, Any]:
                     ") pending_g"
                 ).fetchone()[0]
             )
-    if table_exists(conn, "curation_conflicts"):
+    if _sqlite_table_exists(conn, "curation_conflicts"):
         pending_conflicts = int(
             conn.execute(
                 "SELECT count(*) FROM curation_conflicts WHERE status = 'pending'"
             ).fetchone()[0]
         )
 
-    sync_state = _read_sync_state(conn, is_pg=is_pg)
+    sync_state = _read_sync_state(conn)
 
     return {
         "page_count": page_count,
@@ -747,7 +655,18 @@ def build_doctor_report(
     resolved_target = target if target is not None else (active_config.database_url or active_config.database_path)
 
     if is_postgres_target(resolved_target):
-        db_section, metrics = _inspect_database_postgres(str(resolved_target), integrity=integrity)
+        db_section: dict[str, Any] = {
+            "status": "error",
+            "backend": "postgres",
+            "exists": False,
+            "accessible": False,
+            "schema_migrations": 0,
+            "expected_migrations": _EXPECTED_SQLITE_MIGRATIONS,
+            "latest_migration": None,
+            "reason": "postgres_not_supported",
+            "remedy": POSTGRES_NOT_LOCAL,
+        }
+        metrics: dict[str, Any] = {}
     else:
         db_section, metrics = _inspect_database_sqlite(Path(resolved_target), integrity=integrity)
 

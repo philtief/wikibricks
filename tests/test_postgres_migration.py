@@ -2,10 +2,9 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from psycopg.conninfo import conninfo_to_dict, make_conninfo
+import pytest
 
 from wikibricks.cli import main as cli_main
-from wikibricks.client import WikiClient
 from wikibricks.curation import (
     apply_run,
     build_manifest,
@@ -124,15 +123,6 @@ def test_cli_migrates_postgres_into_a_new_sqlite_file(postgres_url: str, tmp_pat
     )
 
 
-def test_keyword_postgres_dsn_is_never_treated_as_a_local_path(
-    postgres_url: str,
-    tmp_path,
-    monkeypatch,
-):
-    monkeypatch.chdir(tmp_path)
-    dsn = make_conninfo(**conninfo_to_dict(postgres_url))
-
-    client = WikiClient(dsn)
-
-    assert client.database_url == dsn
-    assert list(tmp_path.iterdir()) == []
+def test_keyword_postgres_dsn_is_never_treated_as_a_local_path():
+    with pytest.raises(RuntimeError, match="wikibricks migrate-postgres"):
+        SQLiteStore("host=/tmp user=me dbname=wikibricks")

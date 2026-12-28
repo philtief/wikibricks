@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
-import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -125,31 +123,9 @@ def record_remote_sync(
 
 
 @contextmanager
-def _single_runner(store: Any, *, now: float | None = None) -> Iterator[bool]:
-    if isinstance(store, SQLiteStore):
-        owner = f"{os.getpid()}:{threading.get_ident()}"
-        acquired = store.acquire_lease(_LOCK_NAME, owner, 600, now=now)
-        try:
-            yield acquired
-        finally:
-            if acquired:
-                store.release_lease(_LOCK_NAME, owner)
-        return
-    with store.connection() as conn:
-        acquired = bool(
-            conn.execute(
-                "SELECT pg_try_advisory_lock(hashtext(%s))",
-                (_LOCK_NAME,),
-            ).fetchone()[0]
-        )
-        try:
-            yield acquired
-        finally:
-            if acquired:
-                conn.execute(
-                    "SELECT pg_advisory_unlock(hashtext(%s))",
-                    (_LOCK_NAME,),
-                )
+def _single_runner(store: SQLiteStore, *, now: float | None = None) -> Iterator[bool]:
+    with source_lease(store, _LOCK_NAME, ttl_seconds=600, now=now) as acquired:
+        yield acquired
 
 
 def _pending_run_ids(store: PostgresStore) -> list[Any]:
@@ -247,12 +223,8 @@ def run_background_cycle(
     if not active.automation_enabled:
         return {"status": "disabled"}
     current_time = time.time() if now is None else now
-    database_target: str | Any = active.database_url or active.database_path
-    store: Any = SQLiteStore(active.database_path)
-    if active.database_url:
-        from wikibricks.postgres_store import PostgresStore
-
-        store = PostgresStore(active.database_url)
+    database_target = active.database_url or active.database_path
+    store = SQLiteStore(database_target)
     store.migrate()
 
     # Record scheduler tick visibility without promising continuous execution when no client is active.

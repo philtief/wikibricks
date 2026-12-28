@@ -10,7 +10,9 @@ from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import quote
 
+import psycopg
 import pytest
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from wikibricks.postgres_store import PostgresStore
 
@@ -19,6 +21,15 @@ def _free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+def create_archive_database(base_url: str, database: str) -> str:
+    """Create a migrated archive database on the disposable server and return its URL."""
+    with psycopg.connect(base_url, autocommit=True) as conn:
+        conn.execute(f'CREATE DATABASE "{database}"')
+    url = make_conninfo(**{**conninfo_to_dict(base_url), "dbname": database})
+    PostgresStore(url).migrate()
+    return url
 
 
 @pytest.fixture(scope="module")

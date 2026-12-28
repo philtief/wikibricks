@@ -7,8 +7,8 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
-from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
+from tests.conftest import create_archive_database
 from wikibricks.automation import run_background_cycle, run_remote_cycle
 from wikibricks.config import load_config
 from wikibricks.curation import (
@@ -18,7 +18,6 @@ from wikibricks.curation import (
     list_conflicts,
     publish_manifest,
 )
-from wikibricks.maintenance import initialize_database
 from wikibricks.postgres_store import PostgresStore
 from wikibricks.storage.sqlite_store import SQLiteStore
 
@@ -46,17 +45,9 @@ def test_local_background_maintenance_uses_sqlite_lease(tmp_path: Path):
     assert store.release_lease("wikibricks:background-automation", "other-worker")
 
 
-def _database_url(base_url: str, database: str) -> str:
-    params = conninfo_to_dict(base_url)
-    params["dbname"] = database
-    return make_conninfo(**params)
-
-
 @pytest.fixture(scope="module")
 def automation_remote_url(postgres_url: str) -> str:
-    target = _database_url(postgres_url, "wikibricks_automation_remote_test")
-    initialize_database(target)
-    return target
+    return create_archive_database(postgres_url, "wikibricks_automation_remote_test")
 
 
 def _proposal(title: str, body: str) -> dict:
@@ -100,14 +91,12 @@ def _publish_update(
 
 
 def test_remote_cycle_applies_exact_base_and_keeps_divergent_local_edit(
-    postgres_url: str,
     automation_remote_url: str,
     tmp_path: Path,
 ):
-    local = PostgresStore(postgres_url)
+    local = SQLiteStore(tmp_path / "local.db")
     remote = PostgresStore(automation_remote_url)
     local.migrate()
-    local.clear_all()
     remote.clear_all()
     local.write_page(
         "topics/background",
@@ -116,7 +105,7 @@ def test_remote_cycle_applies_exact_base_and_keeps_divergent_local_edit(
         source_ids=["session:automation"],
     )
     config = replace(
-        load_config(home=tmp_path, environ={"WIKIBRICKS_DATABASE_URL": postgres_url}),
+        load_config(home=tmp_path, environ={"WIKIBRICKS_DATABASE_PATH": str(tmp_path / "local.db")}),
         sync_profile="test",
         sync_project="wikibricks",
     )
@@ -206,15 +195,13 @@ def test_stale_group_that_needs_review_keeps_the_local_page(tmp_path: Path):
 
 
 def test_remote_failure_is_rate_limited_and_does_not_skip_local_maintenance(
-    postgres_url: str,
     tmp_path: Path,
     monkeypatch,
 ):
-    store = PostgresStore(postgres_url)
+    store = SQLiteStore(tmp_path / "local.db")
     store.migrate()
-    store.clear_all()
     config = replace(
-        load_config(home=tmp_path, environ={"WIKIBRICKS_DATABASE_URL": postgres_url}),
+        load_config(home=tmp_path, environ={"WIKIBRICKS_DATABASE_PATH": str(tmp_path / "local.db")}),
         sync_profile="unavailable",
         sync_project="wikibricks",
     )
@@ -293,15 +280,13 @@ def test_background_cycle_does_not_scrape_omnigent_database(tmp_path: Path):
 
 
 def test_failed_archive_sync_retries_independently_without_rerunning_maintenance(
-    postgres_url: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    store = PostgresStore(postgres_url)
+    store = SQLiteStore(tmp_path / "local.db")
     store.migrate()
-    store.clear_all()
     config = replace(
-        load_config(home=tmp_path, environ={"WIKIBRICKS_DATABASE_URL": postgres_url}),
+        load_config(home=tmp_path, environ={"WIKIBRICKS_DATABASE_PATH": str(tmp_path / "local.db")}),
         sync_profile="test-prof",
         sync_project="wikibricks",
     )

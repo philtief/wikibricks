@@ -14,20 +14,11 @@ from wikibricks.adapters.meeting_notes import iter_note_files, note_to_session
 from wikibricks.adapters.omnigent_export import export_to_session
 from wikibricks.omnigent_server import export_session, list_project_names, list_sessions, resolve_token
 from wikibricks.storage.sqlite_store import SQLiteStore
-from wikibricks.storage.targets import is_postgres_target
 
 if TYPE_CHECKING:
     from wikibricks.config import WikiBricksConfig
 
 DEFAULT_OMNIGENT_DB = Path.home() / ".omnigent" / "chat.db"
-
-
-def _store(target: str | Path | None):
-    if is_postgres_target(target):
-        from wikibricks.postgres_store import PostgresStore
-
-        return PostgresStore(target)
-    return SQLiteStore(target)
 
 
 def _target(args: argparse.Namespace) -> str | Path:
@@ -44,7 +35,7 @@ def import_omnigent(
 ) -> dict[str, int]:
     from wikibricks.capture import import_local_omnigent_db
 
-    store = _store(database_url)
+    store = SQLiteStore(database_url)
     store.migrate()
     outcome = import_local_omnigent_db(
         store,
@@ -69,7 +60,7 @@ def import_jsonl(
     database_url: str | Path | None,
     source: Path,
 ) -> dict[str, int]:
-    store = _store(database_url)
+    store = SQLiteStore(database_url)
     store.migrate()
     result = {"scanned": 0, "imported": 0, "errors": 0}
     with source.open() as handle:
@@ -93,7 +84,7 @@ def import_notes(
     source: Path,
     user_id: str,
 ) -> dict[str, int]:
-    store = _store(database_url)
+    store = SQLiteStore(database_url)
     store.migrate()
     result = {"scanned": 0, "imported": 0, "errors": 0}
     for note in iter_note_files(source):
@@ -118,7 +109,7 @@ def import_omnigent_server(
 ) -> dict[str, int]:
     from wikibricks.capture import import_omnigent_server_manual
 
-    store = _store(database_url)
+    store = SQLiteStore(database_url)
     store.migrate()
     return import_omnigent_server_manual(
         store,
@@ -282,7 +273,6 @@ def build_parser(config: "WikiBricksConfig | None" = None) -> argparse.ArgumentP
         default=100,
         help="Maximum batches pushed by --drain (default: 100)",
     )
-    lakebase.add_argument("--pull-curated", action="store_true")
     lakebase.add_argument(
         "--pull-patches",
         action="store_true",
@@ -381,7 +371,7 @@ def _command_install(args: argparse.Namespace) -> int:
 
 
 def _command_search(args: argparse.Namespace) -> int:
-    store = _store(_target(args))
+    store = SQLiteStore(_target(args))
     store.migrate()
     _print_json(store.search(args.query, num_results=args.k, project=args.project))
     return 0
@@ -390,7 +380,7 @@ def _command_search(args: argparse.Namespace) -> int:
 def _command_resume(args: argparse.Namespace) -> int:
     from wikibricks.continuity import build_resume_briefing
 
-    store = _store(_target(args))
+    store = SQLiteStore(_target(args))
     store.migrate()
     briefing = build_resume_briefing(store, project=args.project, query=args.query)
     if args.as_json:
@@ -557,7 +547,7 @@ def _command_sync_lakebase(args: argparse.Namespace) -> int:
     from wikibricks.automation import record_remote_sync
     from wikibricks.config import load_config
 
-    local = _store(_target(args))
+    local = SQLiteStore(_target(args))
     local.migrate()
     config = load_config()
     with record_remote_sync(local, max_backoff_seconds=config.sync_interval_hours * 3600):
@@ -569,7 +559,6 @@ def _command_sync_lakebase(args: argparse.Namespace) -> int:
 def _sync_lakebase(local: Any, args: argparse.Namespace, *, apply_policy: str) -> dict[str, Any]:
     from wikibricks.remote.lakebase import (
         LakebaseTarget,
-        pull_curated_snapshot,
         pull_curation_patches,
         sync_to_archive,
     )
@@ -589,9 +578,6 @@ def _sync_lakebase(local: Any, args: argparse.Namespace, *, apply_policy: str) -
         drain=args.drain,
         max_batches=args.max_batches,
     )
-    if args.pull_curated:
-        remote_url = target.fresh_database_url()
-        result["curated_pages_imported"] = pull_curated_snapshot(local, remote_url)
     if args.pull_patches or args.apply_patches:
         remote_url = target.fresh_database_url()
         result["curation"] = pull_curation_patches(local, remote_url)
@@ -612,7 +598,7 @@ def _sync_lakebase(local: Any, args: argparse.Namespace, *, apply_policy: str) -
 def _command_sync_replica(args: argparse.Namespace) -> int:
     from wikibricks.curation_sync import get_or_create_replica_id
 
-    store = _store(_target(args))
+    store = SQLiteStore(_target(args))
     _print_json({"replica_id": str(get_or_create_replica_id(store))})
     return 0
 
@@ -620,7 +606,7 @@ def _command_sync_replica(args: argparse.Namespace) -> int:
 def _command_sync_plan(args: argparse.Namespace) -> int:
     from wikibricks.curation_sync import plan_run
 
-    store = _store(_target(args))
+    store = SQLiteStore(_target(args))
     _print_json(plan_run(store, args.run_id, policy=args.policy))
     return 0
 
@@ -628,7 +614,7 @@ def _command_sync_plan(args: argparse.Namespace) -> int:
 def _command_sync_apply(args: argparse.Namespace) -> int:
     from wikibricks.curation_sync import apply_run
 
-    store = _store(_target(args))
+    store = SQLiteStore(_target(args))
     _print_json(apply_run(store, args.run_id, policy=args.policy))
     return 0
 
@@ -636,7 +622,7 @@ def _command_sync_apply(args: argparse.Namespace) -> int:
 def _command_sync_conflicts(args: argparse.Namespace) -> int:
     from wikibricks.curation_sync import list_conflicts
 
-    store = _store(_target(args))
+    store = SQLiteStore(_target(args))
     _print_json(list_conflicts(store))
     return 0
 
@@ -644,7 +630,7 @@ def _command_sync_conflicts(args: argparse.Namespace) -> int:
 def _command_sync_resolve(args: argparse.Namespace) -> int:
     from wikibricks.curation_sync import resolve_conflict
 
-    store = _store(_target(args))
+    store = SQLiteStore(_target(args))
     _print_json(
         resolve_conflict(
             store,
@@ -682,7 +668,7 @@ def _command_sync_review(args: argparse.Namespace) -> int:
         print("--preview-id requires --action approve|keep-local|defer", file=sys.stderr)
         return 2
 
-    store = _store(_target(args))
+    store = SQLiteStore(_target(args))
     try:
         if args.action is None:
             preview = preview_group(store, args.run_id, args.group_id)

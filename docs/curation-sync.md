@@ -149,8 +149,7 @@ wikibricks check
 Application takes a SQLite write lock and repeats the precondition checks.
 Each group commits as one transaction. A failure rolls back page versions,
 search rows, aliases, links, status changes, receipts, operation records, and
-outbox events together. The optional PostgreSQL compatibility backend uses an
-advisory transaction lock for the same boundary.
+outbox events together.
 
 The resulting page version records `created_by=remote-curator` and the source
 patch ID. A receipt enters the normal archive outbox. Archive history therefore

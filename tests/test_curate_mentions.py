@@ -157,15 +157,3 @@ def test_curate_database_does_not_rewrite_existing_mentions(tmp_path: Path):
 
     assert curate_database(database_path)["linked_pages"] == 1
     assert curate_database(database_path)["linked_pages"] == 0
-
-
-def test_postgres_curate_links_mentioning_pages(store, postgres_url: str):
-    store.write_page("topics/slide-hub", "Slide Hub", {"summary": "target", "body": "Deck search."})
-    store.write_page(
-        "synthesis/slide-hub-latency",
-        "Search latency",
-        {"summary": "source", "body": "Slide Hub search got faster."},
-    )
-
-    assert curate_database(postgres_url)["linked_pages"] == 1
-    assert curate_database(postgres_url)["linked_pages"] == 0
