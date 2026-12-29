@@ -154,7 +154,8 @@ outbox events together.
 The resulting page version records `created_by=remote-curator` and the source
 patch ID. A receipt enters the normal archive outbox. Archive history therefore
 records both the page version and the local decision, which prevents the next
-weekly run from proposing the same work.
+weekly run from proposing the same work. Each sync also reports every retired page
+once, so the weekly run skips pages that were retired without a patch.
 
 ## Conflict rules
 

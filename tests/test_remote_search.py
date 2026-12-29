@@ -376,6 +376,14 @@ def test_current_page_documents_are_the_newest_versions_that_were_not_superseded
     try:
         assert search._current_page_documents(replica_id, 6) == [documents["new"]]
         assert set(search._current_page_documents(replica_id, 4)) == {documents["new"], documents["merged"]}
+        with store.connection() as conn, conn.transaction():
+            conn.execute(
+                "INSERT INTO archive_events (replica_id, event_id, local_sequence, entity_kind, entity_id, "
+                "version_id, payload_hash, payload) VALUES (%s, %s, 7, 'page_retired', %s, %s, repeat('a', 64), "
+                "jsonb_build_object('path', 'topics/a'))",
+                (replica_id, uuid4(), uuid4(), uuid4()),
+            )
+        assert search._current_page_documents(replica_id, 7) == []
     finally:
         with store.connection() as conn, conn.transaction():
             conn.execute("DROP TABLE remote_search_documents")

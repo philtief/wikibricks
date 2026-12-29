@@ -220,3 +220,20 @@ def test_sqlite_outbox_pending_isolates_assigned_batch_across_new_writes_and_lim
     assert len(remaining) == 2
     assert all(row["batch_id"] is None for row in remaining)
     assert len(store.pending_outbox(limit=1)) == 1
+
+
+def test_sync_reports_a_retired_page_once(tmp_path, archive_url: str):
+    local = SQLiteStore(tmp_path / "retired.db")
+    remote = PostgresStore(archive_url)
+    _seed_local(local)
+    remote.migrate()
+    remote.clear_all()
+    sync_to_archive(local, archive_url)
+    with local.connection(write=True) as conn:
+        conn.execute("UPDATE pages SET status = 'superseded' WHERE path = 'topics/monthly-archive'")
+
+    assert sync_to_archive(local, archive_url)["acknowledged"] == 1
+    assert sync_to_archive(local, archive_url) == {"status": "idle", "acknowledged": 0}
+    with remote.connection() as conn:
+        rows = conn.execute("SELECT payload FROM archive_events WHERE entity_kind = 'page_retired'").fetchall()
+    assert rows == [({"path": "topics/monthly-archive"},)]

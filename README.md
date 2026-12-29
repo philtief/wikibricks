@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/philtief/wikibricks/releases/tag/v0.22.0">Release v0.22.0</a> ·
+  <a href="https://github.com/philtief/wikibricks/releases/tag/v0.22.1">Release v0.22.1</a> ·
   <a href="CHANGELOG.md">Changelog</a> ·
   <a href="#install">Install</a> ·
   <a href="#whats-new">What's new</a> ·
@@ -108,7 +108,7 @@ WikiBricks requires Python 3.10 or newer. SQLite is included with Python, so
 there is no local database service to install.
 
 ```bash
-uv tool install https://github.com/philtief/wikibricks/releases/download/v0.22.0/wikibricks-0.22.0-py3-none-any.whl
+uv tool install https://github.com/philtief/wikibricks/releases/download/v0.22.1/wikibricks-0.22.1-py3-none-any.whl
 wikibricks install
 ```
 
@@ -167,7 +167,7 @@ client, run:
 
 ```bash
 claude --version
-uv tool install https://github.com/philtief/wikibricks/releases/download/v0.22.0/wikibricks-0.22.0-py3-none-any.whl
+uv tool install https://github.com/philtief/wikibricks/releases/download/v0.22.1/wikibricks-0.22.1-py3-none-any.whl
 wikibricks install
 claude mcp get wikibricks
 ```
@@ -202,7 +202,7 @@ brew tap omnigent-ai/tap
 brew install omnigent-ai/tap/omnigent
 omnigent --version
 
-uv tool install https://github.com/philtief/wikibricks/releases/download/v0.22.0/wikibricks-0.22.0-py3-none-any.whl
+uv tool install https://github.com/philtief/wikibricks/releases/download/v0.22.1/wikibricks-0.22.1-py3-none-any.whl
 wikibricks install
 ```
 
@@ -525,7 +525,7 @@ You need a Databricks workspace and a CLI login (`databricks auth login
 command:
 
 ```bash
-uv tool install --force "wikibricks[lakebase] @ https://github.com/philtief/wikibricks/releases/download/v0.22.0/wikibricks-0.22.0-py3-none-any.whl"
+uv tool install --force "wikibricks[lakebase] @ https://github.com/philtief/wikibricks/releases/download/v0.22.1/wikibricks-0.22.1-py3-none-any.whl"
 wikibricks setup lakebase --profile PROFILE
 ```
 

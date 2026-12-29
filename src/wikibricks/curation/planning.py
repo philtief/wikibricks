@@ -187,7 +187,9 @@ def preflight_group(
                 _conflict_detail(
                     patch,
                     local,
-                    "local page changed after the remote base",
+                    "local page changed after the remote base"
+                    if local["status"] == "active"
+                    else "page is already superseded",
                 )
             )
         elif (

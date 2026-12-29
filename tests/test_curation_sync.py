@@ -1357,3 +1357,70 @@ def test_a_link_applies_even_when_the_page_text_changed(tmp_path: Path):
     store_manifest(local, manifest)
 
     assert apply_run(local, UUID(manifest["run_id"]), policy="safe")["counts"] == {"applied": 1}
+
+
+def test_cleanup_of_a_retired_page_is_rejected_with_the_right_reason(tmp_path):
+    from wikibricks.curation.planning import preflight_group
+
+    local = SQLiteStore(tmp_path / "retired.db")
+    local.migrate()
+    local.write_page("topics/old", "Old", {"summary": "Old", "body": "old"})
+    local.write_page("topics/new", "New", {"summary": "New", "body": "new"})
+    base = local.current_page_state("topics/old")
+    patches = [
+        create_patch(
+            operation=operation,
+            path="topics/old",
+            proposal={"target_path": "topics/new"},
+            base_version_id=base["version_id"],
+            base_content_hash=base["content_hash"],
+            evidence_ids=["topics/old"],
+            reason="Clean up the duplicate.",
+            risk_class="high",
+        )
+        for operation in ("retarget_links", "add_alias")
+    ]
+    with local.connection(write=True) as conn:
+        conn.execute("UPDATE pages SET status = 'superseded' WHERE path = 'topics/old'")
+        _statuses, conflicts = preflight_group(conn, patches)
+    assert [item["reason"] for item in conflicts] == ["page is already superseded"] * 2
+
+
+def test_health_and_review_do_not_count_a_group_that_was_already_applied(tmp_path, curation_remote_url: str):
+    from wikibricks.doctor import build_doctor_report
+    from wikibricks.web_queries import pending_review_summary
+
+    local = SQLiteStore(tmp_path / "counts.db")
+    remote = PostgresStore(curation_remote_url)
+    local.migrate()
+    _reset(remote)
+    patches = [
+        create_patch(
+            operation="create_page",
+            path=path,
+            proposal=_proposal(path, "same text"),
+            evidence_ids=["session:1"],
+            reason="New page.",
+            risk_class=risk,
+        )
+        for path, risk in (("topics/known", "low"), ("topics/waiting", "high"))
+    ]
+    manifest = _publish_and_pull(local, remote, patches)
+    known = patches[0]["proposal"]
+    local.write_page(
+        "topics/known",
+        known["title"],
+        known["content"],
+        page_type=known["page_type"],
+        tags=known["tags"],
+        source_ids=known["source_ids"],
+    )
+
+    result = apply_run(local, UUID(manifest["run_id"]), policy="safe")
+
+    assert result["counts"] == {"applied": 1, "review_required": 1}
+    with local.connection() as conn:
+        assert conn.execute("SELECT status FROM curation_receipts").fetchall()[0][0] == "already_applied"
+        assert pending_review_summary(conn)["pending_groups"] == 1
+    report = build_doctor_report(local.database_path, home=tmp_path)
+    assert report["review"]["pending_groups"] == 1
