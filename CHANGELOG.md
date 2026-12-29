@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.22.1 - 2026-12-29
+
+- The sync tells the weekly remote job about every retired page. The job used to miss
+  pages retired without a review group and kept suggesting to clean them up, and the
+  page updates in the same group were rejected with it.
+- A clean-up of a retired page is rejected with "page is already superseded" instead of
+  "local page changed after the remote base".
+- Health, `wikibricks doctor` and the review count no longer count a group that was
+  already applied or merged as waiting.
+
 ## 0.22.0 - 2026-12-29
 
 - The weekly remote job writes its suggestions against the newest archived pages.

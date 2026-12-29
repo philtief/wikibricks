@@ -8,6 +8,7 @@ from typing import Any
 from uuid import UUID
 
 from wikibricks.postgres_store import PostgresStore
+from wikibricks.remote.lakebase import RETIRED_PAGE_PATHS
 from wikibricks_remote.proposals import archive_page
 from wikibricks_remote.search.documents import SearchDocument, project_event
 from wikibricks_remote.search.embeddings import (
@@ -333,26 +334,21 @@ class LakebaseHybridSearch:
         ]
 
     def _current_page_documents(self, replica_id: UUID, watermark: int) -> list[UUID]:
-        """Return the chunks of every current page: newest version, not superseded.
+        """Return the chunks of every current page: newest version, not retired.
 
-        This reads the receipts in the archive, so call it once per batch.
+        This reads the retirements in the archive, so call it once per batch.
         """
         with self.store.connection() as conn:
             rows = conn.execute(
                 "WITH newest AS (SELECT page_path, max(local_sequence) AS local_sequence "
                 "FROM remote_search_documents WHERE replica_id = %s AND document_kind = 'page' "
                 "AND local_sequence <= %s GROUP BY page_path), "
-                "superseded AS (SELECT patch.path FROM archive_events receipt "
-                "JOIN curation_patches patch ON patch.patch_id = (receipt.payload->>'patch_id')::uuid "
-                "WHERE receipt.replica_id = %s AND receipt.entity_kind = 'curation_receipt' "
-                "AND receipt.local_sequence <= %s "
-                "AND receipt.payload->>'status' IN ('applied', 'merged') "
-                "AND patch.operation = 'supersede_page') "
+                "retired AS (" + RETIRED_PAGE_PATHS + ") "
                 "SELECT d.document_id FROM remote_search_documents d "
                 "JOIN newest USING (page_path, local_sequence) "
                 "WHERE d.replica_id = %s AND d.document_kind = 'page' "
-                "AND d.page_path NOT IN (SELECT path FROM superseded) ORDER BY d.document_id",
-                (replica_id, watermark, replica_id, watermark, replica_id),
+                "AND d.page_path NOT IN (SELECT path FROM retired) ORDER BY d.document_id",
+                (*(replica_id, watermark) * 3, replica_id),
             ).fetchall()
         return [row[0] for row in rows]
 

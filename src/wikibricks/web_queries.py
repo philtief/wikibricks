@@ -112,8 +112,7 @@ def pending_review_summary(conn: sqlite3.Connection) -> dict[str, Any]:
             "JOIN curation_runs r ON r.run_id = p.run_id "
             "LEFT JOIN curation_receipts rc ON rc.patch_id = p.patch_id "
             "WHERE r.received_at IS NOT NULL AND r.applied_at IS NULL "
-            "  AND (rc.patch_id IS NULL "
-            "       OR rc.status NOT IN ('applied', 'unchanged', 'kept_local', 'skipped')) "
+            "  AND rc.patch_id IS NULL "
             "ORDER BY r.published_at DESC, p.run_id, p.group_id, p.position"
         ).fetchall()
     else:

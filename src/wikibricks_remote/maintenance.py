@@ -15,7 +15,7 @@ from psycopg.types.json import Jsonb
 
 from wikibricks.curation import build_manifest, publish_manifest
 from wikibricks.postgres_store import PostgresStore
-from wikibricks.remote.lakebase import FIRST_COPY_OF_MESSAGE
+from wikibricks.remote.lakebase import FIRST_COPY_OF_MESSAGE, RETIRED_PAGE_PATHS
 from wikibricks_remote.proposals import _canonical_json, archive_page, build_patches, drop_invalid_groups
 from wikibricks_remote.resources import (
     RemotePolicy,
@@ -134,17 +134,9 @@ def _current_pages(
         "FROM archive_events WHERE replica_id = %s AND entity_kind = 'page_version' "
         "AND local_sequence <= %s) SELECT event_id, version_id, payload_hash, payload "
         "FROM ranked WHERE rank = 1 "
-        "AND NOT EXISTS (SELECT 1 FROM archive_events receipt "
-        "JOIN curation_patches patch ON patch.patch_id = "
-        "(receipt.payload->>'patch_id')::uuid "
-        "WHERE receipt.replica_id = %s "
-        "AND receipt.entity_kind = 'curation_receipt' "
-        "AND receipt.local_sequence <= %s "
-        "AND receipt.payload->>'status' IN ('applied', 'merged') "
-        "AND patch.operation = 'supersede_page' "
-        "AND patch.path = ranked.payload->>'path') "
+        "AND payload->>'path' NOT IN (" + RETIRED_PAGE_PATHS + ") "
         "ORDER BY payload->>'path' LIMIT %s",
-        (replica_id, watermark, replica_id, watermark, maximum),
+        (*(replica_id, watermark) * 3, maximum),
     ).fetchall()
     pages = []
     for event_id, version_id, content_hash, raw_payload in rows:

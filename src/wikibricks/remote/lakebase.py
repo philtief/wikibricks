@@ -26,6 +26,18 @@ FIRST_COPY_OF_MESSAGE = (
     "AND seen.local_sequence < e.local_sequence)"
 )
 
+# The paths of retired pages, for one replica up to a watermark: (replica, watermark) twice.
+RETIRED_PAGE_PATHS = (
+    "SELECT patch.path FROM archive_events receipt "
+    "JOIN curation_patches patch ON patch.patch_id = (receipt.payload->>'patch_id')::uuid "
+    "WHERE receipt.replica_id = %s AND receipt.entity_kind = 'curation_receipt' "
+    "AND receipt.local_sequence <= %s "
+    "AND receipt.payload->>'status' IN ('applied', 'merged') "
+    "AND patch.operation = 'supersede_page' "
+    "UNION SELECT payload->>'path' FROM archive_events "
+    "WHERE replica_id = %s AND entity_kind = 'page_retired' AND local_sequence <= %s"
+)
+
 
 @dataclass(frozen=True, slots=True)
 class ArchiveEvent:
@@ -153,12 +165,19 @@ def _resolve_event(
             if not payload_row:
                 raise RuntimeError(f"missing immutable curation receipt {row['version_id']}")
             payload = _row_dict(cursor, payload_row)
+        elif row["entity_kind"] == "page_retired":
+            cursor = conn.execute("SELECT path FROM pages WHERE page_id = ?", (row["entity_id"],))
+            payload_row = cursor.fetchone()
+            if not payload_row:
+                raise RuntimeError(f"missing retired page {row['entity_id']}")
+            payload = _row_dict(cursor, payload_row)
         else:
             raise ValueError(f"unsupported outbox entity kind: {row['entity_kind']}")
     json_fields = {
         "page_version": ("content", "tags", "source_ids"),
         "session_event_version": ("metadata",),
         "curation_receipt": ("details",),
+        "page_retired": (),
     }[row["entity_kind"]]
     for key in json_fields:
         if key in payload and isinstance(payload[key], str):
@@ -173,6 +192,32 @@ def _resolve_event(
         payload_hash=row["payload_hash"],
         payload=json.loads(_canonical_json(payload)),
     )
+
+
+def _queue_retired_pages(store: SQLiteStore) -> None:
+    """Report every retired page once: a page can be retired without a curation receipt."""
+    from wikibricks.curation.protocol import content_hash
+
+    with store.connection(write=True) as conn:
+        rows = conn.execute(
+            "SELECT page_id, current_version_id, path FROM pages "
+            "WHERE status = 'superseded' AND current_version_id IS NOT NULL"
+        ).fetchall()
+        conn.executemany(
+            "INSERT INTO sync_outbox "
+            "(event_id, entity_kind, entity_id, version_id, payload_hash, created_at) "
+            "VALUES (?, 'page_retired', ?, ?, ?, ?) ON CONFLICT (event_id) DO NOTHING",
+            [
+                (
+                    str(uuid5(NAMESPACE_URL, f"wikibricks:page-retired:{page_id}")),
+                    page_id,
+                    version_id,
+                    content_hash({"path": path}),
+                    datetime.now(timezone.utc).isoformat(),
+                )
+                for page_id, version_id, path in rows
+            ],
+        )
 
 
 def build_batch(
@@ -335,6 +380,7 @@ def sync_to_archive(
             "acknowledged": acknowledged,
             "remaining": remaining,
         }
+    _queue_retired_pages(local)
     batch = build_batch(local, limit=limit)
     if batch is None:
         return {"status": "idle", "acknowledged": 0}

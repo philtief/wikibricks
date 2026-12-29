@@ -1027,3 +1027,25 @@ def test_a_rejected_suggestion_is_not_built_on(tmp_path: Path, maintenance_url: 
              json.dumps({"patch_id": pending[0]["evidence_id"].split(":")[1], "status": "kept_local"})),
         )
         assert _pending_suggestions(conn, replica_id) == []
+
+
+def test_a_page_retired_outside_a_review_group_is_not_shown_to_the_model(tmp_path: Path, maintenance_url: str):
+    from wikibricks.curation import get_or_create_replica_id
+    from wikibricks.remote.lakebase import sync_to_archive
+    from wikibricks_remote.maintenance import _current_pages
+
+    local = SQLiteStore(tmp_path / "local.db")
+    _archive_page(local, maintenance_url, "harbor")
+    replica_id = get_or_create_replica_id(local)
+    with local.connection(write=True) as conn:
+        path = conn.execute("SELECT path FROM pages").fetchone()[0]
+        conn.execute("UPDATE pages SET status = 'superseded'")
+
+    def current() -> list[str]:
+        with PostgresStore(maintenance_url).connection() as conn:
+            pages = _current_pages(conn, replica_id=replica_id, watermark=1000, maximum=10)
+        return [page["path"] for page in pages]
+
+    assert current() == [path]
+    sync_to_archive(local, maintenance_url)
+    assert current() == []
