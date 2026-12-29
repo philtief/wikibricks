@@ -4,8 +4,9 @@ The request holds one wiki page (`path`, `title`, `summary`, `body`) and
 `suggestions`, oldest first. Each suggestion was written against an older copy
 of the page and could not be applied. `changes` is what it changed: a diff with
 `-` for removed and `+` for added lines, or the whole text of a second page on
-the same topic. `suggested_at` is when it was written, and `updated_at` is when
-the current page last changed.
+the same topic. `suggested_at` is when it was written and `updated_at` is when
+the current page last changed; the facts can be much older than both, so go by the
+dates in the text.
 
 Bring the facts that are still missing into the current page.
 
