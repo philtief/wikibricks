@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "edits"],
+  "properties": {
+    "summary": {"type": "string", "minLength": 1, "maxLength": 280},
+    "edits": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["old", "new"],
+        "properties": {"old": {"type": "string"}, "new": {"type": "string"}}
+      }
+    }
+  }
+}

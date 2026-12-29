@@ -1327,3 +1327,33 @@ def test_single_group_review_partial_receipts_resolved_conflict_and_cli_confirma
     out = json.loads(capsys.readouterr().out)
     assert out["status"] == "applied"
     assert local.read_page("topics/a")["version"] == 2
+
+
+def test_a_link_applies_even_when_the_page_text_changed(tmp_path: Path):
+    from wikibricks.curation import store_manifest
+
+    local = SQLiteStore(tmp_path / "local.db")
+    local.migrate()
+    for path in ("topics/one", "topics/two"):
+        local.write_page(path, path, {"summary": "Card", "body": "Before."})
+    base = local.current_page_state("topics/one")
+    local.write_page("topics/one", "topics/one", {"summary": "Card", "body": "After."})
+    manifest = build_manifest(
+        replica_id=get_or_create_replica_id(local),
+        input_watermark=1,
+        patches=[
+            create_patch(
+                operation="add_link",
+                path="topics/one",
+                proposal={"target_path": "topics/two", "link_type": "related"},
+                base_version_id=base["version_id"],
+                base_content_hash=base["content_hash"],
+                evidence_ids=["session:ev-1"],
+                reason="Related work",
+                risk_class="low",
+            )
+        ],
+    )
+    store_manifest(local, manifest)
+
+    assert apply_run(local, UUID(manifest["run_id"]), policy="safe")["counts"] == {"applied": 1}

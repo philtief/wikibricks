@@ -197,6 +197,15 @@ Python API first, then record the resolution. `defer` leaves the conflict open.
 The background policy records `keep_local`, so normal operation does not leave
 pending conflicts or require a user decision.
 
+The remote job avoids most conflicts itself. Each batch reads the newest archived
+pages, whatever the age of its messages, and sees the low-risk suggestions that
+earlier batches published and the machine has not answered yet. Their updates form
+a chain that applies in order. A base matches on the content hash alone, and a link
+needs only two active pages, because it does not depend on the text.
+
+`wikibricks-curator merge` recovers page suggestions that still end as
+`keep_local`. It leaves alone the groups you declined yourself.
+
 ## Duplicate cleanup
 
 A duplicate merge is one patch group:

@@ -29,7 +29,7 @@ publishing:
 
 search:
   max_chunk_chars: 12000
-  max_index_pages: 500
+  max_index_pages: 2000
   embedding_dimension: 1024
   max_embedding_documents: 500
   embedding_batch_size: 32
