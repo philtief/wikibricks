@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/philtief/wikibricks/releases/tag/v0.21.0">Release v0.21.0</a> ·
+  <a href="https://github.com/philtief/wikibricks/releases/tag/v0.22.0">Release v0.22.0</a> ·
   <a href="CHANGELOG.md">Changelog</a> ·
   <a href="#install">Install</a> ·
   <a href="#whats-new">What's new</a> ·
@@ -108,7 +108,7 @@ WikiBricks requires Python 3.10 or newer. SQLite is included with Python, so
 there is no local database service to install.
 
 ```bash
-uv tool install https://github.com/philtief/wikibricks/releases/download/v0.21.0/wikibricks-0.21.0-py3-none-any.whl
+uv tool install https://github.com/philtief/wikibricks/releases/download/v0.22.0/wikibricks-0.22.0-py3-none-any.whl
 wikibricks install
 ```
 
@@ -157,6 +157,7 @@ daily:
     - wikibricks import notes ~/.wikibricks/inbox/meetings --user-id "$USER"
   after:
     - wikibricks-curator digest --base-url https://WORKSPACE/ai-gateway/openai/v1 --profile PROFILE
+    - wikibricks-curator merge --base-url https://WORKSPACE/ai-gateway/openai/v1 --profile PROFILE
 ```
 
 ### Claude Code without Omnigent
@@ -166,7 +167,7 @@ client, run:
 
 ```bash
 claude --version
-uv tool install https://github.com/philtief/wikibricks/releases/download/v0.21.0/wikibricks-0.21.0-py3-none-any.whl
+uv tool install https://github.com/philtief/wikibricks/releases/download/v0.22.0/wikibricks-0.22.0-py3-none-any.whl
 wikibricks install
 claude mcp get wikibricks
 ```
@@ -201,7 +202,7 @@ brew tap omnigent-ai/tap
 brew install omnigent-ai/tap/omnigent
 omnigent --version
 
-uv tool install https://github.com/philtief/wikibricks/releases/download/v0.21.0/wikibricks-0.21.0-py3-none-any.whl
+uv tool install https://github.com/philtief/wikibricks/releases/download/v0.22.0/wikibricks-0.22.0-py3-none-any.whl
 wikibricks install
 ```
 
@@ -453,6 +454,23 @@ A page without a summary gets one. If both model replies are still too long, the
 command shortens them itself: the summary to its last full sentence within 280
 characters, or to the last whole word, and each key point to 200 characters. A
 page is left for the next run only when the model returns no usable reply.
+
+### Suggestions that no longer fit
+
+A page can change before a suggestion from the weekly job reaches it. The local
+page then wins. `wikibricks-curator merge` asks the model which facts of those
+suggestions are still missing and adds them to the current page as small edits, so
+the rest of the text stays exactly as it is:
+
+```bash
+wikibricks-curator merge \
+  --base-url https://YOUR-DATABRICKS-WORKSPACE/serving-endpoints \
+  --profile PROFILE --dry-run
+```
+
+`--dry-run` prints the changes without saving them. Low-risk merges apply at once;
+the others wait in Review. It looks back `--since-days` (default 7) and handles up
+to `--limit` pages (default 25).
 `--dry-run` reports the pages without writing. The command exits with an error
 only when every page in the run failed.
 
@@ -507,7 +525,7 @@ You need a Databricks workspace and a CLI login (`databricks auth login
 command:
 
 ```bash
-uv tool install --force "wikibricks[lakebase] @ https://github.com/philtief/wikibricks/releases/download/v0.21.0/wikibricks-0.21.0-py3-none-any.whl"
+uv tool install --force "wikibricks[lakebase] @ https://github.com/philtief/wikibricks/releases/download/v0.22.0/wikibricks-0.22.0-py3-none-any.whl"
 wikibricks setup lakebase --profile PROFILE
 ```
 
@@ -559,8 +577,8 @@ existing bounded curator and publishes the same guarded manifests. If an
 enabled embedding or search call fails, the job records no processed watermark
 and retries the evidence on its next run.
 
-A patch updates a local page only when its base version and content hash still
-match. If the page changed locally, the local version wins and WikiBricks
+A patch updates a local page only when the page still has the content the patch was
+written for. If the page changed locally, the local version wins and WikiBricks
 records `keep_local`. Pull and apply are idempotent, and each patch group is
 transactional. Remote errors never block local capture, recall, or writes.
 

@@ -166,10 +166,9 @@ def preflight_group(
         ):
             statuses.append("already_applied")
             continue
-        base_matches = (
-            local["version_id"] == patch["base_version_id"]
-            and local["content_hash"] == patch["base_content_hash"]
-        )
+        # The hash covers the whole page. The version ID differs when the base was an earlier
+        # suggestion, and a link does not depend on the text at all.
+        base_matches = operation == "add_link" or local["content_hash"] == patch["base_content_hash"]
         if operation == "update_page" and local["status"] != "active":
             statuses.append("conflict")
             conflicts.append(

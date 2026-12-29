@@ -26,3 +26,6 @@ Follow these rules:
    an alias before superseding a duplicate page.
 8. Do not delete evidence or claim that the remote job changed local state.
 9. Return `{"proposals": []}` when the wiki is already clean.
+10. Current pages can be newer than the evidence. Compare dates: never replace a
+    newer fact on a page with an older one, and propose nothing for evidence the
+    page already covers.

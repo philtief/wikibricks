@@ -20,13 +20,18 @@ def build_parser() -> argparse.ArgumentParser:
     digest = commands.add_parser(
         "digest", help="Give pages a short summary and key points, keeping the body"
     )
-    for command in (propose, digest):
+    merge = commands.add_parser(
+        "merge", help="Merge suggestions that no longer fit their page into the current text"
+    )
+    for command in (propose, digest, merge):
         command.add_argument("--database-path", type=Path, default=config.database_path)
         command.add_argument("--base-url", required=True)
         command.add_argument("--profile", default=config.sync_profile)
         command.add_argument("--model", default="system.ai.glm-5-3-flash")
         command.add_argument("--dry-run", action="store_true")
     digest.add_argument("--limit", type=int, default=10)
+    merge.add_argument("--limit", type=int, default=25, help="how many pages to merge at most")
+    merge.add_argument("--since-days", type=int, default=7, help="how far back to look for suggestions")
     propose.add_argument("--projects", type=int, default=3)
     propose.add_argument(
         "--since-days",
@@ -53,6 +58,15 @@ def main(argv: list[str] | None = None) -> int:
             token=token,
             model=args.model,
         )
+
+    if args.command == "merge":
+        from wikibricks_curator.merge import run_merge
+
+        result = run_merge(
+            args.database_path, chat=chat, limit=args.limit, since_days=args.since_days, dry_run=args.dry_run
+        )
+        print(json.dumps(result, default=str, indent=2))
+        return 1 if result["pages"] and result["errors"] == len(result["pages"]) else 0
 
     if args.command == "digest":
         from wikibricks_curator.digest import run_digest

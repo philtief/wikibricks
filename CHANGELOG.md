@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.22.0 - 2026-12-29
+
+- The weekly remote job writes its suggestions against the newest archived pages.
+  It used to read each page as it was when the messages were captured, so most
+  updates from a backlog were rejected on arrival.
+- Batches build on the low-risk suggestions of earlier batches, so several updates
+  to one page apply in order.
+- `wikibricks-curator merge` adds the facts of rejected page suggestions to the
+  current page. Run it daily through `daily.after`.
+- A suggested link applies even when the page text has changed since.
+- The remote job's search covers up to 2,000 pages, up from 500.
+
 ## 0.21.0 - 2026-12-28
 
 - Health shows the remote curation job: its schedule, the last five runs and a link

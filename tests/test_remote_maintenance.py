@@ -81,7 +81,7 @@ def test_remote_resources_are_readable_and_schema_validates_proposals():
         "depends_on",
     )
     assert policy.max_search_chunk_chars == 12000
-    assert policy.max_index_pages == 500
+    assert policy.max_index_pages == 2000
     assert policy.embedding_dimension == 1024
     assert policy.max_embedding_documents == 500
     assert policy.embedding_batch_size == 32
@@ -947,3 +947,83 @@ def test_run_maintenance_refreshes_database_url_per_batch(
     assert result["batches"] == 2
     assert refreshes == 2
 
+
+
+def test_later_batches_build_on_the_newest_pages_and_earlier_suggestions(tmp_path: Path, maintenance_url: str):
+    # Batches used to read each page as of their own watermark, so most updates arrived stale.
+    from wikibricks.automation import apply_pending_runs
+    from wikibricks.curation import get_or_create_replica_id, pull_manifests
+    from wikibricks_remote.maintenance import run_maintenance
+    from wikibricks_remote.resources import load_policy
+
+    local = SQLiteStore(tmp_path / "local.db")
+    events = [
+        SessionEvent(f"u{index}", "user", f"harbor rollout note {index} " + "x" * 3000) for index in range(3)
+    ]
+    _archive_session(local, maintenance_url, events)
+    local.write_page("topics/plan", "Plan", {"summary": "Plan", "body": "Newest line."})
+    sync_to_archive(local, maintenance_url, drain=True)
+    remote = PostgresStore(maintenance_url)
+    seen: list[dict[str, dict]] = []
+
+    def page(operation: str, path: str, body: str, evidence_id: str, risk: str = "low") -> dict:
+        return {
+            "group": f"{operation}:{path}", "operation": operation, "path": path, "title": path,
+            "page_type": "concept", "summary": "Card", "body": body, "tags": [], "source_ids": [],
+            "target_path": None, "evidence_ids": [evidence_id], "reason": "New fact.", "risk_class": risk,
+        }
+
+    def propose(_system, request, _schema):
+        pages = {item["path"]: item for item in request["current_pages"]}
+        seen.append(pages)
+        number, cited = len(seen), request["evidence"][0]["evidence_id"]
+        plan = pages["topics/plan"]["content"]["body"]
+        proposals = [page("update_page", "topics/plan", f"{plan}\nFact {number}.", cited)]
+        if number == 1:
+            proposals.append(page("create_page", "topics/harbor-rollout", "Started.", cited))
+            proposals.append(page("create_page", "topics/unrelated-quarterly-budget", "Costs.", cited))
+            proposals.append(page("create_page", "topics/harbor-review", "Needs review.", cited, "medium"))
+        elif number == 2:
+            harbor = pages["topics/harbor-rollout"]["content"]["body"]
+            proposals.append(page("update_page", "topics/harbor-rollout", f"{harbor}\nContinued.", cited))
+        return {"proposals": proposals}
+
+    policy = replace(load_policy(), max_input_chars=3000, max_event_chars=2500)
+    result = run_maintenance(remote, policy=policy, proposer=propose)
+
+    assert result["batches"] >= 3 and result["dropped_groups"] == 0
+    assert seen[0]["topics/plan"]["content"]["body"] == "Newest line."
+    assert seen[2]["topics/plan"]["content"]["body"] == "Newest line.\nFact 1.\nFact 2."
+    assert "topics/unrelated-quarterly-budget" not in seen[1]  # nothing in the batch is about it
+    assert "topics/harbor-review" not in seen[1]  # it may never be approved
+    pull_manifests(local, remote, replica_id=get_or_create_replica_id(local))
+    assert apply_pending_runs(local, policy="safe")["kept_local_runs"] == []
+    facts = [f"Fact {number}." for number in range(1, len(seen) + 1)]
+    assert local.read_page("topics/plan")["content"]["body"].splitlines() == ["Newest line.", *facts]
+    assert local.read_page("topics/harbor-rollout")["content"]["body"] == "Started.\nContinued."
+
+
+def test_a_rejected_suggestion_is_not_built_on(tmp_path: Path, maintenance_url: str):
+    from wikibricks.curation import get_or_create_replica_id
+    from wikibricks_remote.maintenance import _pending_suggestions, run_maintenance
+    from wikibricks_remote.resources import load_policy
+
+    local = SQLiteStore(tmp_path / "local.db")
+    _archive_page(local, maintenance_url, "harbor")
+    remote = PostgresStore(maintenance_url)
+
+    def propose(_system, request, _schema):
+        return {"proposals": [_create_page("g", "topics/new", request["evidence"][0]["evidence_id"])]}
+
+    run_maintenance(remote, policy=load_policy(), proposer=propose)
+    replica_id = get_or_create_replica_id(local)
+    with remote.connection() as conn:
+        pending = _pending_suggestions(conn, replica_id)
+        assert [item["path"] for item in pending] == ["topics/new"]
+        conn.execute(
+            "INSERT INTO archive_events (event_id, replica_id, local_sequence, entity_kind, entity_id, "
+            "version_id, payload_hash, payload) VALUES (%s, %s, 999, 'curation_receipt', %s, %s, %s, %s)",
+            (uuid4(), replica_id, uuid4(), uuid4(), "0" * 64,
+             json.dumps({"patch_id": pending[0]["evidence_id"].split(":")[1], "status": "kept_local"})),
+        )
+        assert _pending_suggestions(conn, replica_id) == []

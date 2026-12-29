@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -30,6 +31,7 @@ CandidateProvider = Callable[
 ]
 _UNKNOWN_REPLICA = UUID(int=0)
 _MAINTENANCE_LOCK_KEY = "wikibricks:remote-maintenance"
+_MAX_SUGGESTED_PAGES = 20
 
 
 def _last_watermark(conn: Connection, replica_id: UUID) -> int:
@@ -150,6 +152,64 @@ def _current_pages(
             archive_page(event_id, version_id, content_hash, raw_payload)
         )
     return pages
+
+
+def _pending_suggestions(conn: Connection, replica_id: UUID) -> list[dict[str, Any]]:
+    """Return the published page suggestions the user's machine will apply but has not answered yet."""
+    rows = conn.execute(
+        "SELECT p.patch_id, p.path, p.base_content_hash, p.proposed_hash, p.proposal "
+        "FROM curation_patches p JOIN curation_runs r USING (run_id) "
+        "WHERE r.replica_id = %s AND p.operation IN ('create_page', 'update_page') "
+        # A group with any higher risk waits for a person, who may reject it.
+        "AND NOT EXISTS (SELECT 1 FROM curation_patches other WHERE other.run_id = p.run_id "
+        "AND other.group_id = p.group_id AND other.risk_class <> 'low') "
+        "AND p.patch_id::text NOT IN (SELECT payload->>'patch_id' FROM archive_events "
+        "WHERE replica_id = %s AND entity_kind = 'curation_receipt') "
+        "AND (p.operation = 'update_page' OR p.path NOT IN (SELECT payload->>'path' FROM archive_events "
+        "WHERE replica_id = %s AND entity_kind = 'page_version')) "
+        "ORDER BY r.input_watermark, r.published_at, p.run_id, p.group_id, p.position",
+        (replica_id, replica_id, replica_id),
+    ).fetchall()
+    return [
+        {
+            "evidence_id": f"curation-patch:{patch_id}",
+            "path": path,
+            **{key: proposal[key] for key in ("title", "page_type", "content", "tags", "source_ids")},
+            "base_version_id": str(patch_id),
+            "base_content_hash": proposed_hash,
+            "replaces": base_content_hash,
+        }
+        for patch_id, path, base_content_hash, proposed_hash, proposal in rows
+    ]
+
+
+def _with_suggestions(
+    pages: list[dict[str, Any]],
+    suggestions: list[dict[str, Any]],
+    evidence: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Show pages as they will be once earlier suggestions apply, so updates chain instead of colliding."""
+    current = {page["path"]: page for page in pages}
+    created: dict[str, dict[str, Any]] = {}
+    for suggestion in suggestions:
+        path, replaces = suggestion["path"], suggestion["replaces"]
+        page = {key: value for key, value in suggestion.items() if key != "replaces"}
+        if replaces is None:
+            created.setdefault(path, page)
+        else:
+            for known in (current, created):
+                if path in known and known[path]["base_content_hash"] == replaces:
+                    known[path] = {**page, "evidence_id": known[path]["evidence_id"]}
+    # Search cannot find a page that is only suggested; its name in the messages can.
+    text = _canonical_json([item["payload"] for item in evidence]).lower()
+
+    def mentioned(path: str) -> float:
+        words = {word for word in re.split(r"[^a-z0-9]+", path.split("/", 1)[1].lower()) if len(word) > 3}
+        return sum(word in text for word in words) / len(words) if words else 0.0
+
+    likely = sorted((path for path in created if path not in current), key=mentioned, reverse=True)
+    shown = [created[path] for path in likely[:_MAX_SUGGESTED_PAGES] if mentioned(path) >= 0.6]
+    return [*current.values(), *shown]
 
 
 def _record_run(
@@ -321,16 +381,19 @@ def _run_maintenance_locked(
                     through=available_watermark,
                     policy=batch_policy,
                 )
+                # The newest pages, not those of this batch's watermark: an update to an older
+                # copy can no longer be applied.
                 pages = _current_pages(
                     conn,
                     replica_id=replica_id,
-                    watermark=watermark,
+                    watermark=available_watermark,
                     maximum=policy.max_current_pages,
                 )
+                suggestions = _pending_suggestions(conn, replica_id)
             similarity_candidates: list[dict[str, Any]] = []
             search_report: dict[str, Any] = {"search_status": "disabled"}
             if candidate_provider is not None:
-                selection = candidate_provider(replica_id, watermark, evidence)
+                selection = candidate_provider(replica_id, available_watermark, evidence)
                 if not isinstance(selection, CandidateSelection):
                     raise TypeError("candidate provider must return CandidateSelection")
                 if selection.search_status not in {"available", "unavailable"}:
@@ -355,6 +418,7 @@ def _run_maintenance_locked(
                     "keyword_matches",
                 ):
                     result[field] += int(search_report[field])
+            pages = _with_suggestions(pages, suggestions, evidence)
             request = {
                 "replica_id": str(replica_id),
                 "previous_watermark": previous_watermark,
